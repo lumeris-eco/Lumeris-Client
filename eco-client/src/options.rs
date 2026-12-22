@@ -208,7 +208,7 @@ pub const TABS: [&[Row]; 4] = [
     ],];
 
 /// A tab and a row in it.
-type Place = (usize, usize);
+pub type Place = (usize, usize);
 const FULL_SCREEN: Place = (0, 1);
 pub const RESOLUTION: Place = (0, 2);
 const INACTIVE_ALPHA: Place = (0, 3);
@@ -221,6 +221,8 @@ const BUBBLE_TIME: Place = (0, 18);
 const TIPS: Place = (0, 19);
 const FPS_LIMIT: Place = (0, 45);
 const MIPMAP: Place = (0, 46);
+const SOUND: Place = (2, 0);
+pub const SOUND_VOLUME: Place = (2, 1);
 
 /// Rows of the first tab, and what Low, Medium and High put there.
 pub const PRESETS: [(usize, [i32; 3]); 13] = [
@@ -343,7 +345,7 @@ impl Options {
         out
     }
 
-    fn get(&self, (tab, row): Place) -> i32 {
+    pub fn get(&self, (tab, row): Place) -> i32 {
         self.rows[tab][row]
     }
 
@@ -381,6 +383,11 @@ impl Options {
 
     pub fn tips(&self) -> bool {
         self.get(TIPS) == 0
+    }
+
+    /// Whether sound effects can start.
+    pub fn sound(&self) -> bool {
+        self.get(SOUND) == 0
     }
 
     /// Seconds that a frame takes at least (`0xab3e50`).

@@ -96,7 +96,6 @@ impl Slot {
 
     /// `selected` is what the selected character does, None for the others.
     fn update(&mut self, dt: f32, selected: Option<Pose>, stand: Point) {
-        self.character.advance(dt);
         let turned = self
             .rotation
             .slerp(rotation(self.degrees), (4.0 * dt).min(1.0));
@@ -240,13 +239,17 @@ impl SelectScreen {
         Ok(screen)
     }
 
-    pub fn update(&mut self, dt: f32, selected: usize, pose: Pose) {
+    /// Gives the sounds that the characters make. They stand so near that they are as loud as any other (`0x900ae0`).
+    pub fn update(&mut self, dt: f32, selected: usize, pose: Pose) -> Vec<u32> {
         self.age += dt;
+        let mut sounds = Vec::new();
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if let Some(slot) = slot {
+                sounds.extend(slot.character.advance(dt));
                 slot.update(dt, (i == selected).then_some(pose), self.stand);
             }
         }
+        sounds
     }
 
     /// Whether the character has shown that it was chosen.

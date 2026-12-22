@@ -8,11 +8,12 @@ use crate::info::Texts;
 use crate::login_ui::{self, LoginUi};
 use crate::net::invalid;
 use crate::online::{self, Dressed, Event, Online, Order};
-use crate::options::Options;
+use crate::options::{Options, SOUND_VOLUME};
 use crate::options_ui::{self, Modes, OptionsUi, Outcome};
 use crate::select::SelectScreen;
 use crate::select_ui::{Action, Pose, SelectUi};
 use crate::settings::{self, Settings};
+use crate::sound::{self, Sound};
 use crate::ui::{Command, Desktop, Painter, Tip};
 use eco_assets::archive::Archive;
 use eco_assets::tex::parse_texture;
@@ -324,6 +325,7 @@ struct Stage {
     texts: Rc<Texts>,
     art: Vec<(TextureId, (i32, i32))>,
     strip: TextureId,
+    sound: Sound,
     /// Seconds left for the logos; None once the login screen has taken over.
     logos: Option<f32>,
     login: LoginUi,
@@ -369,6 +371,7 @@ impl Stage {
             painter,
             texts,
             art,
+            sound: Sound::load(&data),
             logos: Some(LOGOS_SECONDS),
             login,
             select: None,
@@ -470,10 +473,30 @@ impl Stage {
         Ok(())
     }
 
+    /// A sound that starts now goes on if they are switched off.
+    fn play(&mut self, id: u32) {
+        if self.login.settings.options.sound() {
+            self.sound.play(id);
+        }
+    }
+
+    /// The sound of a click or a key comes before what it does.
+    fn play_click(&mut self) {
+        if let Some(id) = self.desktop().sound.take() {
+            self.play(id);
+        }
+    }
+
     fn update(&mut self, dt: f32, held: bool) -> Option<Order> {
         self.update_tip(dt);
         let order = self.update_screen(dt, held);
         self.follow();
+        // Moving the slider is heard at once, and undone without OK.
+        let open = self.desktop().window(options_ui::WINDOW).is_some();
+        self.sound.update(match open {
+            true => self.options.shown(SOUND_VOLUME),
+            false => self.login.settings.options.get(SOUND_VOLUME),
+        });
         order
     }
 
@@ -505,7 +528,10 @@ impl Stage {
     fn update_screen(&mut self, dt: f32, held: bool) -> Option<Order> {
         if let Some(Select { scene, ui }) = &mut self.select {
             let (pose, slot) = (ui.pose(), ui.slot());
-            scene.update(dt, slot, pose);
+            let sounds = scene.update(dt, slot, pose);
+            if self.login.settings.options.sound() {
+                sounds.into_iter().for_each(|id| self.sound.play(id));
+            }
             let confirmed = pose == Pose::Confirm && scene.confirmed(slot);
             return match ui.update(dt, confirmed, held, &self.painter.text)? {
                 Action::Delete(slot, key) => {
@@ -575,6 +601,7 @@ impl Stage {
                 return self.corner_button(button);
             }
             let command = self.desktop().mouse_up();
+            self.play_click();
             self.follow();
             return self.command(command?);
         }
@@ -583,6 +610,7 @@ impl Stage {
             Some(Hit::Button) => return None,
             Some(Hit::Box) => return Some(Act::Drag),
             Some(Hit::Screenshot) => {
+                self.play(sound::CLICK);
                 self.corner.hiding = !self.corner.hiding;
                 let hiding = self.corner.hiding;
                 self.desktop().shelve(hiding);
@@ -603,6 +631,7 @@ impl Stage {
     }
 
     fn corner_button(&mut self, button: Button) -> Option<Act> {
+        self.play(sound::CLICK);
         match button {
             Button::Minimise => Some(Act::Minimise),
             Button::Close => {
@@ -637,6 +666,7 @@ impl Stage {
             }
             _ => None,
         };
+        self.play_click();
         let escape = event.logical_key == NamedKey::Escape && event.state.is_pressed();
         if escape && !held.control_key() && !held.alt_key() {
             // `0x5536b0`.
@@ -729,6 +759,7 @@ impl Viewer {
         let screen = Screen::open(events, &mut settings.options, &mut self.wardrobe)?;
         let mut stage = Stage::load(&mut self.wardrobe, &self.game, settings, &screen.renderer)?;
         screen.fit(&mut stage);
+        stage.sound.start();
         stage.options.modes = modes(screen.window.current_monitor()).0;
         self.last = Instant::now();
         Ok((screen, stage))
@@ -1028,6 +1059,8 @@ mod tests {
         assert_ne!(logos, login);
         // The settings stay open from one screen to the next.
         let gear = |stage: &mut Stage| click(stage, 980, 10);
+        // Login, and the box of the refusal is still open: only buttons make a sound.
+        assert_eq!(stage.sound.played, [sound::CLICK]);
         gear(&mut stage);
         assert!(stage.desktop().window(options_ui::WINDOW).is_some());
         picture(&mut stage);
@@ -1039,6 +1072,7 @@ mod tests {
         let black = picture(&mut stage);
         wait(&mut stage, 2);
         let before = picture(&mut stage);
+        stage.sound.played.clear();
         click(&mut stage, 875, 300);
         assert_eq!(slot(&stage), 2);
         wait(&mut stage, 3);
@@ -1054,6 +1088,17 @@ mod tests {
         click(&mut stage, 900, 10);
         gear(&mut stage);
         assert!(stage.desktop().window(options_ui::WINDOW).is_none());
+        // Twice the button for the scene and once the gear; nothing for the character and the tab.
+        assert_eq!(stage.sound.played, [sound::CLICK; 3]);
+        // The cross has its own, and without sound effects there is none.
+        gear(&mut stage);
+        click(&mut stage, 42 + 444, 64 - 1);
+        assert_eq!(stage.sound.played[3..], [sound::CLICK, sound::CLOSE]);
+        stage.login.settings.options.rows[2][0] = 1;
+        gear(&mut stage);
+        gear(&mut stage);
+        assert_eq!(stage.sound.played.len(), 5);
+        stage.login.settings.options.rows[2][0] = 0;
         // Delete, a key, and then the answer that it was wrong.
         click(&mut stage, 240, 730);
         stage.desktop().typed("1234");

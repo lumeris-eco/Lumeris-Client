@@ -6,6 +6,7 @@
 //! `0x9aaf40`, scroll bar `0x9a94d0`, `0x9aaa10` and `0x9aae50`, tips `0x9aa190` and `0x9a9c70`, message boxes `0x690bb0`, who gets the mouse and the keys `0x54d250` and `0x997db0`, dragging `0x999410`, fades `0x54e0e0`.
 
 use crate::net::invalid;
+use crate::sound;
 use crate::text::{BROWN, DARK_BROWN, LINE, SMALL, Text};
 use eco_assets::tex::{Texture, parse_png};
 use eco_render::Renderer;
@@ -569,6 +570,8 @@ pub struct Desktop {
     pub size: (i32, i32),
     pub cursor: (i32, i32),
     capture: Option<Capture>,
+    /// A sound that the last click or key makes.
+    pub sound: Option<u32>,
     /// The button held down with a key.
     key: Option<(u16, usize)>,
     /// The last click on a list: when, where, and on which.
@@ -830,6 +833,16 @@ impl Desktop {
         }
     }
 
+    /// What a click or a key on a control comes to, and its sound: `0x9a5080`, and `0x9998c0` for the cross.
+    fn use_control(&mut self, id: u16, i: usize) -> Option<Command> {
+        let command = self.window(id)?.used(i)?;
+        self.sound = Some(match command.1 {
+            CLOSE => sound::CLOSE,
+            _ => sound::CLICK,
+        });
+        Some(command)
+    }
+
     /// A button counts when it is released with the mouse still on it.
     pub fn mouse_up(&mut self) -> Option<Command> {
         let (id, i) = match self.capture.take()? {
@@ -843,7 +856,7 @@ impl Desktop {
         };
         let (window, control) = self.hit()?;
         control.filter(|&c| window.id == id && c == i)?;
-        self.window(id)?.used(i)
+        self.use_control(id, i)
     }
 
     /// The wheel moves a list only while it has the keys, and selects nothing. A scroll bar moves with the mouse beside it.
@@ -928,9 +941,8 @@ impl Desktop {
             _ => return None,
         }
         self.key = None;
-        self.focused()
-            .filter(|w| w.id == id && w.focus == i)?
-            .used(i)
+        self.focused().filter(|w| w.id == id && w.focus == i)?;
+        self.use_control(id, i)
     }
 
     pub fn typed(&mut self, text: &str) {

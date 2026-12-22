@@ -93,7 +93,7 @@ pub(crate) fn f32s<const N: usize>(b: &[u8]) -> [f32; N] {
     std::array::from_fn(|i| f32::from_le_bytes(std::array::from_fn(|j| b[i * 4 + j])))
 }
 
-fn until_nul(b: &[u8]) -> &[u8] {
+pub(crate) fn until_nul(b: &[u8]) -> &[u8] {
     b.split(|&c| c == 0).next().unwrap_or_default()
 }
 

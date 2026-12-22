@@ -286,7 +286,8 @@ impl Part {
         self.time = 0.0;
     }
 
-    fn advance(&mut self, dt: f32, once: bool) {
+    /// `events` gets what happens on the way. Nothing does during a fade (`0x50a420`).
+    fn advance(&mut self, dt: f32, once: bool, events: &mut Vec<Name>) {
         if let Some(fade) = &self.fade {
             self.time += dt * 1000.0;
             // What is left of `dt` is lost.
@@ -295,10 +296,20 @@ impl Part {
                 self.time = 0.0;
             }
         } else if let Some((clip, time)) = self.clip() {
-            self.time = match once {
-                true => (time + dt * 1000.0).min(clip.end()),
-                false => advance(time, dt, clip.end()),
+            let mut pass = |from, to| {
+                let passed = clip.events.iter().filter(|(at, _)| (from..to).contains(at));
+                events.extend(passed.map(|(_, text)| text.clone()));
             };
+            let (next, end) = (time + dt * 1000.0, clip.end());
+            pass(time, next);
+            let after = match once {
+                true => next.min(end),
+                false => advance(time, dt, end),
+            };
+            if after < time {
+                pass(0.0, after);
+            }
+            self.time = after;
         }
     }
 }
@@ -494,9 +505,19 @@ impl Character {
         clip.is_none_or(|(_, clip)| body.fade.is_none() && body.time >= clip.end())
     }
 
-    /// Moves the animation on by `dt` seconds.
-    pub fn advance(&mut self, dt: f32) {
-        self.parts.iter_mut().for_each(|p| p.advance(dt, self.once));
+    /// Moves the animation on by `dt` seconds. Gives the sounds that it makes meanwhile (`0x900210`, `0x8ffb90`).
+    pub fn advance(&mut self, dt: f32) -> Vec<u32> {
+        let mut events = Vec::new();
+        for part in &mut self.parts {
+            part.advance(dt, self.once, &mut events);
+        }
+        let events = events.iter().map(|e| String::from_utf8_lossy(e));
+        let sounds = events.flat_map(|e| {
+            let commands = e.split(',').filter_map(|c| c.trim().strip_prefix("SE "));
+            let ids = commands.filter_map(|id| id.trim().parse().ok());
+            ids.collect::<Vec<_>>()
+        });
+        sounds.collect()
     }
 
     /// Position and rotation of a named point of a model that stands at the origin.
@@ -532,6 +553,7 @@ impl Character {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::look::tests::look;
 
     #[test]
     fn piece_keeps_the_meshes_that_fit() {
@@ -575,6 +597,24 @@ mod tests {
         // Loaded for none of its parts: everything goes on.
         figure.play("999", 300.0);
         assert_eq!(figure.parts[0].playing, Some(1));
+    }
+
+    #[test]
+    fn the_chosen_character_is_heard() {
+        let mut wardrobe = Wardrobe::open(Path::new("../../data")).unwrap();
+        let (mut woman, motions) = wardrobe.dress(&look(0, 1), &[]).unwrap();
+        woman.play(motions.idle, 200.0);
+        woman.advance(0.1);
+        woman.play_once(motions.confirm, 300.0);
+        // The fade, and then the clip with a sound at 833 and at 1469 milliseconds.
+        let mut heard = Vec::new();
+        for frame in 0..600 {
+            for id in woman.advance(0.01) {
+                heard.push((frame, id));
+            }
+        }
+        assert_eq!(heard.iter().map(|h| h.1).collect::<Vec<_>>(), [2761; 2]);
+        assert!((113..=116).contains(&heard[0].0) && (177..=179).contains(&heard[1].0));
     }
 
     #[test]

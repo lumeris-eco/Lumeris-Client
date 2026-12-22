@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 ab_glyph = "0.2"
+cpal = "0.18"
 eco-assets = { path = "../eco-assets" }
 eco-protocol = { path = "../eco-protocol" }
 eco-render = { path = "../eco-render" }

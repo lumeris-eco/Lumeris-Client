@@ -4,9 +4,11 @@
 
 pub mod anim;
 pub mod archive;
+pub mod asf;
 pub mod attr;
 mod lzw;
 pub mod mrb;
 pub mod props;
 pub mod table;
 pub mod tex;
+pub mod wav;

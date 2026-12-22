@@ -1,7 +1,7 @@
 //! Animation clips (`*/anim`): keys for named bones. Ported from eco.exe: loader `0x52d950`/`0x52d550`, key search
-//! `0x52da30`, interpolation `0x52dae0`, cross-fade `0x52e2a0`.
+//! `0x52da30`, interpolation `0x52dae0`, cross-fade `0x52e2a0`, events `0x52dfb0`.
 
-use crate::mrb::{Block, Name, Slot, blocks, f32s, names};
+use crate::mrb::{Block, Name, Slot, blocks, f32s, names, until_nul};
 
 const ANIMATION: u32 = 3;
 
@@ -12,6 +12,8 @@ pub struct Clip {
     pub times: Vec<f32>,
     /// `bones.len() * times.len()` keys, track by track.
     keys: Vec<Transform>,
+    /// What happens at a time in milliseconds, such as `SE 2761` for a sound.
+    pub events: Vec<(f32, Name)>,
 }
 
 /// Relative to the parent bone.
@@ -53,7 +55,22 @@ fn clip(b: &Block) -> Option<Clip> {
             })
         })
         .collect::<Option<_>>()?;
-    Some(Clip { bones, times, keys })
+    let events = b.slots[3]
+        .filter(|s| s.stride == 68)
+        .into_iter()
+        .flat_map(|s| {
+            (0..s.count).filter_map(move |i| {
+                let r = s.row(i, 68)?;
+                let time = u32::from_le_bytes(*r.first_chunk()?) as f32;
+                Some((time, until_nul(&r[4..]).to_vec()))
+            })
+        });
+    Some(Clip {
+        bones,
+        times,
+        keys,
+        events: events.collect(),
+    })
 }
 
 impl Clip {
@@ -95,6 +112,7 @@ impl Clip {
             bones,
             times: vec![0.0, length],
             keys,
+            events: Vec::new(),
         })
     }
 }
@@ -138,6 +156,23 @@ mod tests {
         for n in (0..bytes.len()).step_by(97) {
             assert!(parse_clip(&bytes[..n]).is_none());
         }
+    }
+
+    #[test]
+    fn events_name_sounds() {
+        let mut anim = open("chara/anim");
+        let mut events = |name| {
+            parse_clip(&anim.read(name).unwrap().unwrap())
+                .unwrap()
+                .events
+        };
+        let hit = b"SE 2761".to_vec();
+        assert_eq!(events("00_00_137.MRB"), [(766.0, hit.clone())]);
+        assert_eq!(
+            events("01_00_137.MRB"),
+            [(833.0, hit.clone()), (1469.0, hit)]
+        );
+        assert!(events("00_00_111.MRB").is_empty());
     }
 
     #[test]

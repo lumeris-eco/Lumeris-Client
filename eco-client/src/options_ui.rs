@@ -4,7 +4,7 @@
 //! `0x7f29c0` and `0x7f2bf0`, buttons `0x7f36a0`, applying `0x7f2150`.
 
 use crate::info::Texts;
-use crate::options::{Kind as Row, Options, PRESETS, RESOLUTION, TABS, Values};
+use crate::options::{Kind as Row, Options, PRESETS, Place, RESOLUTION, TABS, Values};
 use crate::ui::{CLOSE, Control, Desktop, Kind, Sheet, Sprite, Window};
 use std::rc::Rc;
 
@@ -97,6 +97,11 @@ impl OptionsUi {
             scroll: Default::default(),
             at: PLACE,
         }
+    }
+
+    /// The number in a row that counts while the window is open, before it is applied.
+    pub fn shown(&self, (tab, row): Place) -> i32 {
+        self.shown[tab][row]
     }
 
     /// Opens the window, or closes it.

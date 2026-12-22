@@ -12,6 +12,7 @@ mod options_ui;
 mod select;
 mod select_ui;
 mod settings;
+mod sound;
 mod text;
 mod ui;
 mod viewer;
