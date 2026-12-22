@@ -2,7 +2,10 @@
 //!
 //! [`archive`] membuka `.hed`/`.dat`; modul lain membaca isi satu entry.
 
+pub mod anim;
 pub mod archive;
+pub mod attr;
 mod lzw;
 pub mod mrb;
 pub mod props;
+pub mod tex;

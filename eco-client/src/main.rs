@@ -1,13 +1,17 @@
-//! ECO client. For now a terminal program: it logs in and prints the account's characters.
+//! ECO client. For now two separate pieces: a terminal login that prints the account's characters, and a window that
+//! shows a character model.
 //!
 //! `eco-client <host:port>` prints the server list; `eco-client <host:port> <user>` also logs in, asking for the
-//! password.
+//! password. `eco-client model <data folder>` opens the window.
 
+mod character;
 mod net;
+mod viewer;
 
 use eco_protocol::login::{self, Character};
 use net::{Connection, invalid};
 use std::io::{Error, Result, Write};
+use std::path::Path;
 use std::process::{Command, ExitCode};
 
 /// Opens a connection and trades versions; returns the two numbers for the password proof.
@@ -124,10 +128,13 @@ fn run(addr: &str, user: Option<&str>) -> Result<()> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.as_slice() {
+        [word, data] if word == "model" => viewer::run(Path::new(data)),
         [addr] => run(addr, None),
         [addr, user] => run(addr, Some(user)),
         _ => {
-            eprintln!("Pemakaian: eco-client <host:port> [akun]");
+            eprintln!(
+                "Pemakaian: eco-client <host:port> [akun]\n           eco-client model <folder data>"
+            );
             return ExitCode::FAILURE;
         }
     };

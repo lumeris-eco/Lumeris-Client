@@ -8,4 +8,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+eco-assets = { path = "../eco-assets" }
 eco-protocol = { path = "../eco-protocol" }
+eco-render = { path = "../eco-render" }
+glam = "0.34"
+pollster = "1"
+wgpu = "31"
+winit = "0.30"
