@@ -8,4 +8,5 @@ pub mod attr;
 mod lzw;
 pub mod mrb;
 pub mod props;
+pub mod table;
 pub mod tex;

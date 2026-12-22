@@ -196,7 +196,7 @@ pub fn parse_server_entry(packet: &[u8]) -> Result<ServerEntry, DecodeError> {
 const SLOTS: usize = 4;
 
 /// One character on the select screen.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct Character {
     pub slot: usize,
     pub name: String,

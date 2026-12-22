@@ -1,10 +1,11 @@
-//! ECO client. For now two separate pieces: a terminal login that prints the account's characters, and a window that
-//! shows a character model.
+//! ECO client. For now a terminal login that prints the account's characters, and a window that shows them.
 //!
 //! `eco-client <host:port>` prints the server list; `eco-client <host:port> <user>` also logs in, asking for the
-//! password. `eco-client model <data folder>` opens the window.
+//! password; with the game's data folder after that, the window shows the characters. `eco-client model <data folder>`
+//! shows a character without logging in.
 
 mod character;
+mod look;
 mod net;
 mod viewer;
 
@@ -192,7 +193,8 @@ fn read_password() -> Result<String> {
     Ok(line.trim_end_matches(['\r', '\n']).to_owned())
 }
 
-fn run(addr: &str, user: Option<&str>) -> Result<()> {
+/// Logs in and prints what it finds. Returns the characters with the items they wear, if there is an account.
+fn run(addr: &str, user: Option<&str>) -> Result<Vec<(Character, Vec<u32>)>> {
     let password = user.map(|_| read_password()).transpose()?;
     let account = user.zip(password.as_deref());
     let (_validation, servers) = server_list(addr, account)?;
@@ -200,32 +202,44 @@ fn run(addr: &str, user: Option<&str>) -> Result<()> {
         println!("Server {}: {} ({})", i + 1, s.name, s.addresses.join(", "));
     }
     let Some(account) = account.filter(|_| !servers.is_empty()) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let server = &servers[choose(servers.len())?];
     let (chars, equipment) = characters(&server.addresses, account)?;
     println!("{} karakter:", chars.len());
+    let mut dressed = Vec::new();
     for c in chars {
         println!(
             "  [{}] {}  level {}  job {}  ras {}  gender {}  map {}",
             c.slot, c.name, c.level, c.job, c.race, c.gender, c.map_id
         );
-        let worn = equipment[c.slot].iter().filter(|&&id| id != 0);
-        let worn: Vec<_> = worn.map(u32::to_string).collect();
-        println!("      perlengkapan: {}", worn.join(" "));
+        println!(
+            "      bentuk {}  rambut {} warna {}  rambut palsu {}  wajah {}  ekor {}  sayap {} warna {}",
+            c.form, c.hair_style, c.hair_color, c.wig, c.face, c.tail, c.wing, c.wing_color
+        );
+        let worn = equipment[c.slot].clone();
+        let ids: Vec<_> = worn.iter().map(u32::to_string).collect();
+        println!("      perlengkapan: {}", ids.join(" "));
+        dressed.push((c, worn));
     }
-    Ok(())
+    Ok(dressed)
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.as_slice() {
-        [word, data] if word == "model" => viewer::run(Path::new(data)),
-        [addr] => run(addr, None),
-        [addr, user] => run(addr, Some(user)),
+        [word, data] if word == "model" => viewer::run(Path::new(data), &[]),
+        [addr] => run(addr, None).map(drop),
+        [addr, user] => run(addr, Some(user)).map(drop),
+        [addr, user, data] => run(addr, Some(user)).and_then(|characters| {
+            if characters.is_empty() {
+                return Ok(());
+            }
+            viewer::run(Path::new(data), &characters)
+        }),
         _ => {
             eprintln!(
-                "Pemakaian: eco-client <host:port> [akun]\n           eco-client model <folder data>"
+                "Pemakaian: eco-client <host:port> [akun [folder data]]\n           eco-client model <folder data>"
             );
             return ExitCode::FAILURE;
         }
