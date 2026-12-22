@@ -1,45 +1,107 @@
-//! Packets from the first connection up to the character list. The validation server and the login server share the
-//! version and login packets; only the validation server lists servers, only the login server lists characters.
+//! Packets from the first connection up to the character list. The client talks to two servers in turn: the validation
+//! server checks the account and lists servers, then a login server checks it again and lists the characters.
 //!
-//! Sources: the version value is pushed at `0x879381` in eco.exe; everything else is the layout the Lumeris server
-//! reads and writes.
+//! From eco.exe: senders `0x879380`, `0x8792a0`, `0x87a4d0`, `0x87a090` (validation) and `0x86fd70`, `0x86fa50` (login
+//! server); receivers `0x879990` and `0x871ef0`; array lengths `0x40d899`; character list `0x871cb0`.
 
 use crate::DecodeError;
 use md5::Md5;
 use sha1::{Digest, Sha1};
 
 // Server -> client.
+pub const S_VERSION: u16 = 0x0002;
 pub const S_LOGIN_ALLOWED: u16 = 0x001E;
 pub const S_LOGIN_ACK: u16 = 0x0020;
 pub const S_CHAR_LIST: u16 = 0x0028;
+pub const S_CHAR_EQUIP: u16 = 0x0029;
+pub const S_LIST_READY: u16 = 0x0030;
+pub const S_SERVER_LIST_START: u16 = 0x0032;
 pub const S_SERVER_ENTRY: u16 = 0x0033;
 pub const S_SERVER_LIST_END: u16 = 0x0034;
 
-/// First packet on both servers: opcode 0x0001, 2 bytes the server ignores, then the client version.
-pub const SEND_VERSION: [u8; 10] = [0, 1, 0, 0, 0x03, 0xE8, 0x01, 0x5F, 0x37, 0x71];
-/// Asks the validation server for its server list.
+/// Sent right after an accepted login on the validation server, and again while [`S_LIST_READY`] is not 0.
+pub const ASK_LIST_READY: [u8; 2] = [0x00, 0x2F];
+/// Asks for the server list once [`S_LIST_READY`] is 0.
 pub const ASK_SERVER_LIST: [u8; 2] = [0x00, 0x31];
+/// Keep-alive, every 20 seconds.
+pub const PING: [u8; 6] = [0x00, 0x0A, 0, 0, 0, 0];
+
+/// Which of the two servers a connection goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Server {
+    Validation,
+    Login,
+}
+
+impl Server {
+    /// Protocol and build number.
+    const fn version(self) -> (u32, u32) {
+        match self {
+            Self::Validation => (1000, 0x015F_3771),
+            Self::Login => (1018, 0x172E_9371),
+        }
+    }
+
+    /// 0x0001, the first packet on a connection.
+    pub fn send_version(self) -> Vec<u8> {
+        let (protocol, build) = self.version();
+        let mut p = vec![0x00, 0x01];
+        p.extend_from_slice(&protocol.to_be_bytes());
+        p.extend_from_slice(&build.to_be_bytes());
+        p
+    }
+
+    /// 0x0002: whether the server speaks this client's protocol. The client ignores the build number.
+    pub fn accepts_version(self, packet: &[u8]) -> Result<bool, DecodeError> {
+        let mut b = Body::new(packet)?;
+        let protocol = b.uint(4)?;
+        b.uint(4)?;
+        Ok(protocol == self.version().0)
+    }
+
+    /// 0x0020: 0 is accepted, anything else is the reason for refusing.
+    pub fn parse_login_ack(self, packet: &[u8]) -> Result<i32, DecodeError> {
+        let mut b = Body::new(packet)?;
+        let result = b.uint(4)? as i32;
+        // Account id, seconds left, expiry date, and on the validation server a flag. Not used yet, but like the
+        // client this refuses a packet without them.
+        b.bytes(match self {
+            Self::Validation => 13,
+            Self::Login => 12,
+        })?;
+        Ok(result)
+    }
+}
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// 0x001F. The password itself is never sent: only `sha1(front + md5(password) + back)`, with the two numbers from
-/// [`parse_login_allowed`]. `None` if the name does not fit its length byte or holds a NUL.
-pub fn login(user: &str, password: &str, (front, back): (u32, u32)) -> Option<Vec<u8>> {
-    let stored = hex(&Md5::digest(password));
-    let proof = hex(&Sha1::digest(format!("{front}{stored}{back}")));
-    if user.contains('\0') {
+/// 0x001F, the same for both servers. The password itself is never sent: only `sha1(front + md5(password) + back)`,
+/// with the two numbers from [`parse_login_allowed`]. `None` if the name or password is empty, longer than the
+/// client's input boxes allow, or not plain ASCII (the client would send those in the system's own code page).
+pub fn login(
+    user: &str,
+    password: &str,
+    (front, back): (i32, i32),
+    mac: [u8; 6],
+) -> Option<Vec<u8>> {
+    let fits = |s: &str, max| (1..=max).contains(&s.len()) && s.is_ascii() && !s.contains('\0');
+    if !fits(user, 60) || !fits(password, 40) {
         return None;
     }
+    let stored = hex(&Md5::digest(password));
+    let proof = hex(&Sha1::digest(format!("{front}{stored}{back}")));
     let mut p = vec![0x00, 0x1F];
     for s in [user, &proof] {
         p.push(u8::try_from(s.len() + 1).ok()?); // counts the NUL
         p.extend_from_slice(s.as_bytes());
         p.push(0);
     }
-    // One byte the server skips, then the MAC address (6 bytes), which this client does not report.
-    p.extend_from_slice(&[0; 7]);
+    p.push(6);
+    p.extend_from_slice(&mac);
+    // 1 for single sign-on, which this client does not have.
+    p.extend_from_slice(&0u32.to_be_bytes());
     Some(p)
 }
 
@@ -68,70 +130,112 @@ impl<'a> Body<'a> {
             .fold(0, |n, &b| n << 8 | u32::from(b)))
     }
 
-    /// `[u8 length][bytes]`, with or without a trailing NUL.
-    fn text(&mut self) -> Result<String, DecodeError> {
-        let len = self.uint(1)? as usize;
-        let text = String::from_utf8_lossy(self.bytes(len)?);
-        Ok(text.trim_end_matches('\0').to_owned())
+    /// Length of an array of at most `max` elements.
+    fn count(&mut self, max: usize) -> Result<usize, DecodeError> {
+        let n = match self.uint(1)? {
+            0xFD => self.uint(4)?,
+            // A 64-bit length, of which the client only takes small ones.
+            0xFE if self.uint(4)? == 0 => self.uint(4)?,
+            0xFE | 0xFF => return Err(DecodeError::BadContentLen),
+            n => n,
+        };
+        let n = n as usize;
+        (n <= max).then_some(n).ok_or(DecodeError::BadContentLen)
     }
 
-    /// `[u8 count][count numbers]`.
-    fn array(&mut self, width: usize) -> Result<Vec<u32>, DecodeError> {
-        (0..self.uint(1)?).map(|_| self.uint(width)).collect()
+    /// UTF-8 text of at most `max` bytes, up to the first NUL if there is one (`0x9b4720`).
+    fn text(&mut self, max: usize) -> Result<String, DecodeError> {
+        let len = self.count(max)?;
+        let bytes = self.bytes(len)?;
+        let bytes = bytes.split(|&b| b == 0).next().unwrap_or_default();
+        // The client swaps the wave dash for the full-width tilde its fonts have.
+        Ok(String::from_utf8_lossy(bytes).replace('\u{301C}', "\u{FF5E}"))
+    }
+
+    /// Numbers of `width` bytes each.
+    fn array(&mut self, width: usize, max: usize) -> Result<Vec<u32>, DecodeError> {
+        (0..self.count(max)?).map(|_| self.uint(width)).collect()
     }
 }
 
 /// 0x001E: the two numbers for [`login`].
-pub fn parse_login_allowed(packet: &[u8]) -> Result<(u32, u32), DecodeError> {
+pub fn parse_login_allowed(packet: &[u8]) -> Result<(i32, i32), DecodeError> {
     let mut b = Body::new(packet)?;
-    Ok((b.uint(4)?, b.uint(4)?))
+    Ok((b.uint(4)? as i32, b.uint(4)? as i32))
 }
 
-/// 0x0020: 0 is accepted; -3 wrong name or password, -4 banned, -5 already logged in, -6 maintenance, -11 client
-/// version refused.
-pub fn parse_login_ack(packet: &[u8]) -> Result<i32, DecodeError> {
-    Ok(Body::new(packet)?.uint(4)? as i32)
+/// 0x0030: whether the server list may be asked for now.
+pub fn parse_list_ready(packet: &[u8]) -> Result<bool, DecodeError> {
+    Ok(Body::new(packet)?.uint(4)? == 0)
 }
 
-/// 0x0033 from the validation server: server name and the `host:port` of its login server.
-pub fn parse_server_entry(packet: &[u8]) -> Result<(String, String), DecodeError> {
-    let mut b = Body::new(packet)?;
-    let name = b.text()?;
-    // "T<addr>,<addr>,<addr>,<addr>"
-    let addresses = b.text()?;
-    let first = addresses.split(',').next().unwrap_or_default();
-    Ok((name, first.trim_start_matches('T').to_owned()))
+/// One game server in the validation server's list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerEntry {
+    pub name: String,
+    /// `host:port` of its login server; any of them will do.
+    pub addresses: Vec<String>,
 }
+
+/// 0x0033 from the validation server.
+pub fn parse_server_entry(packet: &[u8]) -> Result<ServerEntry, DecodeError> {
+    let mut b = Body::new(packet)?;
+    let name = b.text(0x40)?;
+    // The Lumeris server writes "T<addr>,<addr>,...". The client keeps that T and fails to connect to the first one.
+    let addresses = b.text(0x200)?;
+    let addresses = addresses.strip_prefix('T').unwrap_or(&addresses);
+    let each = addresses.split(',');
+    let each = each.filter(|a| !a.is_empty()).map(str::to_owned);
+    Ok(ServerEntry {
+        name,
+        addresses: each.collect(),
+    })
+}
+
+/// Character slots of an account.
+const SLOTS: usize = 4;
 
 /// One character on the select screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Character {
     pub slot: usize,
     pub name: String,
+    /// 0 Emil, 1 Titania, 2 Dominion, 3 DEM.
     pub race: u32,
+    pub form: u32,
+    /// 0 male, 1 female.
     pub gender: u32,
-    pub job: u32,
+    pub hair_style: u32,
+    pub hair_color: u32,
+    /// 0xFFFF for none.
+    pub wig: u32,
+    pub face: u32,
+    pub rebirth: bool,
+    pub tail: u32,
+    pub wing: u32,
+    pub wing_color: u32,
+    /// -100 for DEM, as the client sets it.
+    pub job: i32,
     pub map_id: u32,
     pub level: u32,
+    /// First job, both second jobs, third job.
+    pub job_levels: [u32; 4],
+    pub quests_left: u32,
 }
 
 /// 0x0028: the account's characters; empty slots are left out.
 pub fn parse_char_list(packet: &[u8]) -> Result<Vec<Character>, DecodeError> {
     /// Element width of each per-slot array after the names.
     const WIDTHS: [usize; 20] = [1, 1, 1, 2, 1, 2, 1, 2, 1, 1, 1, 1, 1, 4, 1, 1, 2, 1, 1, 1];
-    const RACE: usize = 0;
-    const GENDER: usize = 2;
-    const JOB: usize = 12;
-    const MAP: usize = 13;
-    const LEVEL: usize = 14;
+    const REBIRTH: usize = 8;
 
     let mut b = Body::new(packet)?;
-    let names: Vec<String> = (0..b.uint(1)?)
-        .map(|_| b.text())
+    let names: Vec<String> = (0..b.count(SLOTS)?)
+        .map(|_| b.text(31))
         .collect::<Result<_, _>>()?;
     let arrays: Vec<Vec<u32>> = WIDTHS
         .iter()
-        .map(|&w| b.array(w))
+        .map(|&w| b.array(w, SLOTS))
         .collect::<Result<_, _>>()?;
     names
         .into_iter()
@@ -139,54 +243,137 @@ pub fn parse_char_list(packet: &[u8]) -> Result<Vec<Character>, DecodeError> {
         .filter(|(_, name)| !name.is_empty())
         .map(|(slot, name)| {
             let get = |field: usize| {
-                arrays[field]
-                    .get(slot)
-                    .copied()
-                    .ok_or(DecodeError::BadContentLen)
+                let value = arrays[field].get(slot).copied();
+                value.ok_or(DecodeError::BadContentLen)
             };
+            let race = get(0)?;
             Ok(Character {
                 slot,
                 name,
-                race: get(RACE)?,
-                gender: get(GENDER)?,
-                job: get(JOB)?,
-                map_id: get(MAP)?,
-                level: get(LEVEL)?,
+                race,
+                form: get(1)?,
+                gender: get(2)?,
+                hair_style: get(3)?,
+                hair_color: get(4)?,
+                wig: get(5)?,
+                // Array 6 changes nothing on the select screen.
+                face: get(7)?,
+                // Lumeris leaves this array empty.
+                rebirth: arrays[REBIRTH].get(slot).is_some_and(|&v| v > 0),
+                tail: get(9)?,
+                wing: get(10)?,
+                wing_color: get(11)?,
+                job: match race {
+                    3 => -100,
+                    _ => get(12)? as i32,
+                },
+                map_id: get(13)?,
+                level: get(14)?,
+                job_levels: [get(15)?, get(17)?, get(18)?, get(19)?],
+                quests_left: get(16)?,
             })
         })
         .collect()
+}
+
+/// 0x0029: item ids worn by the character in each slot, 0 for none. The select screen waits for this packet.
+pub fn parse_char_equip(packet: &[u8]) -> Result<[Vec<u32>; SLOTS], DecodeError> {
+    let mut b = Body::new(packet)?;
+    let mut slots = <[Vec<u32>; SLOTS]>::default();
+    for items in &mut slots {
+        *items = b.array(4, 16)?;
+    }
+    Ok(slots)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const MAC: [u8; 6] = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+
+    #[test]
+    fn each_server_gets_its_own_version() {
+        let validation = [0, 1, 0, 0, 0x03, 0xE8, 0x01, 0x5F, 0x37, 0x71];
+        let login = [0, 1, 0, 0, 0x03, 0xFA, 0x17, 0x2E, 0x93, 0x71];
+        assert_eq!(Server::Validation.send_version(), validation);
+        assert_eq!(Server::Login.send_version(), login);
+        assert_eq!(Server::Login.accepts_version(&login), Ok(true));
+        assert_eq!(Server::Login.accepts_version(&validation), Ok(false));
+        assert!(Server::Login.accepts_version(&login[..9]).is_err());
+    }
+
     #[test]
     fn login_packet_layout_and_proof() {
         // openssl: md5("pw") = 8fe4c114..., sha1("1" + that + "2")
-        let p = login("ab", "pw", (1, 2)).unwrap();
+        let p = login("ab", "pw", (1, 2), MAC).unwrap();
         assert_eq!(p[..7], [0x00, 0x1F, 3, b'a', b'b', 0, 41]);
-        assert_eq!(&p[7..47], PROOF.as_bytes());
-        assert_eq!(p[47..], [0; 8]); // NUL, skipped byte, MAC
-        assert_eq!(login(&"a".repeat(255), "pw", (1, 2)), None);
-        assert_eq!(login("a\0b", "pw", (1, 2)), None);
+        assert_eq!(&p[7..47], b"b79c9e52afd1523c832ba0b10d1b0f9b0dfa64ad");
+        let end = [0, 6, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0, 0, 0, 0];
+        assert_eq!(p[47..], end);
+        // The client writes the numbers as signed.
+        let p = login("ab", "pw", (-1, 2), MAC).unwrap();
+        assert_eq!(&p[7..47], b"9d6e6e099f479b26302dcd431a7cfe6fbe2ea29e");
+
+        assert!(login(&"a".repeat(60), &"p".repeat(40), (1, 2), MAC).is_some());
+        let long = ["a".repeat(61), "p".repeat(41)];
+        for (user, password) in [
+            (long[0].as_str(), "pw"),
+            ("ab", &long[1]),
+            ("", "pw"),
+            ("ab", ""),
+            ("a\0b", "pw"),
+            ("é", "pw"),
+        ] {
+            assert_eq!(login(user, password, (1, 2), MAC), None);
+        }
     }
-    const PROOF: &str = "b79c9e52afd1523c832ba0b10d1b0f9b0dfa64ad";
 
     #[test]
     fn small_server_packets() {
-        let allowed = [0x00, 0x1E, 1, 2, 3, 4, 0x7A, 0x0B, 0x0C, 0x0D];
-        assert_eq!(
-            parse_login_allowed(&allowed),
-            Ok((0x0102_0304, 0x7A0B_0C0D))
-        );
-        assert_eq!(
-            parse_login_ack(&[0, 0x20, 0xFF, 0xFF, 0xFF, 0xFD, 0]),
-            Ok(-3)
-        );
-        let entry = b"\x00\x33\x04Eco\0\x12T1.2.3.4:5,1.2.3.\0";
-        let want = ("Eco".to_owned(), "1.2.3.4:5".to_owned());
+        let allowed = [0x00, 0x1E, 0xFF, 0xFF, 0xFF, 0xFE, 0x7A, 0x0B, 0x0C, 0x0D];
+        assert_eq!(parse_login_allowed(&allowed), Ok((-2, 0x7A0B_0C0D)));
+        let mut ack = [0; 19];
+        ack[1..6].copy_from_slice(&[0x20, 0xFF, 0xFF, 0xFF, 0xFD]);
+        assert_eq!(Server::Validation.parse_login_ack(&ack), Ok(-3));
+        assert_eq!(Server::Login.parse_login_ack(&ack[..18]), Ok(-3));
+        assert!(Server::Validation.parse_login_ack(&ack[..18]).is_err());
+        assert_eq!(parse_list_ready(&[0, 0x30, 0, 0, 0, 0]), Ok(true));
+        assert_eq!(parse_list_ready(&[0, 0x30, 0, 0, 0, 1]), Ok(false));
+        let entry = b"\x00\x33\x04Eco\0\x11TTes:45678,h:6\0xx";
+        let want = ServerEntry {
+            name: "Eco".into(),
+            addresses: vec!["Tes:45678".into(), "h:6".into()],
+        };
         assert_eq!(parse_server_entry(entry), Ok(want));
+    }
+
+    #[test]
+    fn long_lengths_and_limits() {
+        // 0xFD: the length follows in 4 bytes.
+        let entry = b"\x00\x33\xFD\x00\x00\x00\x03Eco\x01h";
+        assert_eq!(parse_server_entry(entry).unwrap().name, "Eco");
+        let entry = b"\x00\x33\xFE\0\0\0\0\0\0\0\x03Eco\x01h";
+        assert_eq!(parse_server_entry(entry).unwrap().name, "Eco");
+        for bad in [&b"\x00\x33\xFF"[..], b"\x00\x33\xFE\0\0\0\x01\0\0\0\x01a\0"] {
+            assert!(parse_server_entry(bad).is_err());
+        }
+        let mut long = vec![0x00, 0x33, 0x41];
+        long.extend([b'a'; 0x41]);
+        long.push(0);
+        assert!(parse_server_entry(&long).is_err());
+        assert!(parse_char_list(&[0, 0x28, 5, 0, 0, 0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn equipment_of_every_slot() {
+        let mut p = vec![0, 0x29, 2, 0, 0, 0, 7, 0, 0, 1, 0];
+        p.extend([0, 0, 1, 0, 0, 0, 9]);
+        let want = [vec![7, 256], vec![], vec![], vec![9]];
+        assert_eq!(parse_char_equip(&p), Ok(want));
+        for n in 0..p.len() {
+            assert!(parse_char_equip(&p[..n]).is_err());
+        }
     }
 
     #[test]
@@ -208,10 +395,21 @@ mod tests {
             slot: 1,
             name: "Emi".into(),
             race: 1,
+            form: 11,
             gender: 21,
+            hair_style: 31,
+            hair_color: 41,
+            wig: 51,
+            face: 71,
+            rebirth: false,
+            tail: 91,
+            wing: 101,
+            wing_color: 111,
             job: 121,
             map_id: 131,
             level: 141,
+            job_levels: [151, 171, 181, 191],
+            quests_left: 161,
         };
         assert_eq!(parse_char_list(&p), Ok(vec![emi]));
         for n in 0..p.len() {

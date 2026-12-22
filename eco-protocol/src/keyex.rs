@@ -73,7 +73,10 @@ impl KeyExchangeMsg {
             if buf.len() < off + len {
                 return Err(DecodeError::Short);
             }
-            fields.push(String::from_utf8_lossy(&buf[off..off + len]).into_owned());
+            // Digits, padded with NULs. Anything else is not a key, and would encode to another length.
+            let text = std::str::from_utf8(&buf[off..off + len]).ok();
+            let text = text.filter(|t| t.is_ascii());
+            fields.push(text.ok_or(DecodeError::BadContentLen)?.to_owned());
             off += len;
         }
         Ok(KeyExchangeMsg {
@@ -291,6 +294,12 @@ mod tests {
         let mut bad = m.clone();
         bad.field1 = "x".repeat(0x3f);
         assert!(KeyExchangeMsg::parse(&bad.encode()).is_err());
+        let mut binary = m.encode();
+        *binary.last_mut().unwrap() = 0xFF;
+        assert_eq!(
+            KeyExchangeMsg::parse(&binary),
+            Err(DecodeError::BadContentLen)
+        );
     }
 
     #[test]

@@ -8,81 +8,169 @@ mod character;
 mod net;
 mod viewer;
 
-use eco_protocol::login::{self, Character};
-use net::{Connection, invalid};
+use eco_protocol::DecodeError;
+use eco_protocol::login::{self, Character, Server, ServerEntry};
+use net::{Connection, mac_address};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{Error, Result, Write};
+use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
-/// Opens a connection and trades versions; returns the two numbers for the password proof.
-fn connect(addr: &str) -> Result<(Connection, (u32, u32))> {
-    let mut c = Connection::open(addr)?;
-    c.send(&login::SEND_VERSION)?;
+/// Sets up a new connection and trades versions; returns the two numbers for the password proof.
+fn greet(server: Server, sock: TcpStream) -> Result<(Connection, (i32, i32))> {
+    let mut c = Connection::open(sock)?;
+    c.send(&server.send_version())?;
     loop {
         let (op, p) = c.recv()?;
-        if op == login::S_LOGIN_ALLOWED {
-            return Ok((c, login::parse_login_allowed(&p).map_err(invalid)?));
+        match op {
+            login::S_VERSION if readable(server.accepts_version(&p)) == Some(false) => {
+                return Err(Error::other("versi client tidak cocok dengan server"));
+            }
+            login::S_LOGIN_ALLOWED => {
+                if let Some(challenge) = readable(login::parse_login_allowed(&p)) {
+                    return Ok((c, challenge));
+                }
+            }
+            _ => {}
         }
     }
+}
+
+/// Like the client, a packet that cannot be read is dropped and the connection goes on.
+fn readable<T>(parsed: std::result::Result<T, DecodeError>) -> Option<T> {
+    parsed
+        .inspect_err(|e| eprintln!("Paket rusak dilewati: {e}"))
+        .ok()
 }
 
 fn send_login(
     c: &mut Connection,
     (user, password): (&str, &str),
-    challenge: (u32, u32),
+    challenge: (i32, i32),
 ) -> Result<()> {
-    let p = login::login(user, password, challenge)
-        .ok_or_else(|| Error::other("nama akun tidak sah"))?;
+    let p = login::login(user, password, challenge, mac_address()).ok_or_else(|| {
+        Error::other(
+            "nama akun (maks. 60) dan password (maks. 40) harus diisi, tanpa huruf beraksen",
+        )
+    })?;
     c.send(&p)
 }
 
-fn check_ack(packet: &[u8]) -> Result<()> {
-    let reason = match login::parse_login_ack(packet).map_err(invalid)? {
-        0 => return Ok(()),
-        -3 => "nama akun atau password salah".to_owned(),
-        -4 => "akun diblokir".to_owned(),
-        -5 => "akun sedang dipakai login; sesi lama diputus server, coba lagi".to_owned(),
-        -6 => "server sedang maintenance".to_owned(),
-        -11 => "versi client ditolak".to_owned(),
+/// Reasons as in the client's own message table (`0x878e90`, `0x86f520`).
+fn refusal(code: i32) -> String {
+    match code {
+        -2 | -3 | -20 => "nama akun atau password salah".into(),
+        -4 => "akun dikunci: password salah 5 kali, atau diblokir server Lumeris".into(),
+        -5 => "akun sedang dipakai login; sesi lama diputus server, coba lagi".into(),
+        -6 => "server sedang maintenance".into(),
+        -7 => "akun diblokir, hubungi GM".into(),
+        -11 => "masa berlaku akun habis, atau versi client ditolak server Lumeris".into(),
+        -14..=-12 => "akun belum terdaftar atau diblokir".into(),
+        -30 => "password sekali pakai dari web sudah kedaluwarsa".into(),
         n => format!("kode {n}"),
-    };
-    Err(Error::other(format!("login ditolak: {reason}")))
+    }
 }
 
-/// Server names and login server addresses from the validation server.
-fn server_list(addr: &str, account: Option<(&str, &str)>) -> Result<Vec<(String, String)>> {
-    let (mut c, challenge) = connect(addr)?;
-    if let Some(account) = account {
-        send_login(&mut c, account, challenge)?;
+fn check_ack(server: Server, packet: &[u8]) -> Result<bool> {
+    match readable(server.parse_login_ack(packet)) {
+        None => Ok(false),
+        Some(0) => Ok(true),
+        Some(n) => Err(Error::other(format!("login ditolak: {}", refusal(n)))),
     }
-    // This server first accepts every login, then sends a second ack if it refuses, so an accepted login is only
-    // certain once the list arrives.
-    c.send(&login::ASK_SERVER_LIST)?;
+}
+
+/// Server names and login server addresses. The connection stays open next to the login server's, as in the client.
+/// Without an account this only looks at the list, which the client never does.
+fn server_list(
+    addr: &str,
+    account: Option<(&str, &str)>,
+) -> Result<(Connection, Vec<ServerEntry>)> {
+    let (mut c, challenge) = greet(Server::Validation, TcpStream::connect(addr)?)?;
+    match account {
+        Some(account) => send_login(&mut c, account, challenge)?,
+        None => c.send(&login::ASK_SERVER_LIST)?,
+    }
     let mut servers = Vec::new();
     loop {
         let (op, p) = c.recv()?;
         match op {
-            login::S_LOGIN_ACK => check_ack(&p)?,
-            login::S_SERVER_ENTRY => {
-                servers.push(login::parse_server_entry(&p).map_err(invalid)?);
+            // Lumeris accepts every login first and refuses with a second ack.
+            login::S_LOGIN_ACK if check_ack(Server::Validation, &p)? => {
+                c.send(&login::ASK_LIST_READY)?;
             }
-            login::S_SERVER_LIST_END => return Ok(servers),
+            login::S_LIST_READY => match readable(login::parse_list_ready(&p)) {
+                Some(true) => c.send(&login::ASK_SERVER_LIST)?,
+                Some(false) => c.send(&login::ASK_LIST_READY)?,
+                None => {}
+            },
+            login::S_SERVER_LIST_START => servers.clear(),
+            login::S_SERVER_ENTRY => servers.extend(readable(login::parse_server_entry(&p))),
+            login::S_SERVER_LIST_END => return Ok((c, servers)),
             _ => {}
         }
     }
 }
 
-fn characters(addr: &str, account: (&str, &str)) -> Result<Vec<Character>> {
-    let (mut c, challenge) = connect(addr)?;
+/// Connects to a random address, and if that fails to another random one, which may be the same (`0x75c8a8`).
+fn connect_any(addresses: &[String]) -> Result<TcpStream> {
+    let pick = || {
+        let random = RandomState::new().build_hasher().finish() as usize;
+        let i = random.checked_rem(addresses.len());
+        i.map(|i| &addresses[i])
+            .ok_or_else(|| Error::other("server login tidak punya alamat"))
+    };
+    let first = TcpStream::connect(pick()?);
+    if first.is_err() && addresses.len() > 1 {
+        return TcpStream::connect(pick()?);
+    }
+    first
+}
+
+/// The characters, and the items worn in each slot.
+fn characters(
+    addresses: &[String],
+    account: (&str, &str),
+) -> Result<(Vec<Character>, [Vec<u32>; 4])> {
+    let (mut c, challenge) = greet(Server::Login, connect_any(addresses)?)?;
     send_login(&mut c, account, challenge)?;
+    let mut characters = Vec::new();
     loop {
         let (op, p) = c.recv()?;
         match op {
-            login::S_LOGIN_ACK => check_ack(&p)?,
-            login::S_CHAR_LIST => return login::parse_char_list(&p).map_err(invalid),
+            login::S_LOGIN_ACK => {
+                check_ack(Server::Login, &p)?;
+            }
+            login::S_CHAR_LIST => {
+                characters = readable(login::parse_char_list(&p)).unwrap_or(characters);
+            }
+            login::S_CHAR_EQUIP => {
+                if let Some(equipment) = readable(login::parse_char_equip(&p)) {
+                    return Ok((characters, equipment));
+                }
+            }
             _ => {}
         }
     }
+}
+
+/// The only server, or the one the user picks.
+fn choose(count: usize) -> Result<usize> {
+    if count == 1 {
+        return Ok(0);
+    }
+    eprint!("Pilih server (1-{count}): ");
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let choice = line
+        .trim()
+        .parse()
+        .ok()
+        .and_then(|n: usize| n.checked_sub(1));
+    choice
+        .filter(|&i| i < count)
+        .ok_or_else(|| Error::other("pilihan server tidak ada"))
 }
 
 /// Reads one line without showing it. `stty` fails harmlessly when stdin is not a terminal.
@@ -107,20 +195,24 @@ fn read_password() -> Result<String> {
 fn run(addr: &str, user: Option<&str>) -> Result<()> {
     let password = user.map(|_| read_password()).transpose()?;
     let account = user.zip(password.as_deref());
-    let servers = server_list(addr, account)?;
-    for (name, login_addr) in &servers {
-        println!("Server {name} ({login_addr})");
+    let (_validation, servers) = server_list(addr, account)?;
+    for (i, s) in servers.iter().enumerate() {
+        println!("Server {}: {} ({})", i + 1, s.name, s.addresses.join(", "));
     }
-    let (Some(account), Some((_, login_addr))) = (account, servers.first()) else {
+    let Some(account) = account.filter(|_| !servers.is_empty()) else {
         return Ok(());
     };
-    let chars = characters(login_addr, account)?;
+    let server = &servers[choose(servers.len())?];
+    let (chars, equipment) = characters(&server.addresses, account)?;
     println!("{} karakter:", chars.len());
     for c in chars {
         println!(
             "  [{}] {}  level {}  job {}  ras {}  gender {}  map {}",
             c.slot, c.name, c.level, c.job, c.race, c.gender, c.map_id
         );
+        let worn = equipment[c.slot].iter().filter(|&&id| id != 0);
+        let worn: Vec<_> = worn.map(u32::to_string).collect();
+        println!("      perlengkapan: {}", worn.join(" "));
     }
     Ok(())
 }
