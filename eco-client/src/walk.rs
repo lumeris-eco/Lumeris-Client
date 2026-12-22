@@ -87,12 +87,22 @@ impl Walker {
         Vec3::new(self.at.x, map.ground(self.at.x, self.at.y), self.at.y)
     }
 
+    /// Which way it looks: 0 is south, 90 west.
+    pub fn degrees(&self) -> i32 {
+        self.degrees
+    }
+
     pub fn rotation(&self) -> Quat {
         self.turned
     }
 
     pub fn cell(&self) -> (i32, i32) {
         self.cell
+    }
+
+    /// The cell it goes to, or stands in.
+    pub fn goal(&self, map: &Map) -> (i32, i32) {
+        cell(map, self.target)
     }
 
     /// Stands there at once.
@@ -336,12 +346,23 @@ impl Player {
             return packets;
         }
         if event > 0 && event != self.event {
-            self.walker.stop();
-            packets.extend(self.report(centre(map, cell), map));
+            packets.extend(self.stay(map));
             packets.push(map::touch(event as u32));
         }
         self.event = event;
         packets
+    }
+
+    /// Stops in this cell, and tells the server.
+    pub fn stay(&mut self, map: &Map) -> Option<Vec<u8>> {
+        self.walker.stop();
+        self.report(centre(map, self.walker.cell), map)
+    }
+
+    /// Stops right here, and tells the server.
+    pub fn stop(&mut self, map: &Map) -> Option<Vec<u8>> {
+        self.walker.stop();
+        self.report(self.walker.at, map)
     }
 
     /// Nothing if cell and direction are still the same for the server.
@@ -360,6 +381,11 @@ impl Player {
             return None;
         }
         Some(map::step(at.x as i16, at.y as i16, degrees as u16, kind))
+    }
+
+    pub fn turn(&mut self, degrees: i32, map: &Map) -> Option<Vec<u8>> {
+        self.walker.turn(degrees);
+        self.tell(self.walker.at, map::STAND, map)
     }
 
     /// Turns on the spot to the nearest of eight directions.

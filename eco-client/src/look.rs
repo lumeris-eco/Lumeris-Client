@@ -6,6 +6,10 @@
 //! For maps: motions by weapon `0x903425` and `0x8e4350`, NPCs `0x963fc0`, monsters `0x960470`, partners `0x5576b0`.
 
 use crate::net::invalid;
+use crate::quests::Book;
+use crate::status_ui::Plan;
+use crate::words::Words;
+use crate::world_map::Atlas;
 use eco_assets::archive::Archive;
 use eco_assets::table::parse_table;
 use eco_protocol::login::Character;
@@ -43,14 +47,109 @@ pub struct Parts {
     pub slots: [String; 27],
     /// Number that replaces the colour of the legs, 0 for none.
     tights: u32,
+    /// Effect of a blow with it, 0 for none.
+    spark: u32,
     /// Plays the hovering animations of the DEM machine body.
     hovers: bool,
 }
 
-struct Item {
+/// A row of the item tables.
+pub struct Item {
     pict: u32,
     kind: String,
+    /// Its type as a number: the place in [`ITEM_TYPES`].
+    pub class: u8,
+    pub icon: u32,
+    pub name: String,
+    pub two_handed: bool,
+    /// Who it is used on.
+    pub target: String,
+    /// How far away that can be, in cells.
+    pub range: i32,
+    /// Male and female.
+    pub genders: [bool; 2],
+    /// A small picture over its own: for real money and rented, for real money, or cannot be exchanged (`0x8cac90`).
+    pub mark: Option<u32>,
+    /// What it is good for, with its lines.
+    pub about: String,
+    /// Columns 6 to 101 of its row, for [`Item::column`].
+    numbers: Box<[i32]>,
+    /// Columns 102 to 151: a bit for each job that can wear it.
+    jobs: u64,
+    /// Bought with real money.
+    pub cash: bool,
+    /// Never goes to anyone else (`0x951b10`).
+    pub locked: bool,
 }
+
+/// Columns of the item tables.
+pub const PRICE: usize = 6;
+pub const WEIGHT: usize = 7;
+pub const VOLUME: usize = 8;
+pub const WORN_VOLUME: usize = 9;
+pub const REPAIR: usize = 11;
+/// Belongs to an event.
+pub const EVENT: usize = 14;
+pub const DYE: usize = 16;
+pub const STACKABLE: usize = 17;
+pub const USABLE: usize = 19;
+/// The first of the races and requirements, in the order of the tables.
+pub const RACES: usize = 86;
+pub const LEVEL: usize = 92;
+pub const REBIRTH: usize = 93;
+pub const NEEDS: usize = 94;
+
+impl Item {
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    /// A number of its row, 0 for columns that are not kept.
+    pub fn column(&self, n: usize) -> i32 {
+        let kept = n.checked_sub(PRICE).and_then(|n| self.numbers.get(n));
+        kept.copied().unwrap_or(0)
+    }
+
+    /// Whether this job can wear it. The third jobs were added behind the others.
+    pub fn fits_job(&self, job: u32) -> bool {
+        let bit = match (job, job % 10) {
+            (0, _) => 0,
+            (120, _) => 49,
+            (_, 1) => 1 + job / 10 * 3,
+            (_, 3) => 2 + job / 10 * 3,
+            (_, 5) => 3 + job / 10 * 3,
+            (_, 7) => 37 + job / 10,
+            _ => return false,
+        };
+        self.jobs >> bit.min(63) & 1 != 0
+    }
+
+    /// 1 Emil, 2 Titania, 4 Dominion, 8 DEM.
+    pub fn races(&self) -> u32 {
+        let fits = |i: usize| u32::from(self.column(RACES + i) != 0) << i;
+        (0..4).map(fits).sum()
+    }
+}
+
+/// `0xcddb58`
+#[rustfmt::skip]
+const ITEM_TYPES: [&str; 131] = [
+    "NONE", "POTION", "FOOD", "MARIONETTE", "CSWAR_MARIO", "TREASURE_BOX", "CONTAINER", "TIMBER_BOX", "SEED", "FG_SEED", "IRIS_CARD",
+    "SKETCHBOOK", "DEMIC_CHIP", "GOLEM", "SCROLL", "SKILLBOOK", "MONEY", "CATALOG", "STAMP", "ITDGN_CREATE", "FURNITURE", "FREESCROLL",
+    "USE", "FACECHANGE", "EXEMOTION", "FG_GARDEN_FLOOR", "FG_STUMP_BASE", "FG_STUMP_SAIL", "FG_GARDEN_MODELHOUSE",
+    "FG_GARDEN_CUSTOMHOUSE", "FG_HOUSE_ROOF", "FG_HOUSE_WALL", "FG_ROOM_FLOOR", "FG_ROOM_WALL", "FG_FLYING_SAIL", "FF_BODY",
+    "FF_FLOOR", "FF_CASTLE", "FF_ROOM_FLOOR", "FF_ROOM_WALL", "FF_BOOTH", "FF_ATTRACTION_UNIT", "PETFOOD", "BAIT_ANIMAL",
+    "BAIT_INSECT", "BAIT_BIRD", "BAIT_WATER_ANIMAL", "ROBOT_GROW_ATKHIT", "ROBOT_GROW_MAGSKLHIT", "ROBOT_GROW_ATKDAM",
+    "ROBOT_GROW_MAGSKLDAM", "ROBOT_GROW_CRIHIT", "ROBOT_GROW_MEAL", "ANOTHER_PIECE", "HELM", "ACCESORY_HEAD", "ACCESORY_FACE",
+    "ACCESORY_NECK", "ACCESORY_FINGER", "ARMOR_UPPER", "ARMOR_LOWER", "BACKPACK", "COAT", "SHOES", "SHIELD", "ARROW", "BULLET", "SOCKS",
+    "OVERALLS", "SLACKS", "BOOTS", "LONGBOOTS", "FULLFACE", "ACCESORY_FACE1", "ACCESORY_FACE2", "ONEPIECE", "BODYSUIT", "HALFBOOTS",
+    "FACEBODYSUIT", "COSTUME", "EQ_ALLSLOT", "JOINT_SYMBOL", "EFFECT", "BACK_DEMON", "PET", "PARTNER", "RIDE_PET", "RIDE_PET_ROBOT",
+    "RIDE_PARTNER", "UNION_WEAPON", "UNION_COSTUME", "UNION_ACTCUBE", "UNION_FOOD", "SHORT_SWORD", "SWORD", "RAPIER", "CLAW", "KNUCKLE",
+    "HAMMER", "AXE", "SPEAR", "STAFF", "BOW", "GUN", "DUALGUN", "RIFLE", "HANDBAG", "LEFT_HANDBAG", "BOOK", "ROPE", "CARD", "THROW",
+    "WEDDING", "STRINGS", "DRUM", "ETC_WEAPON", "EXSWORD", "EXGUN", "PARTS_BLOW", "PARTS_SLASH", "PARTS_STAB", "PARTS_LONGRANGE",
+    "SETPARTS_BLOW", "SETPARTS_SLASH", "SETPARTS_STAB", "SETPARTS_LONGRANGE", "PARTS_HEAD", "PARTS_BODY", "PARTS_LEG", "PARTS_BACK",
+    "PEACE_WEAPON",
+];
 
 /// What a character does on the select screen.
 #[derive(Clone, Copy)]
@@ -95,6 +194,10 @@ pub struct Monster {
     /// Row of [`Tables::act`].
     pub set: u32,
     pub level: u32,
+    /// Its type, with marks like `_NODIR` in it.
+    pub kind: String,
+    /// What heals others hurts it (`0x5387d0`).
+    pub undead: bool,
     /// Of the name, for special ones (`0x8e4770`).
     pub color: Option<u32>,
 }
@@ -117,14 +220,22 @@ pub fn motion(number: u16) -> &'static str {
 
 pub struct Tables {
     pub npcs: Vec<Npc>,
+    /// How points are spent by themselves.
+    pub plan: Plan,
     pub monsters: HashMap<u32, Monster>,
+    /// Files of the small pictures for the box at the bottom (`npc_face_pict.csv`).
+    pub speakers: HashMap<u32, String>,
+    /// `npcgrp.csv`: file of the large picture, where it stands (left, middle, right) and how far down.
+    pub portraits: HashMap<u32, (String, u32, i32)>,
     /// Motions by set and by what is done.
     acts: HashMap<u32, Vec<u16>>,
+    /// Those that have several, for blows in a row.
+    rows: HashMap<(u32, usize), Vec<u16>>,
     /// `weapon_visible.csv`: by motion, for each kind of weapon.
     visible: HashMap<u16, Vec<u32>>,
     /// Look of a partner to its set.
     partner_sets: HashMap<u32, u32>,
-    items: HashMap<u32, Item>,
+    pub items: HashMap<u32, Item>,
     /// What an item looks like, by its pict id.
     picts: HashMap<u32, Parts>,
     /// Face number to the rest of its name.
@@ -142,6 +253,9 @@ pub struct Tables {
     pub partners: Vec<(u32, f32)>,
     /// The same for the DEM machine body: walking, hovering.
     dem_substitutes: HashMap<String, [String; 2]>,
+    pub words: Words,
+    pub quests: Book,
+    pub atlas: Atlas,
 }
 
 pub fn cell(row: &[String], i: usize) -> &str {
@@ -162,12 +276,46 @@ impl Tables {
             Ok::<_, std::io::Error>(parse_table(&bytes))
         };
 
+        let plan = Plan::new(
+            &table("status_assign.csv")?,
+            &table("status_assign_pri.csv")?,
+        );
+        let ids = |rows: Vec<Vec<String>>| rows.iter().map(|r| number(r, 0)).collect();
+        let locked: HashSet<u32> = ids(table("item_setlockflag.csv")?);
+        let rented: HashSet<u32> = ids(table("item_rental.csv")?);
         let mut items = HashMap::new();
         for name in ["", "2", "3", "4", "5", "6", "7"] {
             for row in table(&format!("item{name}.csv"))? {
                 let item = Item {
                     pict: number(&row, 1),
                     kind: cell(&row, 5).to_owned(),
+                    class: ITEM_TYPES
+                        .iter()
+                        .position(|&t| t == cell(&row, 5))
+                        .unwrap_or(0) as u8,
+                    icon: number(&row, 2),
+                    name: cell(&row, 3).to_owned(),
+                    two_handed: number(&row, 18) != 0,
+                    target: cell(&row, 32).to_owned(),
+                    range: number(&row, 34) as i32,
+                    genders: [90, 91].map(|i| number(&row, i) != 0),
+                    mark: match number(&row, 0) {
+                        id if number(&row, 177) != 0 && rented.contains(&id) => Some(10_000_008),
+                        _ if number(&row, 177) != 0 => Some(10_000_004),
+                        id if locked.contains(&id) || number(&row, 14) & 0x40 != 0 => {
+                            Some(10_000_007)
+                        }
+                        _ => None,
+                    },
+                    about: cell(&row, 175).replace("$R", "\n").replace("$r", "\n"),
+                    numbers: (PRICE..102)
+                        .map(|i| cell(&row, i).parse().unwrap_or(0))
+                        .collect(),
+                    jobs: (0..50)
+                        .map(|i| u64::from(number(&row, 102 + i) != 0) << i)
+                        .sum(),
+                    cash: number(&row, 177) != 0,
+                    locked: locked.contains(&number(&row, 0)),
                 };
                 items.insert(number(&row, 0), item);
             }
@@ -187,6 +335,7 @@ impl Tables {
                     body: [2, 3, 4, 36, 37, 38, 39].map(|i| cell(&row, i).to_owned()),
                     slots: from_fn(|i| cell(&row, 5 + i).to_owned()),
                     tights: number(&row, 33),
+                    spark: number(&row, 34),
                     hovers: false,
                 });
             }
@@ -224,6 +373,17 @@ impl Tables {
             }));
         }
         npcs.retain(|n| n.id > 0);
+        let speakers = table("npc_face_pict.csv")?;
+        let speakers = speakers
+            .iter()
+            .map(|r| (number(r, 0), cell(r, 1).to_owned()));
+        let speakers = speakers.collect();
+        let mut portraits = HashMap::new();
+        for r in table("npcgrp.csv")? {
+            let down = cell(&r, 4).parse().unwrap_or(0);
+            let portrait = (cell(&r, 1).to_owned(), number(&r, 3), down);
+            portraits.entry(number(&r, 0)).or_insert(portrait);
+        }
         let monsters = table("monster.csv")?;
         let monsters = monsters.iter().map(|r| {
             let monster = Monster {
@@ -232,6 +392,8 @@ impl Tables {
                 scale: real(r, 6),
                 set: number(r, 9),
                 level: number(r, 10),
+                kind: cell(r, 3).to_owned(),
+                undead: number(r, 8) != 0,
                 color: [
                     ("_FAKE", 0xFF6E_C7FF),
                     ("_CHRONICLE", 0xFFA7_57A8),
@@ -244,8 +406,14 @@ impl Tables {
             (number(r, 0), monster)
         });
         let acts = table("chr_act_tbl.csv")?;
+        let mut rows = HashMap::new();
+        for r in &acts {
+            for (i, cell) in r.iter().enumerate().filter(|(_, c)| c.contains('|')) {
+                let all = cell.split('|').filter_map(|m| m.trim().parse().ok());
+                rows.insert((number(r, 0), i), all.collect());
+            }
+        }
         let acts = acts.iter().map(|r| {
-            // TODO: of several motions in a cell only the first is used; the others are for blows in a row.
             let first = |cell: &String| cell.split('|').next()?.trim().parse().ok();
             let motions = r.iter().map(|cell| first(cell).unwrap_or(0)).collect();
             (number(r, 0), motions)
@@ -268,9 +436,13 @@ impl Tables {
             dem_substitutes.entry(text(&row, 0)).or_insert(motions);
         }
         Ok(Self {
+            speakers,
+            portraits,
+            plan,
             npcs,
             monsters: monsters.collect(),
             acts: acts.collect(),
+            rows,
             visible,
             partner_sets,
             items,
@@ -288,7 +460,17 @@ impl Tables {
                 .map(|r| (text(r, 0), text(r, 1)))
                 .collect(),
             dem_substitutes,
+            words: Words::open(data)?,
+            quests: Book::open(data)?,
+            atlas: Atlas::open(data)?,
         })
+    }
+
+    /// The effects that what somebody wears gives to a blow.
+    pub fn sparks(&self, outfit: &Outfit) -> Vec<u32> {
+        let worn = outfit.pictures.iter().take(14);
+        let sparks = worn.filter_map(|id| Some(self.picts.get(id)?.spark));
+        sparks.filter(|&id| id > 0).collect()
     }
 
     /// What a partner, a monster or an NPC is made of. Names may have the prefix of a player character, see [`borrowed`].
@@ -306,6 +488,21 @@ impl Tables {
     pub fn act(&self, set: u32, what: usize) -> &'static str {
         let row = self.acts.get(&set).or_else(|| self.acts.get(&0));
         motion(row.and_then(|r| r.get(what)).copied().unwrap_or(0))
+    }
+
+    /// All of them.
+    pub fn acts(&self, set: u32, what: usize) -> Vec<&'static str> {
+        match self.rows.get(&(set, what)) {
+            Some(all) => all.iter().map(|&m| motion(m)).collect(),
+            None => vec![self.act(set, what)],
+        }
+    }
+
+    /// The motion for one of several blows in a row.
+    pub fn act_nth(&self, set: u32, what: usize, nth: usize) -> &'static str {
+        let all = self.acts(set, what);
+        let one = all.get(nth % all.len().max(1));
+        one.copied().unwrap_or_default()
     }
 
     /// The set of a player character with these weapons (`0x903425`).

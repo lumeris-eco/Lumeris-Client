@@ -68,6 +68,11 @@ impl Lists {
             forbidden: words.iter().map(|w| fold(w)).collect(),
         })
     }
+
+    pub fn forbids(&self, text: &str) -> bool {
+        let folded = fold(text);
+        self.forbidden.iter().any(|word| folded.contains(word))
+    }
 }
 
 fn sample(row: &[String]) -> (usize, Character, Vec<u32>) {
@@ -590,8 +595,7 @@ impl CreateUi {
         if name.encode_utf16().count() < 2 {
             return self.message("GAME_CHRMAKE_NAME_MIN_ERR", text);
         }
-        let folded = fold(&name);
-        if lists.forbidden.iter().any(|word| folded.contains(word)) {
+        if lists.forbids(&name) {
             input.set("");
             if let Some(window) = self.desktop.window(MAIN) {
                 window.focus_on(NAME);

@@ -21,6 +21,9 @@ const FONTS: [(&str, u32); 4] = [
 pub const LINE: i32 = 14;
 /// The same for the small font.
 pub const SMALL: i32 = 12;
+/// Of the smallest one (slot 0). TODO: the client has the dots of MS Gothic there, this is smooth; add those once
+/// that font is at hand.
+pub const TINY: i32 = 10;
 const PAGE: u32 = 512;
 const CELL: u32 = 32;
 const CELLS: usize = ((PAGE / CELL) * (PAGE / CELL)) as usize;
@@ -61,7 +64,7 @@ fn opacity(coverage: f32) -> u8 {
 }
 
 impl Text {
-    /// `line` is [`LINE`] or [`SMALL`].
+    /// `line` is [`LINE`], [`SMALL`] or [`TINY`].
     pub fn open(line: i32) -> Result<Self> {
         let font = FONTS.iter().find_map(|(path, index)| {
             FontVec::try_from_vec_and_index(std::fs::read(path).ok()?, *index).ok()
@@ -70,7 +73,11 @@ impl Text {
             font.ok_or_else(|| Error::other("font Meiryo atau Hiragino Sans tidak ditemukan"))?;
         let em = font.units_per_em().unwrap_or(1000.0);
         // Guess: from memory of the font, not measured on Windows.
-        let (ascent, drawn) = if line == SMALL { (13, 14) } else { (15, 17) };
+        let (ascent, drawn) = match line {
+            TINY => (11, 12),
+            SMALL => (13, 14),
+            _ => (15, 17),
+        };
         Ok(Self {
             line,
             ascent,
@@ -81,6 +88,11 @@ impl Text {
             pages: Vec::new(),
             glyphs: HashMap::new(),
         })
+    }
+
+    /// From one line to the next.
+    pub fn line(&self) -> i32 {
+        self.line
     }
 
     pub fn advance(&self, c: char) -> i32 {
@@ -123,6 +135,12 @@ impl Text {
             left < 0
         });
         &line[..end.map_or(line.len(), |(i, _)| i)]
+    }
+
+    /// Starts over with its pictures, which the [`Ui`] has forgotten.
+    pub fn forget(&mut self) {
+        self.pages.clear();
+        self.glyphs.clear();
     }
 
     fn glyph(&mut self, ui: &mut Ui, c: char) -> Glyph {

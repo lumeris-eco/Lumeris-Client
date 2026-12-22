@@ -8,6 +8,7 @@ use crate::net::{self, Connection};
 use eco_protocol::DecodeError;
 use eco_protocol::login::{self, Character, Server, ServerEntry};
 use eco_protocol::map::{self, News};
+use eco_protocol::social::Social;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::Error;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -491,6 +492,11 @@ impl Session {
             login::S_DELETE_ACK => {
                 if let Some(code) = readable(login::parse_delete_ack(&p)) {
                     self.tell(Event::Deleted(code));
+                }
+            }
+            _ if self.map.is_some() => {
+                if let Some(Some(social)) = readable(Social::parse_login(op, &p)) {
+                    self.tell(Event::Map(News::Social(social)));
                 }
             }
             _ => {}

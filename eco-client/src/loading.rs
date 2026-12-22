@@ -73,6 +73,8 @@ pub struct Loading {
     figure: Option<Figure>,
     phase: Phase,
     fade: Fade,
+    /// A script wants it to end in white (`0x920e10`).
+    pub white: bool,
     /// Getting ready took a while that must not count.
     fresh: bool,
 }
@@ -105,6 +107,7 @@ impl Loading {
             figure: None,
             phase: Phase::Showing,
             fade: Fade::default(),
+            white: false,
             fresh: true,
         })
     }
@@ -165,6 +168,7 @@ impl Loading {
             Phase::Loading if done => {
                 self.phase = Phase::Hiding;
                 self.fade.cover_in(FADE_SECONDS);
+                self.fade.white = self.white;
             }
             Phase::Hiding => return !self.fade.running(),
             _ => {}

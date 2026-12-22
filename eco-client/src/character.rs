@@ -24,7 +24,7 @@ use std::rc::Rc;
 
 pub struct Piece {
     /// See [`Renderer::upload`]: the base of its part plus its place in the model file (`0x938230`).
-    order: u32,
+    pub order: u32,
     pub mesh: Mesh,
     texture: Texture,
     /// For a material that mixes two.
@@ -33,6 +33,8 @@ pub struct Piece {
     pub movement: Name,
     pub material: Material,
     context: Context,
+    /// Of the model it belongs to (`0x940390`), 0 for none.
+    pub effect: u16,
 }
 
 impl Piece {
@@ -87,6 +89,10 @@ pub struct Character {
     hidden: Vec<(&'static str, &'static [&'static str])>,
     /// Those of the current motion, or of the last one that this figure was loaded with.
     bare: &'static [&'static str],
+    /// The effects that the last step has started, None where it stops them.
+    pub shown: Vec<Option<u32>>,
+    /// The clip came to where it hits, in the last step.
+    pub struck: bool,
 }
 
 /// Draw order of the parts by slot, `0xb7d970`. The body has 100, the pieces added to it 0.
@@ -175,7 +181,10 @@ impl Archives {
             }
             let before = pieces.last().map(|p: &Piece| &p.texture);
             match self.piece(order, mesh, material, before) {
-                Ok(piece) => pieces.push(piece),
+                Ok(piece) => pieces.push(Piece {
+                    effect: attr.effect,
+                    ..piece
+                }),
                 Err(e) => eprintln!("Sebagian model tidak digambar: {e}"),
             }
         }
@@ -225,6 +234,7 @@ impl Archives {
             movement: std::mem::take(&mut material.movement),
             material,
             context,
+            effect: 0,
         })
     }
 
@@ -379,9 +389,34 @@ pub fn crosses(boxes: &[HitBox], root: Mat4, eye: Vec3, direction: Vec3) -> bool
     })
 }
 
+/// Whether an event of a clip is a hit; one text can hold several (`0x900210`).
+fn hits(event: &[u8]) -> bool {
+    let mut commands = event.split(|&c| c == b',');
+    commands.any(|c| c.trim_ascii() == b"HIT")
+}
+
 /// Time after `dt` seconds in a looping clip that ends at `end`.
 fn advance(time: f32, dt: f32, end: f32) -> f32 {
     wrap(time + dt * 1000.0, end)
+}
+
+/// The effects that an event of a clip starts, None where it stops them (`0x900210`). One EFF can name several.
+fn shown(event: &str) -> Vec<Option<u32>> {
+    let commands = event.split(',').map(str::trim);
+    let deeds = commands.flat_map(|c| match c.strip_prefix("EFF ") {
+        Some(numbers) => {
+            let numbers = numbers.split_whitespace();
+            numbers.filter_map(|n| n.parse().ok().map(Some)).collect()
+        }
+        None if c == "DELEFF" => vec![None],
+        None => Vec::new(),
+    });
+    deeds.collect()
+}
+
+/// Whether an effect of a model is to be seen. These two only move pictures, see [`crate::scenery::movement`].
+pub fn shows(effect: u32) -> bool {
+    !matches!(effect, 0 | 9301 | 9302)
 }
 
 /// Starts over at `end`.
@@ -395,7 +430,7 @@ pub fn wrap(time: f32, end: f32) -> f32 {
 
 /// Everything from the game's data folder that characters are made of.
 pub struct Wardrobe {
-    archives: Archives,
+    pub archives: Archives,
     pub tables: Rc<Tables>,
 }
 
@@ -551,6 +586,8 @@ impl Wardrobe {
             once: false,
             hidden: Vec::new(),
             bare: &[],
+            shown: Vec::new(),
+            struck: false,
         })
     }
 
@@ -583,6 +620,8 @@ impl Wardrobe {
             once: false,
             hidden: Vec::new(),
             bare: &[],
+            shown: Vec::new(),
+            struck: false,
         })
     }
 }
@@ -682,12 +721,24 @@ impl Character {
         clip.is_none_or(|(_, clip)| body.fade.is_none() && body.time >= clip.end())
     }
 
+    /// Whether the clip for `motion` says when it hits.
+    pub fn strikes(&self, motion: &str) -> bool {
+        let clips = self.parts.iter().flat_map(|p| &p.clips);
+        let mut own = clips.filter(|(m, _)| *m == motion);
+        own.any(|(_, clip)| clip.events.iter().any(|(_, text)| hits(text)))
+    }
+
     /// Moves the animation on by `dt` seconds. Gives the sounds that it makes meanwhile (`0x900210`, `0x8ffb90`).
     pub fn advance(&mut self, dt: f32) -> Vec<u32> {
         let mut events = Vec::new();
         for part in &mut self.parts {
             part.advance(dt, self.once, &mut events);
         }
+        let deeds = events
+            .iter()
+            .flat_map(|e| shown(&String::from_utf8_lossy(e)));
+        self.shown = deeds.collect();
+        self.struck = events.iter().any(|e| hits(e));
         let events = events.iter().map(|e| String::from_utf8_lossy(e));
         let sounds = events.flat_map(|e| {
             let commands = e.split(',').filter_map(|c| c.trim().strip_prefix("SE "));
@@ -720,6 +771,37 @@ impl Character {
         Some((bone.position.into(), Quat::from_array(bone.rotation)))
     }
 
+    /// The effects of its models, each with the socket of its part, which is empty for the body.
+    pub fn effects(&self) -> Vec<(Vec<u8>, u32)> {
+        let mut all = Vec::new();
+        for part in &self.parts {
+            let socket = part.socket.clone().unwrap_or_default().into_bytes();
+            for number in part.pieces.iter().map(|p| p.effect.into()) {
+                let one = (socket.clone(), number);
+                if shows(number) && !all.contains(&one) {
+                    all.push(one);
+                }
+            }
+        }
+        all
+    }
+
+    /// Where a point is, of the body or, after the socket of a part and a space, of that part (`0x97b500`).
+    pub fn bone(&self, root: Mat4, name: &[u8]) -> Option<Mat4> {
+        let body = &self.parts[0];
+        let pose = Pose::new(&body.skeleton, body.clip(), root);
+        let mut names = name.split(|&c| c == b' ').filter(|n| !n.is_empty());
+        let first = names.next()?;
+        let at = pose.socket(&body.skeleton, first)?;
+        let Some(name) = names.next() else {
+            return Some(at);
+        };
+        let mut parts = self.parts.iter();
+        let part = parts.find(|p| p.socket.as_ref().is_some_and(|s| s.as_bytes() == first))?;
+        let at = at * Mat4::from_scale(Vec3::splat(part.scale));
+        Pose::new(&part.skeleton, part.clip(), at).socket(&part.skeleton, name)
+    }
+
     /// Puts the character at `root` in its current pose. `alpha`: how solid it is.
     pub fn place(&self, renderer: &Renderer, drawables: &[Drawable], root: Mat4, alpha: f32) {
         let body = &self.parts[0];
@@ -746,6 +828,13 @@ impl Character {
 mod tests {
     use super::*;
     use crate::look::tests::look;
+
+    #[test]
+    fn effects_of_motions() {
+        assert_eq!(shown("SE 12,EFF 6034, DELEFF"), [Some(6034), None]);
+        assert_eq!(shown("EFF 4901 4902"), [Some(4901), Some(4902)]);
+        assert!(shown("HIT,EFF").is_empty());
+    }
 
     #[test]
     fn hands_stay_empty_until_the_next_motion_is_loaded() {

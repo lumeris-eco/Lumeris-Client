@@ -4,12 +4,16 @@
 //! mouse `0x915880` and `0x915a10`, turning to a direction `0x8ba050`, entering a map `0x911850`, cameras of the
 //! shadows `0x8b84b0` and `0x8bb5e0`. The limits are those of the file before it was patched.
 
+use crate::walls;
+use eco_assets::dgp::Wall;
 use glam::camera::lh::{proj::directx, view::look_at_mat4};
-use glam::{Mat4, Vec3, Vec4Swizzles};
+use glam::{Mat4, Vec2, Vec3, Vec4Swizzles};
 use std::f32::consts::{FRAC_PI_4, PI, TAU};
 
 const TURN_SECONDS: f32 = 0.2;
 const PER_PIXEL: f32 = 0.2 * PI / 180.0;
+/// That the eye keeps to what is in its way.
+const ROOM: f32 = 50.0;
 /// Far enough for the sky.
 const SKY_FAR: f32 = 300_000.0;
 
@@ -33,6 +37,10 @@ pub struct Camera {
     /// Where the mouse was, while it drags the camera.
     drag: Option<(f32, f32)>,
     target: Vec3,
+    /// How far an effect moves the eye to the right and up (`0x9a04e0`).
+    pub shake: Vec2,
+    /// Where the eye is and how far it looks down, if something is in its way.
+    held: Option<(Vec3, f32)>,
 }
 
 impl Camera {
@@ -46,6 +54,8 @@ impl Camera {
             turn: None,
             drag: None,
             target: Vec3::Y * 75.0,
+            shake: Vec2::ZERO,
+            held: None,
         }
     }
 
@@ -53,6 +63,7 @@ impl Camera {
     pub fn enter(&mut self, open_sky: bool) {
         self.open_sky = open_sky;
         self.drag = None;
+        self.held = None;
         self.tilt(0.0);
     }
 
@@ -100,11 +111,9 @@ impl Camera {
     }
 
     fn tilt(&mut self, by: f32) {
-        // TODO: the client goes down to -20 degrees under an open sky, where the walls of `map/dgp` hold the camera
-        // above the ground; allow it once those are read.
         let (low, high) = match self.open_sky {
             false => (0.349_065_87, 1.293_157),
-            true => (0.0, 1.553_343),
+            true => (-0.349_065_87, 1.553_343),
         };
         self.pitch = (self.pitch + by).clamp(low, high);
     }
@@ -163,11 +172,52 @@ impl Camera {
         from + way * time / TURN_SECONDS
     }
 
+    /// Keeps the eye out of the ground and out of houses (`0x8b8a80`), once it is known where it looks.
+    pub fn avoid(&mut self, walls: &[Wall]) {
+        self.held = None;
+        let place = self.steady();
+        let (mut eye, right) = (place.w_axis.xyz(), place.x_axis.xyz());
+        let away = (eye - self.target).normalize_or_zero();
+        let first = walls::hit(walls, self.target, away, self.distance() + ROOM);
+        if let Some(far) = first {
+            eye = self.target + away * (far - ROOM);
+        }
+        for way in [-Vec3::Y, -right, right] {
+            if let Some(far) = walls::hit(walls, eye, way, ROOM) {
+                eye += way * (far - ROOM);
+            }
+        }
+        // Close behind the head it looks level.
+        let near = eye.distance(self.target);
+        let pitch = match first {
+            Some(_) if self.open_sky && self.pitch >= 0.0 && near < 400.0 => {
+                self.pitch * ((near - 300.0) * 0.01).clamp(0.0, 1.0)
+            }
+            _ => self.pitch,
+        };
+        self.held = Some((eye, pitch));
+    }
+
+    /// Whatever is in the way, an effect still moves the eye.
     fn place(&self) -> Mat4 {
+        self.steady() * Mat4::from_translation(self.shake.extend(0.0))
+    }
+
+    fn steady(&self) -> Mat4 {
+        if let Some((eye, pitch)) = self.held {
+            return Mat4::from_translation(eye)
+                * Mat4::from_rotation_y(self.shown_yaw())
+                * Mat4::from_rotation_x(pitch);
+        }
         Mat4::from_translation(self.target)
             * Mat4::from_rotation_y(self.shown_yaw())
             * Mat4::from_rotation_x(self.pitch)
             * Mat4::from_translation(Vec3::new(0.0, 0.0, -self.distance()))
+    }
+
+    /// Its right, up and ahead are the first three columns.
+    pub fn facing(&self) -> Mat4 {
+        self.place()
     }
 
     pub fn eye(&self) -> Vec3 {
@@ -275,6 +325,41 @@ mod tests {
             let feet = shadow * Vec3::ZERO.extend(1.0);
             assert!((feet.w - height).abs() < height * 0.001, "{}", feet.w);
         }
+    }
+
+    #[test]
+    fn walls_stop_the_eye() {
+        let square = |z: f32| {
+            let [a, b, c] = [[-9e3, 9e3, z], [0.0, -9e3, z], [9e3, 9e3, z]];
+            Wall {
+                low: [-9e3, -9e3, z],
+                high: [9e3, 9e3, z],
+                triangles: vec![[a, b, c], [a, c, b]],
+            }
+        };
+        let mut camera = camera(true, 0.0);
+        camera.pitch = 0.0;
+        camera.avoid(&[square(-1000.0)]);
+        assert!(camera.eye().distance(Vec3::new(0.0, 112.0, -950.0)) < 0.1);
+        camera.avoid(&[square(-1600.0)]);
+        assert!(camera.eye().distance(Vec3::new(0.0, 112.0, -1500.0)) < 0.1);
+        // It looks level when it is this near, and half as far down a bit further away.
+        for (z, part) in [(-300.0, 0.0), (-400.0, 0.5)] {
+            camera.pitch = 0.02;
+            camera.avoid(&[square(z)]);
+            let down = camera.place().z_axis.y.asin();
+            assert!((down + 0.02 * part).abs() < 0.001, "{down}");
+        }
+        // An effect moves the eye from there, which does not count for the next frame.
+        camera.pitch = 0.0;
+        camera.shake = Vec2::new(3.0, 0.0);
+        for _ in 0..2 {
+            camera.avoid(&[square(-1000.0)]);
+            assert!(camera.eye().distance(Vec3::new(3.0, 112.0, -950.0)) < 0.5);
+        }
+        camera.shake = Vec2::ZERO;
+        camera.avoid(&[]);
+        assert!((camera.eye().distance(camera.target) - 1500.0).abs() < 0.1);
     }
 
     #[test]

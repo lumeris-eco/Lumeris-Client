@@ -1,10 +1,11 @@
 //! Draws what `eco-assets` reads. The original uses Direct3D 8; this uses wgpu with the same render states.
 
+pub mod effect;
 pub mod material;
 pub mod pose;
 pub mod ui;
 
-use eco_assets::{attr, ese::Fog, mrb::Mesh, tex::Texture};
+use eco_assets::{attr, ese::Fog, mrb::Mesh, mrb::Vertex, tex::Texture};
 use glam::{Mat4, Vec3, Vec4};
 use material::{Blend, Context, LIGHT, Pass};
 use wgpu::util::DeviceExt;
@@ -20,7 +21,13 @@ const ROUND_SHADOW: f32 = 32.0;
 const CAMERA_SIZE: u64 = 128 + 48;
 /// Of `uv_offset` in the shader's material.
 const UV_OFFSET: u64 = 56;
-const BLENDS: [Blend; 4] = [Blend::Off, Blend::Alpha, Blend::Add, Blend::Tint];
+const BLENDS: [Blend; 5] = [
+    Blend::Off,
+    Blend::Alpha,
+    Blend::Add,
+    Blend::Tint,
+    Blend::Light,
+];
 /// Position, normal, UV, colour, weights and bones.
 const VERTEX_SIZE: usize = 12 + 12 + 8 + 4 + 12 + 4;
 
@@ -47,6 +54,7 @@ pub struct Renderer {
     pub outlines: bool,
     shader: wgpu::ShaderModule,
     pipeline_layout: wgpu::PipelineLayout,
+    quads: effect::Kit,
     /// For the screen.
     screen: Pipelines,
     /// For pictures with one sample in a pixel.
@@ -78,6 +86,8 @@ struct Pipelines {
     /// See [`fill_index`].
     fills: Vec<wgpu::RenderPipeline>,
     outline: wgpu::RenderPipeline,
+    /// By their blend.
+    quads: [wgpu::RenderPipeline; 4],
 }
 
 /// A mesh on the GPU with its material.
@@ -131,6 +141,14 @@ pub struct Layers<'a> {
     pub fading: Vec<&'a Drawable>,
     /// Parts of the ground that one can see through.
     pub over: Vec<&'a Drawable>,
+    /// The models of effects, each drawn after the one before.
+    pub effects: Vec<&'a [Drawable]>,
+    /// And their flat pictures, in the order they are drawn.
+    pub quads: &'a [effect::Quad],
+    /// The sun, behind everything but the sky, and what its light does in the lens.
+    pub sun: Vec<&'a Drawable>,
+    pub glare: Vec<&'a Drawable>,
+    pub weather: Vec<&'a Drawable>,
 }
 
 /// One list of a frame, with the camera that sees it.
@@ -139,6 +157,7 @@ struct Layer<'a> {
     drawables: Vec<&'a Drawable>,
     /// Only the see-through copies instead of only the others.
     faint: bool,
+    quads: &'a [effect::Quad],
 }
 
 fn matrix_bytes(m: Mat4) -> impl Iterator<Item = u8> {
@@ -187,6 +206,14 @@ fn blend_state(blend: Blend) -> Option<wgpu::BlendState> {
         Blend::Alpha => Some(wgpu::BlendState::ALPHA_BLENDING),
         Blend::Add => onto(wgpu::BlendFactor::One),
         Blend::Tint => onto(wgpu::BlendFactor::Src),
+        Blend::Light => Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::SrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent::OVER,
+        }),
     }
 }
 
@@ -270,6 +297,7 @@ struct Model<'a> {
     device: &'a wgpu::Device,
     shader: &'a wgpu::ShaderModule,
     layout: &'a wgpu::PipelineLayout,
+    quads: &'a effect::Kit,
     samples: u32,
 }
 
@@ -286,6 +314,7 @@ impl Model<'_> {
             shader,
             layout,
             samples,
+            ..
         } = self;
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(kind),
@@ -337,7 +366,7 @@ impl Model<'_> {
     }
 
     fn pipelines(&self) -> Pipelines {
-        let fills = (0..32).map(|i| {
+        let fills = (0..40).map(|i| {
             let cull = Some(wgpu::Face::Back).filter(|_| i & 1 != 0);
             let depth = Depth {
                 test: i & 4 != 0,
@@ -356,6 +385,7 @@ impl Model<'_> {
             samples: self.samples,
             fills: fills.collect(),
             outline,
+            quads: self.quads.pipelines(self.device, self.samples),
         }
     }
 }
@@ -498,10 +528,12 @@ impl Renderer {
         let (shadow_camera, shadow_camera_group) = camera(&ramp);
         let spot = upload_texture(&device, &queue, spot);
         let (round, round_group) = round_shadow(&device, &spot);
+        let quads = effect::Kit::new(&device, &camera_layout);
         let model = Model {
             device: &device,
             shader: &shader,
             layout: &pipeline_layout,
+            quads: &quads,
             samples: 1,
         };
         Self {
@@ -514,6 +546,7 @@ impl Renderer {
             round_group,
             shader,
             pipeline_layout,
+            quads,
             shadow_map,
             device,
             queue,
@@ -538,6 +571,7 @@ impl Renderer {
                 device: &self.device,
                 shader: &self.shader,
                 layout: &self.pipeline_layout,
+                quads: &self.quads,
                 samples,
             };
             self.screen = model.pipelines();
@@ -665,6 +699,58 @@ impl Renderer {
         self.queue.write_buffer(&drawable.bones, 0, &bytes);
     }
 
+    /// A square of size 1 in the plane of x and y, for any number of copies up to `room`. `color` is blue, green, red.
+    pub fn flat(
+        &self,
+        picture: &Texture,
+        context: &Context,
+        [b, g, r]: [u8; 3],
+        room: usize,
+    ) -> Drawable {
+        let corner = |x: f32, y: f32| Vertex {
+            position: [x, y, 0.0],
+            normal: [0.0, 0.0, -1.0],
+            uv: [x + 0.5, 0.5 - y],
+            color: [b, g, r, 255],
+            weights: [1.0, 0.0, 0.0],
+            bones: [0; 3],
+        };
+        let mesh = Mesh {
+            name: Vec::new(),
+            vertices: [(-0.5, 0.5), (0.5, 0.5), (0.5, -0.5), (-0.5, -0.5)]
+                .map(|(x, y)| corner(x, y))
+                .into(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            palette: Vec::new(),
+        };
+        let material = attr::Material {
+            node: Vec::new(),
+            context: Vec::new(),
+            textures: [const { Vec::new() }; 4],
+            movement: Vec::new(),
+            diffuse: [1.0; 4],
+            ambient: [1.0; 4],
+            specular: [0.0; 4],
+            emissive: [0.0; 4],
+            power: 0.0,
+            visible: true,
+        };
+        let cover = Cover {
+            texture: picture,
+            second: None,
+            material: &material,
+            context,
+        };
+        self.upload(0, &mesh, &cover, room)
+    }
+
+    /// Places copies that are each solid in their own way.
+    pub fn set_flat(&self, drawable: &mut Drawable, copies: &[(Mat4, f32)]) {
+        (drawable.copies, drawable.faint) = (copies.len() as u32, 0);
+        let bytes = bone_bytes(copies.iter().copied());
+        self.queue.write_buffer(&drawable.bones, 0, &bytes);
+    }
+
     /// Whether a skinned mesh is drawn, and if it is see-through.
     pub fn show(&self, drawable: &mut Drawable, visible: bool, faint: bool) {
         drawable.copies = visible.into();
@@ -676,6 +762,13 @@ impl Renderer {
         let bytes = offset.map(f32::to_le_bytes);
         self.queue
             .write_buffer(&drawable.uniform, UV_OFFSET, bytes.as_flattened());
+    }
+
+    /// Gives a mesh another material than it was uploaded with, and moves its picture.
+    pub fn repaint(&self, drawable: &Drawable, material: &attr::Material, offset: [f32; 2]) {
+        let bytes = drawable.context.fill.uniform(material);
+        self.queue.write_buffer(&drawable.uniform, 0, &bytes);
+        self.move_picture(drawable, offset);
     }
 
     /// Clears `target` to black, as the client does, and draws the room, then all characters together. `shadow` is
@@ -723,10 +816,15 @@ impl Renderer {
             camera: &self.clear_camera_group,
             drawables: drawables.clone(),
             faint: true,
+            quads: &[],
         });
-        let sky = Layer {
+        let [sky, sun, glare] = [layers.sky, layers.sun, layers.glare].map(|drawables| Layer {
             camera: &self.sky_camera_group,
-            ..self.layer(layers.sky)
+            ..self.layer(drawables)
+        });
+        let weather = Layer {
+            camera: &self.clear_camera_group,
+            ..self.layer(layers.weather)
         };
         let solid = [
             layers.ground,
@@ -737,7 +835,25 @@ impl Renderer {
             layers.over,
         ];
         let solid = solid.map(|drawables| self.layer(drawables));
-        let all = [sky].into_iter().chain(solid).chain(faint);
+        // Whether they come before or after the ground of the same pass was not traced.
+        let models = layers.effects.into_iter();
+        // No fog on them (`0x9a0d00`), which would light up what is black in them.
+        let models = models.map(|drawables| Layer {
+            camera: &self.clear_camera_group,
+            ..self.layer(drawables.iter().collect())
+        });
+        let quads = Layer {
+            quads: layers.quads,
+            ..self.layer(Vec::new())
+        };
+        let effects = models.chain([quads]);
+        // The order of the client: effects, the light in the lens, weather, then what is see-through (`0x607d70`).
+        let all = [sky, sun]
+            .into_iter()
+            .chain(solid)
+            .chain(effects)
+            .chain([glare, weather])
+            .chain(faint);
         let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
         self.draw_layers(&mut encoder, target, &self.screen, clear, all);
         self.queue.submit([encoder.finish()]);
@@ -748,6 +864,7 @@ impl Renderer {
             camera: &self.camera_group,
             drawables,
             faint: false,
+            quads: &[],
         }
     }
 
@@ -860,6 +977,7 @@ impl Renderer {
             let first = |d: &Drawable| contexts.iter().position(|c| **c == d.context);
             list.sort_by_cached_key(|d| (d.order, first(d)));
             self.draw_sorted(&mut pass, pipelines, list, layer.faint);
+            self.draw_quads(&mut pass, &pipelines.quads, layer.quads);
         }
     }
 

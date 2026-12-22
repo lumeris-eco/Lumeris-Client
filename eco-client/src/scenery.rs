@@ -3,20 +3,29 @@
 //! From eco.exe: loading `0x8a61d0`, placed objects `0x8ad3e0`, `0x8ad9f0` and `0x8adfa0`, loose ones `0x8a1710`,
 //! `0x8a1e10` and `0x8a2250`, sky `0x8b3810`, moving water `0x9a25e0` and `0x9bb2b0`.
 
-use crate::character::{Archives, Loaded, Piece, crosses, wrap};
+use crate::character::{Archives, Loaded, Piece, crosses, shows, wrap};
+use crate::effect::{GENERAL, MODEL};
+use crate::flare::{Between, Flare, Shine};
 use crate::look::{cell, number};
 use crate::net::invalid;
+use crate::show::Lasting;
+use crate::walls;
+use crate::weather::Fall;
 use eco_assets::anim::{Clip, parse_clip};
 use eco_assets::archive::Archive;
+use eco_assets::dgp::{Wall, parse_walls};
+use eco_assets::eef::parse_eef;
 use eco_assets::ese::{Environment, parse_ese};
 use eco_assets::map::{Map, parse_map};
 use eco_assets::mapobj::{parse_kinds, parse_objects};
 use eco_assets::mof::parse_mof;
 use eco_assets::mrb::{HitBox, Name, Skeleton};
 use eco_assets::table::parse_table;
+use eco_assets::tex::{Texture, parse_texture};
+use eco_assets::wcd::{Weather, parse_wcd};
 use eco_render::pose::Pose;
 use eco_render::{Drawable, Layers, Renderer};
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3};
 use std::collections::BTreeMap;
 use std::io::Result;
 use std::path::Path;
@@ -33,11 +42,20 @@ struct Spot {
     solid: bool,
 }
 
-struct Model {
-    skeleton: Skeleton,
+pub struct Model {
+    pub skeleton: Skeleton,
     boxes: Vec<HitBox>,
-    pieces: Vec<Piece>,
-    clip: Option<Clip>,
+    pub pieces: Vec<Piece>,
+    /// Simpler ones for some of them, with the same number, to see from afar.
+    simple: Vec<Piece>,
+    pub clip: Option<Clip>,
+}
+
+impl Model {
+    fn simple(&self, piece: &Piece) -> Option<&Piece> {
+        let mut same = self.simple.iter().filter(|p| p.order == piece.order);
+        same.find(|p| p.mesh.palette.is_empty() && piece.mesh.palette.is_empty())
+    }
 }
 
 impl From<Loaded> for Model {
@@ -51,6 +69,7 @@ impl From<Loaded> for Model {
             skeleton: loaded.skeleton,
             boxes: loaded.boxes,
             pieces: loaded.pieces,
+            simple: Vec::new(),
         }
     }
 }
@@ -65,13 +84,39 @@ struct Group {
 pub struct Land {
     pub map: Map,
     pub environment: Environment,
+    /// What the camera and the mouse meet. Not every map has it.
+    pub walls: Vec<Wall>,
     /// The way its light travels (`0x8bc260`).
     pub light: Vec3,
+    /// Seen from above, a texel for each cell.
+    pub picture: Option<Texture>,
     ground: Vec<Piece>,
     /// Those on cells, and those that stand anywhere.
     groups: [Vec<Group>; 2],
+    /// Warps, lamps and whatever else shines or moves.
+    pub effects: Vec<Lasting>,
     /// Each with its speed in degrees per second.
     sky: Vec<(Model, f32)>,
+    flare: Option<Flare>,
+    weather: Vec<(Weather, Texture)>,
+    /// From this far on the simpler models show (`0x51d770`). Nothing in the files has a third kind.
+    simple_from: f32,
+}
+
+/// Those that cannot be read are left out.
+fn weather(data: &Path, names: &[Name]) -> Result<Vec<(Weather, Texture)>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut files = Archive::open(&data.join("map/wcd"))?;
+    let mut pictures = Archive::open(&data.join("other/tex"))?;
+    let mut one = |name: &Name| {
+        let file = [name, &b".wcd"[..]].concat();
+        let weather = parse_wcd(&files.read(file).ok()??)?;
+        let picture = parse_texture(&pictures.read(&weather.texture).ok()??)?;
+        Some((weather, picture))
+    };
+    Ok(names.iter().filter_map(&mut one).collect())
 }
 
 /// The number whose files a map uses: another one if it is a copy (`0x95f099c`).
@@ -79,6 +124,19 @@ fn source(names: &[Vec<String>], id: u32) -> u32 {
     let row = names.iter().find(|row| number(row, 0) == id);
     let other = row.map(|row| number(row, 3));
     other.filter(|&n| n > 0).unwrap_or(id)
+}
+
+/// `0x78d4d0`. Despite their names the files are textures of the client's own kind.
+fn picture(data: &Path, id: u32) -> Result<Option<Texture>> {
+    let mut archive = Archive::open(&data.join("sprite/minimap/minimap"))?;
+    let (number, kind) = (id / 1000 % 1000, id / 1_000_000 % 10);
+    let own = (kind != 0).then(|| format!("m{number:03}_{kind:02}.bmp"));
+    for name in own.into_iter().chain([format!("m{number:03}.bmp")]) {
+        if let Some(bytes) = archive.read(name)? {
+            return Ok(parse_texture(&bytes));
+        }
+    }
+    Ok(None)
 }
 
 /// Three numbers of the row for `id`.
@@ -112,7 +170,14 @@ impl Land {
         let placed = matches!(kind, 5 | 6 | 11 | 12);
         let [placed_tint, tint_by] =
             [placed, placed || kind == 8].map(|r| vector(&tints, if r { first } else { id }));
-        let id = source(&table("mapname.csv")?, id);
+        let names = table("mapname.csv")?;
+        let has_picture = names.iter().find(|row| number(row, 0) == id);
+        let has_picture = has_picture.is_some_and(|row| cell(row, 4) == "1");
+        let picture = has_picture
+            .then(|| picture(data, id))
+            .transpose()?
+            .flatten();
+        let id = source(&names, id);
         let lights = table("light_dir.csv")?;
         let light = [id, id / 1000 * 1000, 0];
         let light = light.into_iter().find_map(|id| vector(&lights, id));
@@ -134,11 +199,20 @@ impl Land {
             Ok::<_, std::io::Error>(None)
         };
         let mut archives = Archives::open(data)?;
+        let simple_from = table("lod.csv")?
+            .into_iter()
+            .find(|row| number(row, 0) == 1);
+        let simple_from = simple_from.map_or(f32::INFINITY, |row| number(&row, 1) as f32);
+        let environment = file("ese")?.and_then(|bytes| parse_ese(&bytes));
+        let environment = environment.unwrap_or_default();
+        let flare = environment.flare.as_ref();
+        let flare = flare.map(|name| Flare::load(&mut tables, data, name));
+        let weather = weather(data, &environment.weather)?;
         let mut map = file("map")?
             .and_then(|bytes| parse_map(&bytes))
             .ok_or_else(|| invalid(format!("map {id}: tidak ada atau rusak")))?;
-        let environment = file("ese")?.and_then(|bytes| parse_ese(&bytes));
-        let environment = environment.unwrap_or_default();
+        let walls = file("dgp")?.and_then(|bytes| parse_walls(&bytes));
+        let walls = walls.unwrap_or_default();
 
         let ground = ids.iter().flatten();
         let ground = ground.map(|id| archives.load(&format!("{id:08}.TXT"), 0));
@@ -192,6 +266,43 @@ impl Land {
         }
 
         let mut groups = models.groups();
+        let mut effects = Vec::new();
+        for place in file("eef")?
+            .and_then(|bytes| parse_eef(&bytes))
+            .unwrap_or_default()
+            .into_values()
+        {
+            let (x, z) = map.centre(place.cell);
+            let middle = Vec3::new(x, map.ground(x, z), z);
+            effects.push(Lasting {
+                number: place.effect,
+                at: middle + Vec3::from(place.offset),
+                yaw: 0.0,
+                scale: 1.0,
+                flags: GENERAL,
+                middle,
+                always: place.always,
+            });
+        }
+        // Those of the objects (`0x940390`).
+        for group in groups.iter().flatten() {
+            let mut numbers: Vec<_> = group.model.pieces.iter().map(|p| p.effect.into()).collect();
+            numbers.dedup();
+            for number in numbers.into_iter().filter(|&n| shows(n)) {
+                effects.extend(group.spots.iter().map(|spot| {
+                    let (scale, turned, at) = spot.matrix.to_scale_rotation_translation();
+                    Lasting {
+                        number,
+                        at,
+                        yaw: turned.to_euler(glam::EulerRot::YXZ).0,
+                        scale: scale.x,
+                        flags: MODEL,
+                        middle: at,
+                        always: spot.always,
+                    }
+                }));
+            }
+        }
         for (groups, by) in groups.iter_mut().zip([placed_tint, tint_by]) {
             tint(groups.iter_mut().flat_map(|g| &mut g.model.pieces), by);
         }
@@ -213,10 +324,16 @@ impl Land {
         Ok(Self {
             map,
             environment,
+            walls,
             light,
+            picture,
             ground,
             groups,
+            effects,
             sky,
+            flare: flare.transpose()?.flatten(),
+            weather,
+            simple_from,
         })
     }
 
@@ -230,7 +347,9 @@ impl Land {
                     true => vec![p.upload(renderer, count)],
                     false => (0..count).map(|_| p.upload(renderer, 1)).collect(),
                 });
+            let simple = model.pieces.iter().map(|p| model.simple(p));
             Shown {
+                simple: simple.map(|p| Some(p?.upload(renderer, count))).collect(),
                 drawables: pieces.collect(),
                 seen: Vec::new(),
             }
@@ -251,7 +370,32 @@ impl Land {
                 .each_ref()
                 .map(|g| g.iter().map(group).collect()),
             sky: self.sky.iter().map(|(m, _)| once(&m.pieces)).collect(),
+            shine: self.flare.as_ref().map(|flare| flare.upload(renderer)),
+            falls: self
+                .weather
+                .iter()
+                .map(|(w, picture)| Fall::new(w, picture, renderer))
+                .collect(),
             time: 0.0,
+        }
+    }
+
+    /// What the line along `way` meets first.
+    fn between(&self, eye: Vec3, way: Vec3) -> Between {
+        const FAR: f32 = 50_000.0;
+        let way = way.normalize_or_zero();
+        if walls::hit(&self.walls, eye, way, FAR).is_some() {
+            return Between::Ground;
+        }
+        let mut objects = self.groups.iter().flatten();
+        let met = objects.any(|Group { model, spots }| {
+            let mut spots = spots.iter();
+            spots.any(|s| crosses(&model.boxes, s.matrix, eye, way * FAR))
+        });
+        if met {
+            Between::Objects
+        } else {
+            Between::Nothing
         }
     }
 }
@@ -271,8 +415,13 @@ impl Models {
             let name = String::from_utf8_lossy(name);
             let model = archives.load(&format!("{name}.TXT"), 0);
             let model = model.inspect_err(|e| eprintln!("Benda {name} dilewati: {e}"));
+            // `0x937a60`: few have one.
+            let simple = archives.load(&format!("{name}_lod1.TXT"), 0);
             Some(Group {
-                model: model.ok()?.into(),
+                model: Model {
+                    simple: simple.map(|s| s.pieces).unwrap_or_default(),
+                    ..model.ok()?.into()
+                },
                 spots: Vec::new(),
             })
         });
@@ -291,6 +440,8 @@ impl Models {
 struct Shown {
     /// By piece: one for all copies, or one for each if the piece has bones.
     drawables: Vec<Vec<Drawable>>,
+    /// The simpler one of each piece that has one.
+    simple: Vec<Option<Drawable>>,
     /// Which spots are in sight, and whether they are see-through.
     seen: Vec<(usize, bool)>,
 }
@@ -300,6 +451,8 @@ pub struct Scenery {
     ground: Vec<Drawable>,
     groups: [Vec<Shown>; 2],
     sky: Vec<Vec<Drawable>>,
+    shine: Option<Shine>,
+    falls: Vec<Fall>,
     /// Since the map is there.
     time: f32,
 }
@@ -314,6 +467,9 @@ pub struct Sight {
     /// The view up to there and as far as the camera sees.
     pub near: Mat4,
     pub far: Mat4,
+    pub sky: Mat4,
+    /// Of the window.
+    pub size: Vec2,
 }
 
 fn corners(b: &HitBox) -> [Vec3; 8] {
@@ -372,7 +528,7 @@ impl Sight {
 
 /// How far a picture has moved over its mesh after `time` seconds, for the names in the effects 9301 and 9302: one
 /// length in so many frames.
-fn movement(name: &[u8], time: f32) -> [f32; 2] {
+pub fn movement(name: &[u8], time: f32) -> [f32; 2] {
     let frames = time * 30.0;
     let swing = |length: f32| {
         const SWING: [f32; 7] = [0.0, -0.015, -0.035, -0.05, -0.035, -0.015, 0.0];
@@ -429,6 +585,16 @@ impl Scenery {
                 flow(piece, std::slice::from_ref(drawable));
             }
         }
+        if let Some((flare, shine)) = land.flare.as_ref().zip(self.shine.as_mut()) {
+            let between = |way| land.between(sight.eye, way);
+            let places = (sight.player, sight.eye);
+            shine.update(flare, sight.sky, sight.size, places, between, renderer);
+        }
+        for (fall, (weather, _)) in self.falls.iter_mut().zip(&land.weather) {
+            fall.update(dt, weather, sight.player);
+            let ahead = (sight.target - sight.eye).normalize_or_zero();
+            fall.place(weather, sight.far, ahead, sight.size.y, renderer);
+        }
         let groups = land.groups.iter().flatten();
         for (group, shown) in groups.zip(self.groups.iter_mut().flatten()) {
             let Group { model, spots } = group;
@@ -437,17 +603,28 @@ impl Scenery {
             shown
                 .seen
                 .extend(seen.filter_map(|(i, s)| Some((i, sight.of(model, s)?))));
+            let far =
+                |matrix: &Mat4| matrix.w_axis.truncate().distance(sight.eye) >= land.simple_from;
+            // The near ones first, if some look simpler from afar.
             let places = |faint: bool| {
                 let these = shown.seen.iter().filter(|(_, f)| *f == faint);
-                these.map(|&(i, _)| spots[i].matrix).collect::<Vec<_>>()
+                let these = these.map(|&(i, _)| spots[i].matrix);
+                these.partition::<Vec<_>, _>(|m| model.simple.is_empty() || !far(m))
             };
             let (solid, faint) = (places(false), places(true));
             let clip = model.clip.as_ref();
             let clip = clip.map(|c| (c, wrap(time * 1000.0, c.end())));
-            for (piece, drawables) in model.pieces.iter().zip(&mut shown.drawables) {
+            let pieces = model.pieces.iter().zip(&mut shown.drawables);
+            for ((piece, drawables), simple) in pieces.zip(&mut shown.simple) {
                 flow(piece, drawables);
+                if let Some(simple) = simple {
+                    renderer.set_copies(&mut drawables[0], &solid.0, &faint.0, FAINT);
+                    renderer.set_copies(simple, &solid.1, &faint.1, FAINT);
+                    continue;
+                }
                 if piece.mesh.palette.is_empty() {
-                    renderer.set_copies(&mut drawables[0], &solid, &faint, FAINT);
+                    let all = |(near, far): &(Vec<_>, Vec<_>)| [&near[..], far].concat();
+                    renderer.set_copies(&mut drawables[0], &all(&solid), &all(&faint), FAINT);
                     continue;
                 }
                 drawables
@@ -469,16 +646,24 @@ impl Scenery {
         let (over, ground): (Vec<_>, Vec<_>) =
             ground.partition(|(piece, _)| piece.mesh.name.starts_with(b"TR_"));
         let drawables = |pairs: Vec<(_, _)>| pairs.into_iter().map(|(_, d)| d).collect();
+        let [sun, glare] = self.shine.as_ref().map(Shine::layers).unwrap_or_default();
         Layers {
+            sun,
+            glare,
+            weather: self.falls.iter().map(Fall::drawable).collect(),
             sky: self.sky.iter().flatten().collect(),
             ground: drawables(ground),
             characters: Vec::new(),
             objects: self.groups.each_ref().map(|groups| {
-                let drawables = groups.iter().flat_map(|g| &g.drawables);
-                drawables.flatten().collect()
+                let drawables = groups.iter().map(|g| (&g.drawables, &g.simple));
+                drawables
+                    .flat_map(|(all, simple)| all.iter().flatten().chain(simple.iter().flatten()))
+                    .collect()
             }),
             fading: Vec::new(),
             over: drawables(over),
+            effects: Vec::new(),
+            quads: &[],
         }
     }
 }
@@ -507,6 +692,22 @@ mod tests {
             assert_eq!(land.ground.len(), meshes);
             let count = |g: &Vec<Group>| g.iter().map(|g| g.spots.len()).sum::<usize>();
             assert_eq!(land.groups.each_ref().map(count), objects);
+            // A tower in the town is simpler from afar.
+            let mut groups = land.groups.iter().flatten();
+            let simple = groups.find(|g| !g.model.simple.is_empty());
+            assert_eq!(
+                (simple.is_some(), land.simple_from),
+                (id == 10_023_000, 7500.0)
+            );
+            if let Some(Group { model, .. }) = simple {
+                let pairs = model
+                    .pieces
+                    .iter()
+                    .filter_map(|p| Some((p, model.simple(p)?)));
+                let sizes = pairs.map(|(a, b)| (a.mesh.indices.len(), b.mesh.indices.len()));
+                let (near, far): (Vec<_>, Vec<_>) = sizes.unzip();
+                assert_eq!((near.iter().sum(), far.iter().sum()), (5484, 2592));
+            }
             let mut scenery = land.upload(&renderer);
             let (x, z) = land.map.centre(cell);
             let player = Vec3::new(x, land.map.ground(x, z), z);
@@ -523,6 +724,8 @@ mod tests {
                 range,
                 near: camera.matrix(aspect, Some(range + eye.distance(player))),
                 far,
+                sky: camera.sky(aspect),
+                size: Vec2::new(1024.0, 768.0),
             };
             scenery.update(1.0, &land, &sight, &renderer);
             let view = MapView {
@@ -546,6 +749,64 @@ mod tests {
         // A dream: nothing below the feet, but one can stand there.
         let dream = Land::load(data, 30_203_000).unwrap();
         assert!(dream.ground.is_empty() && dream.map.stand((15, 20), true));
+    }
+
+    /// Set `ECO_SKIES` to a file name to keep the pictures.
+    #[test]
+    fn snow_falls_and_the_sun_shines() {
+        let data = Path::new("../../data");
+        let mut wardrobe = Wardrobe::open(data).unwrap();
+        let renderer = viewer::renderer(&mut wardrobe);
+        let target = viewer::picture(&renderer);
+        let mut pictures = Vec::new();
+        for (id, cell, above) in [
+            (10_001_000, (100, 100), 150.0),
+            (10_023_000, (127, 95), 1500.0),
+        ] {
+            let mut land = Land::load(data, id).unwrap();
+            let (x, z) = land.map.centre(cell);
+            let player = Vec3::new(x, land.map.ground(x, z), z);
+            // Up to where the sun of the town is.
+            let eye = player + Vec3::Y * above;
+            let ahead = Vec3::new(-0.6, 0.45, -0.7).normalize();
+            let back = glam::camera::lh::view::look_at_mat4(eye, eye + ahead, Vec3::Y);
+            let lens = |far| {
+                glam::camera::lh::proj::directx::perspective(0.7, 4.0 / 3.0, 50.0, far) * back
+            };
+            let sight = Sight {
+                player: player + ahead * 1000.0,
+                target: eye + ahead,
+                eye,
+                range: 12_000.0,
+                near: lens(15_000.0),
+                far: lens(15_000.0),
+                sky: lens(100_000.0),
+                size: Vec2::new(1024.0, 768.0),
+            };
+            let view = MapView {
+                view_projection: sight.far,
+                sky: sight.sky,
+                shadow: sight.far,
+                outline: 1.0,
+                fog: None,
+                light: land.light,
+            };
+            let draw = |land: &Land| {
+                let mut scenery = land.upload(&renderer);
+                (0..150).for_each(|_| scenery.update(1.0 / 60.0, land, &sight, &renderer));
+                renderer.draw_map(&target, &view, scenery.layers(land), &[]);
+                viewer::read_back(&renderer, &target)
+            };
+            let with = draw(&land);
+            (land.flare, land.weather) = (None, Vec::new());
+            let without = draw(&land);
+            let light = |p: &[u8]| p.iter().map(|&b| u64::from(b)).sum::<u64>();
+            assert!(light(&with) > light(&without), "{id}");
+            pictures.extend(with);
+        }
+        if let Some(path) = std::env::var_os("ECO_SKIES") {
+            std::fs::write(path, pictures).unwrap();
+        }
     }
 
     #[test]

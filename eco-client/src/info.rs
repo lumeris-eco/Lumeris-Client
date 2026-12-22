@@ -148,7 +148,7 @@ impl Texts {
         })
     }
 
-    fn job(&self, id: i32) -> String {
+    pub fn job(&self, id: i32) -> String {
         let job = JOBS.iter().find(|(job, _)| *job == id);
         job.map_or_else(String::new, |(_, name)| {
             self.get(&format!("GAME_JOB_{name}")).to_owned()

@@ -3,6 +3,7 @@
 //! The client writes its changes back to `eco.ini`. This one leaves the original's files alone and keeps its own.
 
 use crate::options::Options;
+use crate::places::Places;
 use eco_assets::table::parse_table;
 use std::io::Result;
 use std::path::{Path, PathBuf};
@@ -17,6 +18,8 @@ pub struct Settings {
     pub server: String,
     pub world: String,
     pub options: Options,
+    /// Of the windows in a map.
+    pub places: Places,
     own: PathBuf,
 }
 
@@ -57,8 +60,14 @@ impl Settings {
             server: text("Network", "LoginSvName"),
             world: text("Network", "HostName"),
             options: Options::read(get, second.is_empty()),
+            places: Places::read(|section, key| value(&first, section, key).map(str::to_owned)),
             own,
         }
+    }
+
+    /// The file of the shortcut bar, next to the settings.
+    pub fn shortcuts(&self) -> PathBuf {
+        self.own.with_extension("bar")
     }
 
     /// The password is never written. Without `keep_user` neither is the name.
@@ -75,6 +84,7 @@ impl Settings {
             ("Network", "HostName", self.world.clone()),
         ];
         values.extend(self.options.write());
+        values.extend(self.places.write());
         let mut text = String::new();
         // Each section once, as only the first of a name is read.
         while let Some(&(section, ..)) = values.first() {

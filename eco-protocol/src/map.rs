@@ -5,7 +5,18 @@
 //! `0x85e460`, `0x85f2f0`, `0x8522c0`, `0x85cc70`, `0x85cdd0`. What is not needed yet is skipped.
 
 use crate::DecodeError;
+use crate::effect::Effect;
+use crate::fight::Fight;
+use crate::goods::Goods;
+use crate::ground::Ground;
+use crate::item::Carried;
 use crate::login::{self, Body, Character};
+use crate::quest::Quest;
+use crate::script::Script;
+use crate::skill::Skill;
+use crate::social::Social;
+use crate::stats::Stats;
+use crate::world::World;
 
 // Server -> client, while entering.
 pub const S_VERSION: u16 = 0x000B;
@@ -76,9 +87,35 @@ pub fn act(motion: u16, repeat: bool) -> Vec<u8> {
     [&[0x12, 0x1B], &motion.to_be_bytes()[..], &[repeat.into()]].concat()
 }
 
-/// 0x05E6: the character stepped on a cell with this event, such as a way to another map.
+/// 0x05E6: the character stepped on a cell with this event, such as a way to another map, or clicked this NPC.
 pub fn touch(event: u32) -> Vec<u8> {
     [&[0x05, 0xE6], &event.to_be_bytes()[..], &[0, 0]].concat()
+}
+
+/// A text as the chat packets carry it, with its closing NUL. None if it is too long, which is then not sent.
+fn chat_text(text: &str) -> Option<Vec<u8>> {
+    let length = u8::try_from(text.len() + 1).ok().filter(|&n| n < 0xFD)?;
+    Some([&[length], text.as_bytes(), &[0]].concat())
+}
+
+/// Whom a line of chat is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Audience {
+    /// Everyone near by; the own line comes back too.
+    Near,
+    Party,
+    Ring,
+}
+
+/// 0x03E8, and with an empty sender 0x0406 and 0x0410 (`0x86a8e0`, `0x86aa60`).
+/// TODO: texts over 251 bytes are not sent, the client takes 255; add the long form of the length if one is missed.
+pub fn say(audience: Audience, text: &str) -> Option<Vec<u8>> {
+    let head: &[u8] = match audience {
+        Audience::Near => &[0x03, 0xE8],
+        Audience::Party => &[0x04, 0x06, 1, 0],
+        Audience::Ring => &[0x04, 0x10, 1, 0],
+    };
+    Some([head, &chat_text(text)?].concat())
 }
 
 /// 0x020C: what does this actor look like?
@@ -106,28 +143,65 @@ pub struct Outfit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Me {
     pub actor: u32,
+    /// Of the character, whatever map it is on.
+    pub person: u32,
     /// Only the look, the name and the map are filled in.
     pub character: Character,
     pub spot: Spot,
     pub speed: i16,
     pub outfit: Outfit,
+    /// How far the own attack reaches.
+    pub range: u8,
 }
 
 /// 0x020D: look of an actor that has appeared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Info {
     pub actor: u32,
+    /// Of the character, whatever map it is on.
+    pub person: u32,
     /// Only the look and the name are filled in. Race 0xFF is a creature, with its picture first in the outfit.
     pub character: Character,
     pub outfit: Outfit,
     /// Name of its party, if any.
     pub party: String,
+    pub ring: String,
+    pub sign: String,
+    /// Button and title of its shop; 0 is no shop.
+    pub shop: (u8, String),
     /// 1000 is normal.
     pub size: u32,
     /// Number of the motion it does, 0 for none.
     pub motion: u16,
     /// 1 or 2 while it rests.
     pub rest: u8,
+}
+
+/// Levels of the own character, and what it can still spend.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Levels {
+    pub level: u32,
+    /// First job, both second ones, third, joint and dual job.
+    pub jobs: [u32; 6],
+    /// Points for the values, and for the skills of the first job, both second ones and the third.
+    pub points: [u32; 5],
+}
+
+impl Levels {
+    /// The level of the job that the character has now (`0x8fd5a0`).
+    pub fn job(&self, job: u32, joint: u32) -> u32 {
+        let [first, second, technical, third, joint_level, _] = self.jobs;
+        match job {
+            _ if joint > 0 => joint_level,
+            120 => third,
+            _ => match job % 10 {
+                3 => second,
+                5 => technical,
+                7 => third,
+                _ => first,
+            },
+        }
+    }
 }
 
 /// What the map server tells.
@@ -138,8 +212,51 @@ pub enum News {
     MayLeave(i8),
     /// 0x0217, first value: speed of the own character.
     MySpeed(i16),
-    /// 0x023A, first value: level of the own character (`0x86ddc0`).
-    MyLevel(u32),
+    /// 0x023A: levels of the own character (`0x86ddc0`).
+    MyLevels(Levels),
+    /// 0x0244: main job and joint job of the own character (`0x86dc80`).
+    MyJob {
+        job: u32,
+        joint: u32,
+    },
+    /// 0x021C and 0x0221: what an actor has left of HP, MP, SP and EP, or can have at most.
+    Points {
+        actor: u32,
+        most: bool,
+        points: [u64; 4],
+    },
+    /// 0x0235: experience in the level and in that of the job, in thousandths.
+    Experience([u32; 2]),
+    /// About what the character carries.
+    Carried(Carried),
+    Effect(Effect),
+    /// About blows and states.
+    Fight(Fight),
+    /// About skills.
+    Skill(Skill),
+    /// About items on the ground.
+    Ground(Ground),
+    /// About shops, the warehouse and trades.
+    Goods(Goods),
+    /// About the values of the own character.
+    Stats(Stats),
+    /// From the script of an NPC.
+    Script(Script),
+    /// About other players, also from the login server.
+    Social(Social),
+    World(World),
+    Quest(Quest),
+    /// 0x03E9. Actor 0 and the negative ones are the system.
+    Say {
+        actor: i32,
+        text: String,
+    },
+    /// 0x0407 and 0x0411: from the party or the ring.
+    Group {
+        audience: Audience,
+        name: String,
+        text: String,
+    },
     /// 0x11FD: to another place, mostly on another map.
     ChangeMap {
         map: u32,
@@ -219,10 +336,62 @@ impl News {
                 Self::MySpeed(*speed as i16)
             }
             0x023A => {
-                let level = b.uint(1)?;
-                b.bytes(6 + 10)?;
-                Self::MyLevel(level)
+                let mut levels = Levels {
+                    level: b.uint(1)?,
+                    ..Default::default()
+                };
+                for level in &mut levels.jobs {
+                    *level = b.uint(1)?;
+                }
+                for points in &mut levels.points {
+                    *points = b.uint(2)?;
+                }
+                Self::MyLevels(levels)
             }
+            0x0244 => {
+                let (job, joint) = (b.uint(4)?, b.uint(4)?);
+                b.uint(2)?;
+                Self::MyJob { job, joint }
+            }
+            0x021C | 0x0221 => {
+                let actor = b.uint(4)?;
+                let mut points = [0; 4];
+                let count = b.count(3)?;
+                for points in &mut points[..count] {
+                    *points = u64::from(b.uint(4)?) << 32 | u64::from(b.uint(4)?);
+                }
+                points[3] = b.uint(4)?.into();
+                Self::Points {
+                    actor,
+                    most: opcode == 0x0221,
+                    points,
+                }
+            }
+            0x0235 => {
+                let shares = [b.uint(4)?, b.uint(4)?];
+                // Without this they are plain numbers, which only a DEM has.
+                if b.uint(1)? != 1 {
+                    return Ok(Vec::new());
+                }
+                Self::Experience(shares)
+            }
+            // From the system.
+            0x03ED => Self::Say {
+                actor: 0,
+                text: b.text(256)?,
+            },
+            0x03E9 => Self::Say {
+                actor: b.uint(4)? as i32,
+                text: b.text(256)?,
+            },
+            0x0407 | 0x0411 => Self::Group {
+                audience: match opcode {
+                    0x0407 => Audience::Party,
+                    _ => Audience::Ring,
+                },
+                name: b.text(48)?,
+                text: b.text(256)?,
+            },
             0x11FD => {
                 let news = Self::ChangeMap {
                     map: b.uint(4)?,
@@ -278,13 +447,21 @@ impl News {
                 let (actor, kind, cell) = (b.uint(4)?, b.uint(4)?, cell(&mut b)?);
                 let speed = b.uint(2)? as i16;
                 let direction = b.uint(1)? as u8;
-                b.bytes(16)?;
-                Self::Monster {
+                // The client takes these for two numbers of eight bytes, which makes its bar full until the next change.
+                let (left, most) = (b.uint(4)?, b.uint(4)?);
+                b.bytes(8)?;
+                let points = |most, hp: u32| Self::Points {
+                    actor,
+                    most,
+                    points: [hp.into(), 0, 0, 0],
+                };
+                let monster = Self::Monster {
                     actor,
                     kind,
                     spot: Spot { cell, direction },
                     speed,
-                }
+                };
+                return Ok(vec![monster, points(true, most), points(false, left)]);
             }
             0x020D => Self::Info(Box::new(info(&mut b)?)),
             0x09E9 => {
@@ -294,15 +471,23 @@ impl News {
                 Self::Dress { actor, outfit }
             }
             0x121C => {
-                let news = Self::Motion {
-                    actor: b.uint(4)?,
-                    motion: b.uint(2)? as u16,
-                    repeat: b.uint(1)? != 0,
-                    speed: b.uint(4)?,
-                };
-                // TODO: a motion for the running event plays at once, queue it when events are ported.
-                b.uint(1)?;
-                news
+                let (actor, motion) = (b.uint(4)?, b.uint(2)? as u16);
+                let (repeat, speed) = (b.uint(1)? != 0, b.uint(4)?);
+                // One for the script waits for its turn.
+                match b.uint(1)? {
+                    0 => Self::Motion {
+                        actor,
+                        motion,
+                        repeat,
+                        speed,
+                    },
+                    _ => Self::Script(Script::Motion {
+                        actor,
+                        motion,
+                        repeat,
+                        speed,
+                    }),
+                }
             }
             0x1211 | 0x1225 | 0x1234 => Self::Vanish(b.uint(4)?),
             0x05DF => Self::ShowNpc {
@@ -328,9 +513,44 @@ impl News {
                     volume: b.uint(4)?,
                 }
             }
-            _ => return Ok(Vec::new()),
+            _ => {
+                if let Some(carried) = Carried::parse(opcode, packet)? {
+                    return Ok(vec![Self::Carried(carried)]);
+                }
+                if let Some(effect) = Effect::parse(opcode, packet)? {
+                    return Ok(vec![Self::Effect(effect)]);
+                }
+                if let Some(fight) = Fight::parse(opcode, packet)? {
+                    return Ok(vec![Self::Fight(fight)]);
+                }
+                if let Some(skill) = Skill::parse(opcode, packet)? {
+                    return Ok(vec![Self::Skill(skill)]);
+                }
+                if let Some(ground) = Ground::parse(opcode, packet)? {
+                    return Ok(vec![Self::Ground(ground)]);
+                }
+                if let Some(goods) = Goods::parse(opcode, packet)? {
+                    return Ok(vec![Self::Goods(goods)]);
+                }
+                if let Some(stats) = Stats::parse(opcode, packet)? {
+                    return Ok(vec![Self::Stats(stats)]);
+                }
+                if let Some(social) = Social::parse(opcode, packet)? {
+                    return Ok(vec![Self::Social(social)]);
+                }
+                if let Some(quest) = Quest::parse(opcode, packet)? {
+                    return Ok(vec![Self::Quest(quest)]);
+                }
+                if let Some(world) = World::parse(opcode, packet)? {
+                    return Ok(vec![Self::World(world)]);
+                }
+                let script = Script::parse(opcode, packet)?;
+                return Ok(script.map(Self::Script).into_iter().collect());
+            }
         };
-        Ok(vec![one])
+        // Two of them also have something for the window with the values.
+        let more = Stats::parse(opcode, packet)?.map(Self::Stats);
+        Ok([Some(one), more].into_iter().flatten().collect())
     }
 }
 
@@ -408,8 +628,8 @@ fn outfit(b: &mut Body) -> Result<Outfit, DecodeError> {
 }
 
 fn me(b: &mut Body) -> Result<Me, DecodeError> {
-    let actor = b.uint(4)?;
-    b.bytes(9)?;
+    let (actor, number) = (b.uint(4)?, b.uint(4)?);
+    b.bytes(5)?;
     let mut character = person(b)?;
     character.map_id = b.uint(4)?;
     let spot = spot(b)?;
@@ -421,22 +641,27 @@ fn me(b: &mut Body) -> Result<Me, DecodeError> {
     b.array(2, 100)?;
     b.array(1, 100)?;
     b.bytes(22)?; // whom it possesses, gold and more
+    let pictures = b.array(4, 16)?;
+    for _ in 0..3 {
+        b.array(2, 3)?; // the hands and the animal, which the client does not look at in here
+    }
+    b.bytes(4 + 1)?;
     Ok(Me {
         actor,
+        person: number,
         character,
         spot,
         speed,
-        // The client does not look at the hands in here.
         outfit: Outfit {
-            pictures: b.array(4, 16)?,
+            pictures,
             ..Default::default()
         },
+        range: b.uint(4)? as u8,
     })
 }
 
 fn info(b: &mut Body) -> Result<Info, DecodeError> {
-    let actor = b.uint(4)?;
-    b.uint(4)?;
+    let (actor, number) = (b.uint(4)?, b.uint(4)?);
     let character = person(b)?;
     let outfit = outfit(b)?;
     b.bytes(4 + 1)?;
@@ -444,20 +669,22 @@ fn info(b: &mut Body) -> Result<Info, DecodeError> {
     b.bytes(4 + 1)?;
     let party = b.text(64)?;
     b.bytes(1 + 4)?;
-    b.text(64)?;
+    let ring = b.text(64)?;
     b.uint(1)?;
-    // Sign and shop title.
-    b.text(256)?;
-    b.text(512)?;
-    b.uint(1)?;
+    let (sign, title) = (b.text(256)?, b.text(512)?);
+    let shop = (b.uint(1)? as u8, title);
     let size = b.uint(4)?;
     let motion = b.uint(2)? as u16;
     b.bytes(1 + 4 * 4 + 1)?;
     Ok(Info {
         actor,
+        person: number,
         character,
         outfit,
         party,
+        ring,
+        sign,
+        shop,
         size,
         motion,
         rest: b.uint(1)? as u8,
@@ -500,6 +727,10 @@ mod tests {
         assert_eq!(step(50, -50, 90, RUN), bytes("11F8 0032 FFCE 005A 0007"));
         assert_eq!(act(135, true), bytes("121B 0087 01"));
         assert_eq!(touch(258), bytes("05E6 00000102 0000"));
+        let hi = |audience| say(audience, "Hi").unwrap();
+        assert_eq!(hi(Audience::Near), bytes("03E8 03 486900"));
+        assert_eq!(hi(Audience::Party), bytes("0406 01 00 03 486900"));
+        assert_eq!(say(Audience::Ring, &"a".repeat(252)), None);
     }
 
     #[test]
@@ -541,7 +772,35 @@ mod tests {
         assert_eq!(news(packet, 31), monster);
         assert_eq!(news("0217 02 019A 0000", 7), News::MySpeed(410));
         let level = "023A 3C 01 02 03 04 05 06 0001 0002 0003 0004 0005";
-        assert_eq!(news(level, 19), News::MyLevel(60));
+        let levels = Levels {
+            level: 60,
+            jobs: [1, 2, 3, 4, 5, 6],
+            points: [1, 2, 3, 4, 5],
+        };
+        assert_eq!(news(level, 19), News::MyLevels(levels));
+        let jobs = [(1, 0), (3, 0), (5, 0), (7, 0), (120, 0), (3, 1)];
+        let jobs = jobs.map(|(job, joint)| levels.job(job, joint));
+        assert_eq!(jobs, [1, 2, 3, 4, 4, 5]);
+        let left = "021C 00000010 03 00000000000002BC 0000000000000032 000000000000003C 00000000";
+        let points = News::Points {
+            actor: 16,
+            most: false,
+            points: [700, 50, 60, 0],
+        };
+        assert_eq!(news(left, 35), points);
+        let shares = "0235 000001C8 0000000A 01 00000000 0000000000000000";
+        assert_eq!(news(shares, 11), News::Experience([456, 10]));
+        let said = News::Say {
+            actor: 16,
+            text: "Hi".into(),
+        };
+        assert_eq!(news("03E9 00000010 03 486900", 10), said);
+        let party = News::Group {
+            audience: Audience::Party,
+            name: "A".into(),
+            text: "Hi".into(),
+        };
+        assert_eq!(news("0407 02 4100 03 486900", 9), party);
         assert_eq!(News::parse(0x1B67, &[0x1B, 0x67]), Ok(Vec::new()));
     }
 
@@ -585,11 +844,12 @@ mod tests {
         p.extend([0; 38]);
         p.extend(bytes("00 00 FFFFFFFF FF"));
         p.extend([0; 17]);
-        p.extend(bytes("02 00000007 00000008"));
+        p.extend(bytes("02 00000007 00000008 00 00 00 00000000 00 00000003"));
         let News::Me(me) = News::parse(0x01FF, &p).unwrap().remove(0) else {
             panic!()
         };
-        assert_eq!((me.actor, me.speed), (16, 410));
+        assert_eq!((me.actor, me.person), (16, 42));
+        assert_eq!((me.speed, me.range), (410, 3));
         assert_eq!(me.spot.cell, (128, 128));
         assert_eq!(me.outfit.pictures, [7, 8]);
         let c = me.character;
@@ -614,7 +874,11 @@ mod tests {
         };
         assert_eq!((info.actor, info.size), (5, 1000));
         assert_eq!((info.motion, info.rest), (111, 1));
-        assert_eq!(info.party, "P");
+        assert_eq!((info.person, info.party.as_str()), (42, "P"));
+        assert_eq!(
+            (info.ring.as_str(), info.sign.as_str(), info.shop),
+            ("", "", (0, String::new()))
+        );
         assert_eq!((info.character.race, info.character.wing), (1, 2));
         assert_eq!(info.outfit.hands, [vec![1, 0, 2], vec![0; 3]]);
         for n in 0..p.len() {

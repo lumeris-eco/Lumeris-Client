@@ -129,6 +129,11 @@ pub(crate) mod tests {
         Archive::open(&Path::new(DATA).join(name)).unwrap()
     }
 
+    /// Of everything in it.
+    pub(crate) fn names(name: &str) -> Vec<Vec<u8>> {
+        open(name).entries.into_keys().collect()
+    }
+
     fn open_index(name: &str) -> (HedIndex, fs::File) {
         let base = Path::new(DATA).join(name);
         (

@@ -113,7 +113,7 @@ pub fn login(
 }
 
 /// Reads a packet body in order. The packet is already complete, so running out of bytes is a bad packet.
-pub(crate) struct Body<'a>(&'a [u8]);
+pub(crate) struct Body<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Body<'a> {
     pub(crate) fn new(packet: &'a [u8]) -> Result<Self, DecodeError> {
@@ -135,6 +135,12 @@ impl<'a> Body<'a> {
             .bytes(width)?
             .iter()
             .fold(0, |n, &b| n << 8 | u32::from(b)))
+    }
+
+    /// Big-endian unsigned number of eight bytes.
+    pub(crate) fn long(&mut self) -> Result<u64, DecodeError> {
+        let (high, low) = (self.uint(4)?, self.uint(4)?);
+        Ok(u64::from(high) << 32 | u64::from(low))
     }
 
     /// Length of an array of at most `max` elements.

@@ -103,7 +103,7 @@ pub fn parse_texture(bytes: &[u8]) -> Option<Texture> {
 }
 
 /// A1R5G5B5 (format 0) or A4R4G4B4 (format 1) to 8 bits per channel.
-fn expand(format: u16, p: u16) -> [u8; 4] {
+pub(crate) fn expand(format: u16, p: u16) -> [u8; 4] {
     if format == 0 {
         let c = |shift: u16| ((p >> shift & 31) * 255 / 31) as u8;
         [c(0), c(5), c(10), (p >> 15) as u8 * 255]

@@ -3,16 +3,26 @@
 //! From eco.exe: appearing `0x902ad0` and `0x8fcc70`, a new look `0x8e8610` and `0x8e8060`, motions `0x903ba0` and
 //! `0x867540`, labels `0x8dec20` and `0x8fdc60`, their colours `0x8e4770`, who is near `0x8fa2d0`.
 
+mod moves;
+
 use crate::character::{Character, Wardrobe};
+use crate::effect::{Art, Files};
+use crate::fight::{self, Fighter};
+use crate::gallery::Picture;
 use crate::look::{REST, RUN, STAND, Tables, WALK, motion};
+use crate::numbers;
 use crate::scenery::Land;
 use crate::walk::{Gait, Walker};
+use eco_assets::archive::Archive;
+use eco_assets::spr::parse_sprite;
+use eco_assets::ssp::{Skills, parse_skills};
+use eco_assets::tex::{Texture, parse_png, parse_texture};
 use eco_protocol::login;
 use eco_protocol::map::Outfit;
 use eco_render::{Drawable, Renderer};
 use glam::{Mat4, Quat, Vec3};
 use std::io::{Error, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 /// A door opens, and is open.
@@ -40,11 +50,34 @@ pub enum Body {
 enum Order {
     Land(u32),
     Figure(u32, Body, Vec<&'static str>),
+    /// The large picture of an NPC, by its file.
+    Portrait(u32, String),
+    Picture(Picture),
+    /// The small picture of an item, by its number.
+    Icon(u32),
+    /// By its number.
+    Effect(u32),
+    /// The table of skills, and the numbers of a fight.
+    Fights,
+    /// The picture of a skill.
+    Skill(u16),
+    /// The small picture of a skill or an emotion, by its file.
+    Emblem(String),
+    /// The picture of a world.
+    Continent(u32),
 }
 
 pub enum Loaded {
     Land(u32, Result<Box<Land>>),
     Figure(u32, Result<Character>),
+    Portrait(u32, Result<Option<Texture>>),
+    Picture(Picture, Option<Texture>),
+    Icon(u32, Option<Texture>),
+    Effect(u32, Option<Box<Art>>),
+    Fights(Skills, Vec<(u32, Texture)>),
+    Skill(u16, Option<Texture>),
+    Emblem(String, Option<Texture>),
+    Continent(u32, Option<Texture>),
 }
 
 /// The thread that reads maps and figures while the screen goes on.
@@ -56,6 +89,11 @@ pub struct Loader {
 
 fn work(data: PathBuf, orders: Receiver<Order>, loaded: Sender<Loaded>) {
     let mut wardrobe = Wardrobe::open(&data);
+    let mut effects = Files::open(&data)
+        .inspect_err(|e| eprintln!("Tanpa efek: {e}"))
+        .ok();
+    let mut icons = Archive::open(&data.join("sprite/item/item")).ok();
+    let mut emblems = Archive::open(&data.join("sprite/skillicon/skillicon")).ok();
     for order in orders {
         let done = match order {
             Order::Land(id) => Loaded::Land(id, Land::load(&data, id).map(Box::new)),
@@ -67,6 +105,28 @@ fn work(data: PathBuf, orders: Receiver<Order>, loaded: Sender<Loaded>) {
                 };
                 Loaded::Figure(ticket, figure)
             }
+            Order::Portrait(npc, file) => Loaded::Portrait(npc, portrait(&data, &file)),
+            Order::Effect(id) => {
+                let archives = wardrobe.as_mut().ok().map(|w| &mut w.archives);
+                let art = effects.as_mut().zip(archives);
+                Loaded::Effect(id, art.and_then(|(f, a)| f.load(a, id)).map(Box::new))
+            }
+            Order::Picture(which) => {
+                let picture = which.load(&data).inspect_err(|e| eprintln!("Gambar: {e}"));
+                Loaded::Picture(which, picture.ok())
+            }
+            Order::Emblem(file) => {
+                let bytes = emblems.as_mut().and_then(|a| a.read(&file).ok().flatten());
+                Loaded::Emblem(file, bytes.and_then(|b| parse_texture(&b)))
+            }
+            Order::Continent(world) => Loaded::Continent(world, continent(&data, world)),
+            Order::Icon(id) => Loaded::Icon(id, icons.as_mut().and_then(|a| icon(a, id))),
+            Order::Fights => fights(&data),
+            Order::Skill(id) => {
+                let mut read = |end| emblems.as_mut()?.read(format!("SI_{id:04}.{end}")).ok()?;
+                let bytes = read("TGA").or_else(|| read("tga"));
+                Loaded::Skill(id, bytes.and_then(|b| parse_texture(&b)))
+            }
         };
         if loaded.send(done).is_err() {
             return;
@@ -74,7 +134,77 @@ fn work(data: PathBuf, orders: Receiver<Order>, loaded: Sender<Loaded>) {
     }
 }
 
+fn continent(data: &Path, world: u32) -> Option<Texture> {
+    let name = match world {
+        0 => "continental_map.bmp".to_owned(),
+        n => format!("continental_map_{n:02}.bmp"),
+    };
+    let archive = Archive::open(&data.join("sprite/minimap/minimap"));
+    parse_texture(&archive.ok()?.read(&name).ok()??)
+}
+
+/// `0x71ff70`: the ending is written in both ways, and there is one for items without a picture.
+fn icon(archive: &mut Archive, id: u32) -> Option<Texture> {
+    let names = [id, 10_000_000].map(|id| ["TGA", "tga"].map(|end| format!("{id}p.{end}")));
+    let mut names = names.into_iter().flatten();
+    let bytes = names.find_map(|name| archive.read(name).ok().flatten())?;
+    parse_texture(&bytes)
+}
+
+/// Without its files a fight goes on, but nothing is seen of the numbers and no skill is known.
+fn fights(data: &Path) -> Loaded {
+    let skills = std::fs::read(data.join("effect/effect.ssp"));
+    let skills = skills.map(|bytes| parse_skills(&bytes)).unwrap_or_default();
+    let archive = Archive::open(&data.join("effect/effect"));
+    let pictures = archive.map(|mut archive| {
+        let read = |id| {
+            let sprite = parse_sprite(&archive.read(format!("{id}.spr")).ok()??)?;
+            Some((id, sprite.pictures.into_iter().next()?.1))
+        };
+        numbers::pictures().filter_map(read).collect()
+    });
+    Loaded::Fights(skills, pictures.unwrap_or_default())
+}
+
+fn portrait(data: &Path, file: &str) -> std::io::Result<Option<Texture>> {
+    let mut archive = Archive::open(&data.join("sprite/npcgrp/npcgrp"))?;
+    let bytes = archive.read(format!("{file}.png"))?;
+    Ok(bytes.and_then(|bytes| parse_png(&bytes)))
+}
+
 impl Loader {
+    pub fn effect(&self, id: u32) {
+        let _ = self.orders.send(Order::Effect(id));
+    }
+
+    pub fn picture(&self, which: Picture) {
+        let _ = self.orders.send(Order::Picture(which));
+    }
+
+    pub fn icon(&self, id: u32) {
+        let _ = self.orders.send(Order::Icon(id));
+    }
+
+    pub fn fights(&self) {
+        let _ = self.orders.send(Order::Fights);
+    }
+
+    pub fn skill(&self, id: u16) {
+        let _ = self.orders.send(Order::Skill(id));
+    }
+
+    pub fn emblem(&self, file: &str) {
+        let _ = self.orders.send(Order::Emblem(file.to_owned()));
+    }
+
+    pub fn continent(&self, world: u32) {
+        let _ = self.orders.send(Order::Continent(world));
+    }
+
+    pub fn portrait(&self, npc: u32, file: &str) {
+        let _ = self.orders.send(Order::Portrait(npc, file.to_owned()));
+    }
+
     pub fn start(data: PathBuf) -> Self {
         let (orders, inbox) = channel();
         let (outbox, loaded) = channel();
@@ -116,6 +246,8 @@ struct Special {
     motion: &'static str,
     repeat: bool,
     rate: f32,
+    /// Column of [`Tables::act`], 0 if it is none of those.
+    code: usize,
 }
 
 pub struct Actor {
@@ -123,6 +255,9 @@ pub struct Actor {
     pub name: String,
     pub title: String,
     pub party: String,
+    /// Number of the character, which every map knows it by, and its ring.
+    pub person: u32,
+    pub ring: String,
     /// What an NPC does when nothing else is asked for.
     pub idle: Option<&'static str>,
     pub nameless: bool,
@@ -142,7 +277,12 @@ pub struct Actor {
     ticket: u32,
     waiting: bool,
     figure: Option<(Character, Vec<Drawable>)>,
+    /// The effects of a figure that has just come.
+    pub worn: Option<Vec<(Vec<u8>, u32)>>,
     special: Option<Special>,
+    /// It was on its way in the last frame.
+    walks: bool,
+    pub fight: Fighter,
 }
 
 impl Actor {
@@ -152,6 +292,8 @@ impl Actor {
             name: String::new(),
             title: String::new(),
             party: String::new(),
+            person: 0,
+            ring: String::new(),
             idle: None,
             nameless: false,
             scale: 1.0,
@@ -165,7 +307,10 @@ impl Actor {
             ticket: 0,
             waiting: false,
             figure: None,
+            worn: None,
             special: None,
+            walks: false,
+            fight: Fighter::default(),
         }
     }
 
@@ -183,6 +328,10 @@ impl Actor {
     pub fn dress(&mut self, body: Body, tables: &Tables, loader: &mut Loader) {
         let usual = [STAND, WALK, RUN, REST].map(|what| tables.act(self.set, what));
         let mut motions = usual.to_vec();
+        if self.fight.engaged {
+            let all = fight::ALL.iter();
+            motions.extend(all.flat_map(|&what| tables.acts(self.set, what)));
+        }
         motions.extend(self.special.map(|s| s.motion));
         if motions.contains(&OPENS) {
             motions.push(OPEN);
@@ -208,14 +357,16 @@ impl Actor {
         tables: &Tables,
         loader: &mut Loader,
     ) {
-        if walks {
+        if walks || self.holds() || self.fight.dead() {
             return;
         }
+        self.settle();
         let speed = if speed < 1 { 10 } else { speed };
         self.special = Some(Special {
             motion: motion(number),
             repeat,
             rate: speed as f32 * 0.1,
+            code: 0,
         });
         if let Some((character, _)) = &mut self.figure {
             character.start_over();
@@ -260,7 +411,12 @@ impl Actor {
                 let titania = matches!(&self.body, Some(Body::Person(look, _)) if look.race == 1);
                 character.stand_in_box(titania);
                 let drawables = character.upload(renderer);
+                let effects = character.effects();
                 let before = self.figure.replace((character, drawables));
+                // With other clips it is still the same figure, whose effects go on.
+                if before.as_ref().is_none_or(|(c, _)| c.effects() != effects) {
+                    self.worn = Some(effects);
+                }
                 if let (Some((new, _)), Some((old, _))) = (&mut self.figure, &before) {
                     new.take_over(old);
                 }
@@ -285,19 +441,27 @@ impl Actor {
             self.appear();
         }
         self.near = near;
-        self.alpha = (self.alpha + dt / APPEAR_SECONDS).min(self.solid);
+        self.alpha = match self.fight.fades {
+            true => (self.alpha - dt / APPEAR_SECONDS).max(0.0),
+            false => (self.alpha + dt / APPEAR_SECONDS).min(self.solid),
+        };
         let gait = walker.gait.map(|gait| match gait {
             Gait::Walk => WALK,
             Gait::Run => RUN,
         });
-        if gait.is_some() {
+        self.walks = gait.is_some();
+        if self.walks && !self.stays() {
             self.special = None;
         }
+        self.go_on(tables);
+        let ready = self.fight.ready;
+        let stand = self.fight.stands();
         let Some((character, _)) = &mut self.figure else {
             return Vec::new();
         };
         if let Some(Special { motion, repeat, .. }) = self.special
             && !repeat
+            && self.special.is_some_and(|s| s.code == 0)
             && self.motions.contains(&motion)
             && !self.waiting
             && character.plays(motion)
@@ -309,6 +473,7 @@ impl Actor {
                 motion: OPEN,
                 repeat: true,
                 rate: 1.0,
+                code: 0,
             });
         }
         let (next, once, rate) = match self.special {
@@ -316,10 +481,15 @@ impl Actor {
             None => (
                 match (gait, self.idle) {
                     (None, Some(idle)) => idle,
-                    _ => tables.act(self.set, gait.unwrap_or(STAND)),
+                    _ => tables.act(self.set, gait.unwrap_or(stand)),
                 },
                 false,
-                walker.rate(),
+                // Whoever fights hurries (`0x902540`).
+                if ready && self.walks {
+                    1.3
+                } else {
+                    walker.rate()
+                },
             ),
         };
         let fade = character.usual_fade(next);
@@ -327,7 +497,9 @@ impl Actor {
             true => character.play_once(next, fade),
             false => character.play(next, fade),
         }
-        character.advance(dt * rate)
+        let sounds = character.advance(dt * rate);
+        self.fight.struck |= character.struck && self.fight.holds();
+        sounds
     }
 
     /// Puts it where it is, and gives what to draw and whether it is see-through.
@@ -342,6 +514,40 @@ impl Actor {
         let root = Mat4::from_scale_rotation_translation(scale, rotation, position);
         character.place(renderer, drawables, root, self.alpha);
         Some((drawables, self.alpha < 1.0))
+    }
+
+    /// The effects of its models, as if it had just come.
+    pub fn wear_again(&mut self) {
+        self.worn = self.figure.as_ref().map(|(c, _)| c.effects());
+    }
+
+    /// What its motions have started since the last time, see [`Character::shown`].
+    pub fn shown(&mut self) -> Vec<Option<u32>> {
+        let figure = self.figure.as_mut();
+        figure.map_or_else(Vec::new, |(c, _)| std::mem::take(&mut c.shown))
+    }
+
+    /// How far the middle of its box is above its feet, and how high the box is (`0x50b750`), without its scale.
+    pub fn trunk(&self) -> Option<(f32, f32)> {
+        let b = self.figure.as_ref()?.0.boxes.first()?;
+        Some((b.center[1] * self.scale, b.size[1]))
+    }
+
+    /// A point on it, see [`Character::bone`].
+    pub fn bone(&self, position: Vec3, rotation: Quat, name: &[u8]) -> Option<Mat4> {
+        let scale = Vec3::splat(self.scale);
+        let root = Mat4::from_scale_rotation_translation(scale, rotation, position);
+        self.figure.as_ref()?.0.bone(root, name)
+    }
+
+    /// Whether the mouse can take it at `position` on the line from `eye` along `direction`.
+    pub fn hit(&self, position: Vec3, rotation: Quat, eye: Vec3, direction: Vec3) -> bool {
+        let Some((character, _)) = self.figure.as_ref().filter(|_| self.near) else {
+            return false;
+        };
+        let scale = Vec3::splat(self.scale);
+        let root = Mat4::from_scale_rotation_translation(scale, rotation, position);
+        character.hit(root, eye, direction)
     }
 
     /// How far above its feet the label is. None if it has no label now.
@@ -453,6 +659,7 @@ mod tests {
             motion: OPENS,
             repeat: false,
             rate: 1.0,
+            code: 0,
         });
         door.motions = vec!["111", OPENS, OPEN];
         let figure = wardrobe.creature(35_030_000, &door.motions).unwrap();

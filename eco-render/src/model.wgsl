@@ -1,4 +1,4 @@
-// The client's toon vertex shaders 1000, 1001, 1004 and 1005, and 1002, 1003, 1007 and 3 for maps, with the texture stages of
+// The client's toon vertex shaders 1000, 1001, 1004 and 1005, and 1002, 1003, 1007, 1 and 3 for maps and effects, with the texture stages of
 // their .CT files.
 
 struct Bone {
@@ -10,6 +10,10 @@ struct Bone {
 struct Material {
     // 1 if light falls on it.
     lit: f32,
+    // What falls on it by its angle, in shaders 1 and 3.
+    falling_red: f32,
+    falling_green: f32,
+    falling_blue: f32,
     // Ambient plus diffuse, and the alpha reference (-1: no test).
     color: vec3f,
     alpha_ref: f32,
@@ -30,6 +34,8 @@ struct Material {
     no_vertex_alpha: u32,
     // Of two pictures: as opaque as the model, whatever the pictures are.
     own_alpha: u32,
+    // The picture does not make it clearer.
+    plain_alpha: u32,
 }
 
 struct Camera {
@@ -106,8 +112,9 @@ fn opacity(in: Input) -> f32 {
     return bones[select(0, in.copy, material.rigid != 0)].normal[3].w;
 }
 
-fn vertex_color(in: Input) -> vec4f {
-    var color = vec4f(material.color, 1);
+fn vertex_color(in: Input, light: f32) -> vec4f {
+    let falling = vec3f(material.falling_red, material.falling_green, material.falling_blue);
+    var color = vec4f(material.color + falling * light, 1);
     if material.vertex_color != 0 {
         color *= in.bgra.bgra;
         if material.no_vertex_alpha != 0 {
@@ -135,7 +142,7 @@ fn fill_vertex(in: Input) -> Corner {
     let shadow_uv = vec2f(shadow.x, -shadow.y) / shadow.w * 0.5 + 0.5 - half_texel;
     let light = material.lit * max(dot(p.normal, -camera.light), 0.0);
     let uv = in.uv + material.uv_offset;
-    return Corner(p.clip, uv, vertex_color(in), light, shadow_uv, clear_air(p.clip.w), opacity(in));
+    return Corner(p.clip, uv, vertex_color(in, light), light, shadow_uv, clear_air(p.clip.w), opacity(in));
 }
 
 @vertex
@@ -153,7 +160,7 @@ fn outline_vertex(in: Input) -> Corner {
         let size = length(n);
         push = select(vec4f(), vec4f(n / size, 0, 0), size > 0);
     }
-    return Corner(p.clip + push * camera.outline * p.clip.w, in.uv, vertex_color(in), 0.0, vec2f(), clear_air(p.clip.w), 1.0);
+    return Corner(p.clip + push * camera.outline * p.clip.w, in.uv, vertex_color(in, 0.0), 0.0, vec2f(), clear_air(p.clip.w), 1.0);
 }
 
 fn alpha_test(alpha: f32) {
@@ -168,7 +175,7 @@ fn fill_fragment(in: Corner) -> @location(0) vec4f {
     let second = textureSample(second_image, image_sampler, in.uv);
     let shade = textureSample(ramp, ramp_sampler, vec2f(in.light, 0.5));
     let first = select(1.0, 2.0, material.double != 0);
-    color = vec4f(saturate(first * color.rgb * in.color.rgb), color.a * in.color.a);
+    color = vec4f(saturate(first * color.rgb * in.color.rgb), select(color.a, 1.0, material.plain_alpha != 0) * in.color.a);
     if material.mix != 0 {
         let first = textureSample(image, image_sampler, in.uv);
         let both = mix(first.rgb, second.rgb, in.color.a);

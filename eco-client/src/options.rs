@@ -4,6 +4,7 @@
 //! writing it `0x8861c0`, setting a row `0x7f42a0`, the presets `0x7f2730`. A row holds the number of the text that shows,
 //! which is not always the number in the file.
 
+use crate::balloon::Shown;
 use crate::field::Ranges;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,14 +220,23 @@ const SHADOW: Place = (0, 5);
 const SHADOW_RANGE: Place = (0, 6);
 const OBJECT_RANGE: Place = (0, 7);
 const CHARACTER_RANGE: Place = (0, 8);
+const MINI_MAP_ALPHA: Place = (0, 10);
 const OUTLINE: Place = (0, 11);
 const ANTI_ALIAS: Place = (0, 12);
+const LOG_FONT: Place = (0, 14);
 const BUBBLE: Place = (0, 17);
 const BUBBLE_TIME: Place = (0, 18);
 const TIPS: Place = (0, 19);
+const TRY_BUTTON: Place = (0, 52);
+const SHOPS: Place = (0, 31);
+const SIGNS: Place = (0, 29);
 const FPS_LIMIT: Place = (0, 45);
 const MIPMAP: Place = (0, 46);
+const STILL: Place = (0, 49);
 const LOADING_MODEL: Place = (0, 58);
+const CONFIRM_DROP: Place = (1, 23);
+const WHISPERS: Place = (1, 10);
+const PARTY_INFO: Place = (1, 15);
 const SOUND: Place = (2, 0);
 pub const SOUND_VOLUME: Place = (2, 1);
 const MUSIC: Place = (2, 2);
@@ -353,6 +363,14 @@ impl Options {
         out
     }
 
+    /// A setting by its name in the file.
+    pub fn named(&self, name: &str) -> i32 {
+        let named = |row: &Row| row.key.as_ref().is_some_and(|k| k.name == name);
+        let mut tabs = TABS.iter().zip(&self.rows);
+        let found = tabs.find_map(|(rows, values)| values.get(rows.iter().position(named)?));
+        found.copied().unwrap_or(0)
+    }
+
     pub fn get(&self, (tab, row): Place) -> i32 {
         self.rows[tab][row]
     }
@@ -386,6 +404,7 @@ impl Options {
             objects: self.get(OBJECT_RANGE) as f32 * 100.0,
             characters: self.get(CHARACTER_RANGE),
             shadows: self.get(SHADOW_RANGE),
+            shakes: self.get(STILL) != 1,
         }
     }
 
@@ -398,8 +417,40 @@ impl Options {
         self.get(ANTI_ALIAS)
     }
 
+    /// Size of the letters in the chat: 0 usual, 1 larger, 2 smaller.
+    pub fn log_font(&self) -> i32 {
+        self.get(LOG_FONT)
+    }
+
+    /// 1 to 255.
+    pub fn mini_map_alpha(&self) -> i32 {
+        self.get(MINI_MAP_ALPHA)
+    }
+
+    /// Balloons, signs and shops over heads (`0x90450e0`, `0x90450bc`, `0x90451cc`, `0x90452e8`).
+    pub fn over_heads(&self) -> Shown {
+        Shown {
+            speech: self.get(BUBBLE) == 0,
+            letter: [0.15, 0.3, 0.5][self.get(BUBBLE_TIME).clamp(0, 2) as usize],
+            signs: self.get(SIGNS),
+            shops: self.get(SHOPS),
+            whispers: self.get(WHISPERS) == 0,
+            party: self.get(PARTY_INFO) == 0,
+        }
+    }
+
     pub fn tips(&self) -> bool {
         self.get(TIPS) == 0
+    }
+
+    /// Whether it is asked before an item is dropped.
+    pub fn confirm_drop(&self) -> bool {
+        self.get(CONFIRM_DROP) == 0
+    }
+
+    /// Whether shops show who can wear what (`0x7f42a0`).
+    pub fn try_button(&self) -> bool {
+        self.get(TRY_BUTTON) == 0
     }
 
     /// Whether the loading screen has a figure (`0x757905`).

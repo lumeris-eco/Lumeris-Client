@@ -19,6 +19,8 @@ struct Quad {
     to: Rect,
     from: Rect,
     color: u32,
+    /// In radians, clockwise around its middle.
+    turn: f32,
 }
 
 /// Collects quads until [`Self::draw`]; later ones are on top.
@@ -102,6 +104,16 @@ impl Ui {
         ui
     }
 
+    pub fn count(&self) -> usize {
+        self.textures.len()
+    }
+
+    /// Forgets the pictures that came after the first `count`. Nobody may use their ids any more.
+    pub fn truncate(&mut self, count: usize) {
+        self.quads.clear();
+        self.textures.truncate(count);
+    }
+
     pub fn add(&mut self, texture: &Texture) -> TextureId {
         let view = upload_texture(&self.device, &self.queue, texture);
         self.add_view(view, false)
@@ -178,11 +190,17 @@ impl Ui {
 
     /// Puts the texels `from` over the pixels `to`, multiplied by `color` (0xAARRGGBB).
     pub fn picture(&mut self, texture: TextureId, to: Rect, from: Rect, color: u32) {
+        self.turned(texture, to, from, color, 0.0);
+    }
+
+    /// The same, turned clockwise around its middle by `turn` radians.
+    pub fn turned(&mut self, texture: TextureId, to: Rect, from: Rect, color: u32, turn: f32) {
         self.quads.push(Quad {
             texture,
             to,
             from,
             color,
+            turn,
         });
     }
 
@@ -203,10 +221,20 @@ impl Ui {
         for q in &quads {
             let image = self.textures[q.texture.0].0.texture();
             let (u, v) = (image.width() as f32, image.height() as f32);
+            let middle = [0, 1].map(|i| (q.to[i] + q.to[i + 2]) as f32 / 2.0);
+            let (sin, cos) = q.turn.sin_cos();
             for (x, y) in [(0, 1), (2, 1), (0, 3), (0, 3), (2, 1), (2, 3)] {
+                let mut at = [q.to[x] as f32, q.to[y] as f32];
+                if q.turn != 0.0 {
+                    let [dx, dy] = [at[0] - middle[0], at[1] - middle[1]];
+                    at = [
+                        middle[0] + dx * cos - dy * sin,
+                        middle[1] + dx * sin + dy * cos,
+                    ];
+                }
                 for f in [
-                    q.to[x] as f32 / width * 2.0 - 1.0,
-                    1.0 - q.to[y] as f32 / height * 2.0,
+                    at[0] / width * 2.0 - 1.0,
+                    1.0 - at[1] / height * 2.0,
                     q.from[x] as f32 / u,
                     q.from[y] as f32 / v,
                 ] {

@@ -12,14 +12,16 @@ use crate::info::Texts;
 use crate::loading::Loading;
 use crate::login_ui::{self, LoginUi};
 use crate::look::Tables;
+use crate::menu::Rows;
 use crate::net::invalid;
 use crate::online::{self, Dressed, Event, Failure, Online, Order};
 use crate::options::{MUSIC_VOLUME, Options, SOUND_VOLUME};
 use crate::options_ui::{self, Modes, OptionsUi, Outcome};
+use crate::pointer::{self, Pointer};
 use crate::select::SelectScreen;
 use crate::select_ui::{Action, Pose, SelectUi};
 use crate::settings::{self, Settings};
-use crate::sound::{self, Sound};
+use crate::sound::{self, Owner, Sound};
 use crate::ui::{self, Command, Desktop, Fade, Painter, Tip};
 use eco_assets::archive::Archive;
 use eco_assets::tex::parse_texture;
@@ -39,8 +41,9 @@ use winit::event::{
     ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, KeyLocation, ModifiersState, NamedKey};
 use winit::monitor::MonitorHandle;
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Window, WindowId};
 
 /// Adapter, device and queue; `surface` must be able to show what they draw.
@@ -361,9 +364,12 @@ struct Stage {
     corner: Corner,
     options: OptionsUi,
     tip: Tip,
+    /// How many pictures the painter has for good.
+    pictures: usize,
     painter: Painter,
     texts: Rc<Texts>,
     lists: Rc<Lists>,
+    rows: Rc<Rows>,
     art: Vec<(TextureId, (i32, i32))>,
     strip: TextureId,
     sound: Sound,
@@ -391,6 +397,8 @@ struct Stage {
     local: Option<bool>,
     /// The characters, until the screen is dark.
     arrived: Option<Vec<Dressed>>,
+    /// What the map server says before it says who the player is, such as all items.
+    early: Vec<News>,
 }
 
 impl Stage {
@@ -404,6 +412,7 @@ impl Stage {
         let mut painter = Painter::open(renderer, &data)?;
         let texts = Rc::new(Texts::open(&data)?);
         let lists = Rc::new(Lists::open(&data)?);
+        let rows = Rc::new(Rows::open(&data)?);
         let mut archive = Archive::open(&data.join("sprite/background/bg"))?;
         let mut art = Vec::new();
         for name in ART {
@@ -428,9 +437,11 @@ impl Stage {
             options: OptionsUi::new(texts.clone()),
             tip: Tip::default(),
             strip: painter.ui.add(&wardrobe.strip()?),
+            pictures: painter.ui.count(),
             painter,
             texts,
             lists,
+            rows,
             art,
             sound,
             logos: Some(LOGOS_SECONDS),
@@ -447,6 +458,7 @@ impl Stage {
             to_load: false,
             local: None,
             arrived: None,
+            early: Vec::new(),
         })
     }
 
@@ -529,12 +541,15 @@ impl Stage {
                 if let Some(field) = &mut self.field {
                     let actions = field.news(news, &self.tables);
                     self.obey(actions);
+                } else {
+                    self.early.push(news);
                 }
             }
             Event::LoggedIn { local } => {
                 self.local = Some(local);
                 // Those of an earlier login may have come late.
                 self.arrived = None;
+                self.early.clear();
                 // From a map it is dark already.
                 if self.field.is_none() {
                     self.login.logged_in();
@@ -564,6 +579,7 @@ impl Stage {
             }
             Event::Failed(failure) => {
                 (self.local, self.arrived) = (None, None);
+                self.early.clear();
                 self.creating = None;
                 let mut fade = self.leave_field();
                 (self.to_load, self.is_loading) = (false, false);
@@ -583,7 +599,21 @@ impl Stage {
         };
         let size = self.login.desktop.size;
         let window = self.desktop().take(options_ui::WINDOW);
-        let mut field = Field::new(me, self.texts.clone(), loader, &self.tables, size);
+        let mut field = Field::new(
+            me,
+            self.texts.clone(),
+            self.lists.clone(),
+            self.rows.clone(),
+            loader,
+            &self.tables,
+            size,
+        );
+        field.bar.open(self.login.settings.shortcuts());
+        field.remember(self.login.settings.places.clone());
+        // They wait there until the map is loaded.
+        for news in self.early.drain(..) {
+            field.news(news, &self.tables);
+        }
         field.desktop.cursor = self.login.desktop.cursor;
         if let Some(window) = window {
             field.desktop.put_behind(window);
@@ -598,6 +628,7 @@ impl Stage {
 
     /// Gives how dark it was. The settings stay open.
     fn leave_field(&mut self) -> Option<Fade> {
+        self.keep_places();
         let mut field = self.field.take()?;
         if let Some(window) = field.desktop.take(options_ui::WINDOW) {
             self.login.desktop.put_behind(window);
@@ -607,17 +638,56 @@ impl Stage {
             fade.start(true);
         }
         self.loader = Some(field.into_loader());
+        // The next field adds its own again, and so do the letters.
+        let Painter {
+            ui,
+            text,
+            small,
+            tiny,
+            ..
+        } = &mut self.painter;
+        ui.truncate(self.pictures);
+        [text, small, tiny].into_iter().for_each(|t| t.forget());
+        self.sound.silence();
         self.sound.play_music(sound::LOGIN_MUSIC);
         Some(fade)
+    }
+
+    /// Writes down where the windows of the map are.
+    fn keep_places(&mut self) {
+        let Some(field) = &mut self.field else { return };
+        self.login.settings.places = field.desktop.keep();
+        if let Err(e) = self.login.settings.save() {
+            eprintln!("Pengaturan tidak tersimpan: {e}");
+        }
     }
 
     fn obey(&mut self, actions: impl IntoIterator<Item = field::Action>) {
         for action in actions {
             match action {
                 field::Action::Send(packet) => self.orders.push(Order::Map(packet)),
-                field::Action::Load => self.to_load = true,
+                field::Action::Load => {
+                    self.to_load = true;
+                    self.sound.silence();
+                }
+                field::Action::Login(packet) => self.orders.push(Order::Send(packet)),
                 field::Action::Music(id) => self.sound.play_music(id),
                 field::Action::Leave => self.orders.push(Order::LeaveMap),
+                field::Action::Sound(id) => self.sound.play(id),
+                field::Action::Heard(id, level) => {
+                    if self.login.settings.options.sound() && level.own > 0.0 {
+                        self.sound.voice(id, Owner::Nobody, level, false);
+                    }
+                }
+                field::Action::Script(script) => {
+                    let on = self.login.settings.options.sound();
+                    self.sound.obey(&script, on);
+                }
+                field::Action::Options => {
+                    let desktop = front(&mut self.field, &mut self.select, &mut self.login.desktop);
+                    let options = &self.login.settings.options;
+                    self.options.toggle(desktop, options);
+                }
             }
         }
     }
@@ -756,6 +826,9 @@ impl Stage {
         };
         let (effects, music) = (volume(SOUND_VOLUME), volume(MUSIC_VOLUME));
         self.sound.update(dt, effects, options.music(), music);
+        let field = self.field.as_ref().filter(|_| options.sound());
+        self.sound
+            .hold(field.map_or(&[], |f| f.shows.effects.tones()));
         order
     }
 
@@ -781,7 +854,9 @@ impl Stage {
 
     fn update_screen(&mut self, dt: f32, held: bool) -> Option<Order> {
         if self.is_loading {
-            let ready = self.field.as_ref().is_some_and(Field::ready);
+            let field = self.field.as_ref();
+            self.loading.white = field.is_some_and(|f| f.fade.way == 2);
+            let ready = field.is_some_and(Field::ready);
             if self.loading.update(dt, ready) {
                 self.is_loading = false;
                 // `0x911850`
@@ -792,9 +867,13 @@ impl Stage {
         }
         if let Some(field) = &mut self.field {
             let ranges = self.login.settings.options.ranges();
-            let (actions, sounds) = field.update(dt, &self.tables, ranges);
+            let (actions, sounds) = field.update(dt, &self.tables, ranges, &self.painter.text);
             self.obey(actions);
             sounds.into_iter().for_each(|id| self.play(id));
+            if let Some(field) = &mut self.field {
+                let on = self.login.settings.options.sound();
+                field.sound(dt, &mut self.sound, on);
+            }
             return None;
         }
         if self.create().is_some() {
@@ -892,7 +971,7 @@ impl Stage {
             return (outcome == Outcome::Screen).then_some(Act::Screen);
         }
         if let Some(field) = &mut self.field {
-            let actions = field.command(command);
+            let actions = field.command(command, &self.tables, &self.painter.text);
             self.obey(actions);
             return None;
         }
@@ -907,6 +986,14 @@ impl Stage {
             login_ui::Action::Order(order) => Act::Order(order),
             login_ui::Action::Quit => Act::Quit,
         })
+    }
+
+    /// Row and kind of the mouse pointer.
+    fn pointer(&self) -> (usize, Option<usize>) {
+        match &self.field {
+            Some(field) if !self.is_loading => field.pointer(&self.tables),
+            _ => (0, Some(pointer::PLAIN)),
+        }
     }
 
     /// The mouse button went down or up where the cursor is; `x` and `y` are that place from 0 to 1.
@@ -1009,6 +1096,20 @@ impl Stage {
             }
             return None;
         }
+        if let Some(field) = &mut self.field
+            && event.state.is_pressed()
+            && !event.repeat
+            && !held.super_key()
+        {
+            // Alt makes other letters on some computers.
+            let key = event.key_without_modifiers();
+            let (control, alt) = (held.control_key(), held.alt_key());
+            let text = &self.painter.text;
+            if let Some(actions) = field.short_key(&key, control, alt, &self.tables, text) {
+                self.obey(actions);
+                return None;
+            }
+        }
         let shortcut = held.super_key() || held.control_key() && !held.alt_key();
         let command = match (&event.logical_key, event.state) {
             // A button is pressed once, however long the key is down (`0x9aa360`).
@@ -1018,6 +1119,17 @@ impl Stage {
                 self.desktop().key_down(*key, held.shift_key())
             }
             (_, ElementState::Pressed) if !shortcut => {
+                let letters = event.text.as_deref().unwrap_or("");
+                if let Some(field) = &mut self.field
+                    && letters.contains(|c: char| !c.is_control())
+                {
+                    if event.location == KeyLocation::Numpad
+                        && letters.contains(|c: char| c.is_ascii_digit())
+                    {
+                        field.pad();
+                    }
+                    field.begin_line();
+                }
                 self.desktop().typed(event.text.as_deref().unwrap_or(""));
                 None
             }
@@ -1047,8 +1159,10 @@ impl Stage {
             self.loading.draw(painter, renderer, (width, height));
         } else if let Some(field) = &mut self.field {
             let ranges = self.login.settings.options.ranges();
-            field.draw_scene(renderer, target, ranges);
-            field.draw(painter, self.corner.hiding);
+            field.draw_scene(renderer, target, ranges, &self.tables);
+            field.draw_doll(renderer, painter);
+            let options = &self.login.settings.options;
+            field.draw(painter, options, &self.tables, self.corner.hiding);
         } else if let Some(Select { scene, ui, create }) = &mut self.select {
             let (desktop, fade) = match create {
                 Some(create) => {
@@ -1110,6 +1224,7 @@ struct Viewer {
     held: bool,
     /// What a touchpad has moved since the last whole notch.
     scrolled: f32,
+    pointer: Pointer,
     modifiers: ModifiersState,
     failure: Option<Error>,
 }
@@ -1173,7 +1288,14 @@ impl Viewer {
         stage.enter(&mut self.wardrobe, &screen.renderer)?;
         // Loading does not count: the first frame after it would skip what is about to start.
         self.last = Instant::now();
-        if let Some(order) = stage.update(dt, self.held) {
+        let order = stage.update(dt, self.held);
+        let (row, kind) = stage.pointer();
+        if let Some(picture) = self.pointer.update(dt, row, kind) {
+            screen
+                .window
+                .set_cursor(events.create_custom_cursor(picture));
+        }
+        if let Some(order) = order {
             send(&self.online, order)?;
         }
         for order in stage.orders.drain(..) {
@@ -1230,6 +1352,12 @@ fn send(online: &Online, order: Order) -> Result<()> {
 }
 
 impl ApplicationHandler for Viewer {
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        if let Some((_, stage)) = &mut self.screen {
+            stage.keep_places();
+        }
+    }
+
     fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
         if let (StartCause::ResumeTimeReached { .. }, Some((screen, _))) = (cause, &self.screen) {
             screen.window.request_redraw();
@@ -1354,6 +1482,7 @@ pub fn run(game: &Path, own: PathBuf) -> Result<()> {
         cursor: PhysicalPosition::default(),
         held: false,
         scrolled: 0.0,
+        pointer: Pointer::open(&game.join("data"))?,
         modifiers: ModifiersState::empty(),
         failure: None,
     };
@@ -1600,7 +1729,9 @@ pub mod tests {
             direction: 4,
         };
         let me = Me {
+            range: 1,
             actor: 1,
+            person: 1,
             character: character.clone(),
             spot: spot(128, 140),
             speed: 410,
@@ -1617,6 +1748,10 @@ pub mod tests {
             pictures.extend_from_slice(&picture);
             picture
         };
+        // The server sends all items and the gold before the character.
+        let gold = News::Carried(eco_protocol::item::Carried::Gold(1000));
+        let early = Event::Map(gold);
+        stage.event(early, &mut wardrobe, &renderer).unwrap();
         // Gives what the servers are told.
         let mut run = |stage: &mut Stage, frames: usize| {
             let mut told = Vec::new();
@@ -1661,12 +1796,29 @@ pub mod tests {
         assert!(sent(&load(&mut stage), &map::MAP_LOADED));
         assert!(!stage.is_loading);
         pass(&mut stage, 90);
+        assert_eq!(stage.field.as_ref().unwrap().bag.gold, 1000);
+        for (most, points) in [(true, [1000, 100, 100, 0]), (false, [700, 50, 100, 0])] {
+            let points = News::Points {
+                actor: 1,
+                most,
+                points,
+            };
+            event(&mut stage, points);
+        }
+        let said = |actor, text: &str| News::Say {
+            actor,
+            text: text.into(),
+        };
+        event(&mut stage, said(1, "Hello, is anybody here?"));
+        event(&mut stage, said(0, "Welcome."));
         let town = picture(&mut stage);
         // Beside the character on the ground, and then it stands somewhere else.
         stage.mouse_move(700, 560);
         for down in [true, false] {
             assert!(stage.mouse(down, 0.7, 0.7, 4.0 / 3.0).is_none());
         }
+        // The click also ends a fight.
+        assert!(sent(&load(&mut stage), &[0x0F, 0xA5, 0]));
         let told = load(&mut stage);
         assert!(
             matches!(&told[0], Order::Map(p) if p[..2] == [0x11, 0xF8]),
@@ -1690,6 +1842,32 @@ pub mod tests {
         pass(&mut stage, 90);
         let forest = picture(&mut stage);
         assert!(changed(&town, &forest) > 300_000);
+        // An item some cells away: the mouse shows it, and a click goes there and picks it up.
+        let lying = "07D5 00000007 00989680 69 64 0001 0000000A 00000000 00 01 00 00000001 00";
+        let lying: String = lying.split(' ').collect();
+        let lying: Vec<u8> = (0..lying.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&lying[i..i + 2], 16).unwrap())
+            .collect();
+        for news in News::parse(0x07D5, &lying).unwrap() {
+            event(&mut stage, news);
+        }
+        pass(&mut stage, 2);
+        let mut places = (0..32).flat_map(|x| (0..24).map(move |y| (x * 32, y * 32)));
+        let there = places.find(|&(x, y)| {
+            stage.mouse_move(x, y);
+            stage.pointer().1 == Some(pointer::ITEM)
+        });
+        let (x, y) = there.expect("the item is in sight");
+        let (x, y) = (x as f32 / WIDTH as f32, y as f32 / HEIGHT as f32);
+        assert!(stage.mouse(true, x, y, 4.0 / 3.0).is_none());
+        pass(&mut stage, 1);
+        assert!(stage.mouse(false, x, y, 4.0 / 3.0).is_none());
+        let pick_up = [7, 0xE4, 0, 0, 0, 7];
+        assert!(sent(&stage.orders, &[0x0F, 0xA5, 0]) && !sent(&stage.orders, &pick_up));
+        pass(&mut stage, 240);
+        assert!(sent(&stage.orders, &pick_up));
+        stage.orders.clear();
         // Asks to leave, waits, and gets the characters again.
         stage.field.as_mut().unwrap().escape();
         picture(&mut stage);
