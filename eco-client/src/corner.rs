@@ -91,7 +91,7 @@ impl Corner {
     pub fn draw(&self, p: &mut Painter, (width, height): (i32, i32), cursor: (i32, i32)) {
         let tint = if self.inactive { 0xFFC0_C0C0 } else { !0 };
         let place = [width - 92, 0, width, 20];
-        p.stretch(Sprite(Sheet::Frames, [12, 0, 80, 20]), place, tint);
+        p.stretch(Sprite(Sheet::Frames, [12, 0, 92, 20]), place, tint);
         p.border([0, 0, width, height]);
         for (which, right, u, _) in BUTTONS {
             let [x, y, ..] = button(width, right);

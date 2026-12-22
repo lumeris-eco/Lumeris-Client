@@ -1067,10 +1067,19 @@ mod tests {
         // The other shadows, no rims, and smooth edges.
         renderer.set_samples(4);
         (renderer.shadows, renderer.outlines) = (Shadows::Round, false);
-        stage.draw(&renderer, &target, 1);
-        stage.draw(&renderer, &target, 1);
-        let round = read_back(&renderer, &target);
-        pictures.extend_from_slice(&round);
+        // The bar for the frames per second: half, and then all of its slot.
+        for (fps, end) in [(14.9, 14), (100.0, 28)] {
+            stage.corner.fps = fps;
+            stage.draw(&renderer, &target, 1);
+            stage.draw(&renderer, &target, 1);
+            let round = read_back(&renderer, &target);
+            pictures.extend_from_slice(&round);
+            let row = (WIDTH as usize * 8 + WIDTH as usize - 91) * 4;
+            let pixel = |x: usize| &round[row + x * 4..row + x * 4 + 3];
+            assert!((0..end).all(|x| pixel(x) == [0x10, 0xFF, 0x10]));
+            // Right of the slot is the wood.
+            assert_eq!(pixel(28), [0x52, 0x8A, 0xC9]);
+        }
         if let Some(path) = std::env::var_os("ECO_SNAPSHOT") {
             std::fs::write(path, pictures).unwrap();
         }
