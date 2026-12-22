@@ -11,23 +11,31 @@ use wgpu::util::DeviceExt;
 /// Not sRGB: the client blends the stored values as they are.
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
+/// Width and height of the texture with the character shadows, `0x9745b0`.
+const SHADOW_SIZE: u32 = 512;
 /// Position, normal, UV, colour, weights and bones.
 const VERTEX_SIZE: usize = 12 + 12 + 8 + 4 + 12 + 4;
 
 pub struct Renderer {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
-    fill: wgpu::RenderPipeline,
-    fill_cull_back: wgpu::RenderPipeline,
+    /// See [`fill_index`].
+    fills: Vec<wgpu::RenderPipeline>,
     outline: wgpu::RenderPipeline,
+    shadow: wgpu::RenderPipeline,
+    shadow_map: wgpu::TextureView,
     camera: wgpu::Buffer,
     camera_group: wgpu::BindGroup,
+    /// The camera above the characters that draws `shadow_map`.
+    shadow_camera: wgpu::Buffer,
+    shadow_camera_group: wgpu::BindGroup,
     bones_layout: wgpu::BindGroupLayout,
     material_layout: wgpu::BindGroupLayout,
 }
 
 /// A mesh on the GPU with its material.
 pub struct Drawable {
+    order: u32,
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     index_count: u32,
@@ -48,6 +56,10 @@ fn bone_bytes(bones: &[Mat4]) -> Vec<u8> {
         .iter()
         .flat_map(|b| [*b, b.inverse().transpose()].map(matrix_bytes));
     each.flatten().collect()
+}
+
+fn fill_index(cull_back: bool, blend: bool, depth_write: bool) -> usize {
+    usize::from(cull_back) | usize::from(blend) << 1 | usize::from(depth_write) << 2
 }
 
 fn layout_entry(
@@ -99,6 +111,32 @@ fn upload_texture(
     image.create_view(&Default::default())
 }
 
+/// White: no shadow yet.
+fn shadow_map(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+    let size = wgpu::Extent3d {
+        width: SHADOW_SIZE,
+        height: SHADOW_SIZE,
+        depth_or_array_layers: 1,
+    };
+    let map = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some("shadow"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            texture_binding_view_dimension: None,
+            format: COLOR_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        },
+        Default::default(),
+        &[255; (SHADOW_SIZE * SHADOW_SIZE * 4) as usize],
+    );
+    map.create_view(&Default::default())
+}
+
 impl Renderer {
     /// `ramp` is `toon.bmp`: brightness by how much a surface faces the light.
     pub fn new(device: wgpu::Device, queue: wgpu::Queue, ramp: &Texture) -> Self {
@@ -119,6 +157,7 @@ impl Renderer {
         let camera_layout = layout(&[
             layout_entry(0, ShaderStages::VERTEX, buffer_type(Uniform)),
             layout_entry(1, ShaderStages::FRAGMENT, image),
+            layout_entry(2, both, image),
         ]);
         let bones_layout = layout(&[layout_entry(
             0,
@@ -141,7 +180,7 @@ impl Renderer {
             immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::include_wgsl!("model.wgsl"));
-        let pipeline = |kind: &str, cull_mode| {
+        let pipeline = |kind: &str, cull_back, blend: bool, depth_write: Option<bool>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(kind),
                 layout: Some(&pipeline_layout),
@@ -159,12 +198,12 @@ impl Renderer {
                 },
                 primitive: wgpu::PrimitiveState {
                     front_face: wgpu::FrontFace::Cw,
-                    cull_mode,
+                    cull_mode: cull_back,
                     ..Default::default()
                 },
-                depth_stencil: Some(wgpu::DepthStencilState {
+                depth_stencil: depth_write.map(|write| wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
+                    depth_write_enabled: Some(write),
                     depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: Default::default(),
                     bias: Default::default(),
@@ -176,7 +215,7 @@ impl Renderer {
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: COLOR_FORMAT,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        blend: blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
@@ -184,37 +223,52 @@ impl Renderer {
                 cache: None,
             })
         };
-        let camera = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("camera"),
-            size: 64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let camera_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &camera_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: camera.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&upload_texture(
-                        &device, &queue, ramp,
-                    )),
-                },
-            ],
+        let ramp = upload_texture(&device, &queue, ramp);
+        let camera = |shadow_map: &wgpu::TextureView| {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("camera"),
+                size: 128,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let entries = [
+                buffer.as_entire_binding(),
+                wgpu::BindingResource::TextureView(&ramp),
+                wgpu::BindingResource::TextureView(shadow_map),
+            ];
+            let mut binding = 0..;
+            let entries = entries.map(|resource| wgpu::BindGroupEntry {
+                binding: binding.next().unwrap_or_default(),
+                resource,
+            });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &camera_layout,
+                entries: &entries,
+            });
+            (buffer, group)
+        };
+        let shadow_map = shadow_map(&device, &queue);
+        let (main_camera, camera_group) = camera(&shadow_map);
+        // While the shadows are drawn their texture cannot be read; nothing reads this stand-in.
+        let (shadow_camera, shadow_camera_group) = camera(&ramp);
+        let back = Some(wgpu::Face::Back);
+        let fills = (0..8).map(|i| {
+            let cull = back.filter(|_| i & 1 != 0);
+            pipeline("fill", cull, i & 2 != 0, Some(i & 4 != 0))
         });
         Self {
-            fill: pipeline("fill", None),
-            fill_cull_back: pipeline("fill", Some(wgpu::Face::Back)),
+            fills: fills.collect(),
             // Only the far side is drawn, so just its rim shows around the model.
-            outline: pipeline("outline", Some(wgpu::Face::Front)),
+            outline: pipeline("outline", Some(wgpu::Face::Front), true, Some(true)),
+            shadow: pipeline("shadow", back, false, None),
+            shadow_map,
             device,
             queue,
-            camera,
+            camera: main_camera,
             camera_group,
+            shadow_camera,
+            shadow_camera_group,
             bones_layout,
             material_layout,
         }
@@ -247,9 +301,10 @@ impl Renderer {
         })
     }
 
-    /// The model is invisible until [`Self::set_bones`] places it.
+    /// The model is invisible until [`Self::set_bones`] places it. Lower `order`s are drawn first.
     pub fn upload(
         &self,
+        order: u32,
         mesh: &Mesh,
         texture: &Texture,
         material: &attr::Material,
@@ -302,6 +357,7 @@ impl Renderer {
             })
         };
         Drawable {
+            order,
             vertices: self.buffer(&vertices, wgpu::BufferUsages::VERTEX),
             indices: self.buffer(&indices, wgpu::BufferUsages::INDEX),
             index_count: mesh.indices.len() as u32,
@@ -319,10 +375,22 @@ impl Renderer {
             .write_buffer(&drawable.bones, 0, &bone_bytes(bones));
     }
 
-    /// Clears `target` to black, as the client does, and draws in the given order.
-    pub fn draw(&self, target: &wgpu::Texture, view_projection: Mat4, drawables: &[Drawable]) {
-        let camera: Vec<u8> = matrix_bytes(view_projection).collect();
-        self.queue.write_buffer(&self.camera, 0, &camera);
+    /// Clears `target` to black, as the client does, and draws the room, then all characters together. `shadow` is
+    /// `view_projection` for the camera above, which draws the characters' shadows for the room of the next frame:
+    /// the client is one frame late as well (`0x607d70`).
+    pub fn draw<'a>(
+        &self,
+        target: &wgpu::Texture,
+        view_projection: Mat4,
+        shadow: Mat4,
+        room: &'a [Drawable],
+        characters: impl Iterator<Item = &'a Drawable>,
+    ) {
+        let bytes = |m: [Mat4; 2]| m.into_iter().flat_map(matrix_bytes).collect::<Vec<_>>();
+        self.queue
+            .write_buffer(&self.camera, 0, &bytes([view_projection, shadow]));
+        self.queue
+            .write_buffer(&self.shadow_camera, 0, &bytes([shadow, shadow]));
         let depth = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("depth"),
             size: target.size(),
@@ -359,28 +427,66 @@ impl Renderer {
             multiview_mask: None,
         });
         pass.set_bind_group(0, &self.camera_group, &[]);
-        // As in `0x518a50`: all meshes of one context get its first pass, then its second.
-        for (i, d) in drawables.iter().enumerate() {
-            if drawables[..i].iter().any(|e| e.context == d.context) {
-                continue;
-            }
-            let same = || drawables[i..].iter().filter(|e| e.context == d.context);
-            pass.set_pipeline(match d.context.fill.cull_back {
-                true => &self.fill_cull_back,
-                false => &self.fill,
-            });
-            for e in same() {
-                e.draw(&mut pass, &e.fill);
+        let mut room: Vec<&Drawable> = room.iter().collect();
+        let mut characters: Vec<&Drawable> = characters.collect();
+        for list in [&mut room, &mut characters] {
+            // As in `0x518900`, but that has the address of the context where this has its first place in the list,
+            // and then compares the addresses of the textures.
+            let contexts: Vec<&Context> = list.iter().map(|d| &d.context).collect();
+            let first = |d: &Drawable| contexts.iter().position(|c| **c == d.context);
+            list.sort_by_cached_key(|d| (d.order, first(d)));
+            self.draw_sorted(&mut pass, list);
+        }
+        drop(pass);
+        self.draw_shadows(&mut encoder, &characters);
+        self.queue.submit([encoder.finish()]);
+    }
+
+    /// As in `0x518a50`: neighbours with the same context all get its first pass, then its second.
+    fn draw_sorted(&self, pass: &mut wgpu::RenderPass, drawables: &[&Drawable]) {
+        for same in drawables.chunk_by(|a, b| a.context == b.context) {
+            let fill = &same[0].context.fill;
+            let index = fill_index(fill.cull_back, fill.blend, fill.depth_write);
+            pass.set_pipeline(&self.fills[index]);
+            for d in same {
+                d.draw(pass, &d.fill);
             }
             pass.set_pipeline(&self.outline);
-            for e in same() {
-                if let Some(outline) = &e.outline {
-                    e.draw(&mut pass, outline);
+            for d in same {
+                if let Some(outline) = &d.outline {
+                    d.draw(pass, outline);
                 }
             }
         }
-        drop(pass);
-        self.queue.submit([encoder.finish()]);
+    }
+
+    /// Grey silhouettes on white, `0x8efae0` with `ShadowType` 2.
+    fn draw_shadows(&self, encoder: &mut wgpu::CommandEncoder, characters: &[&Drawable]) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.shadow_map,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        // The white rim keeps a shadow at the edge from being stretched over the rest of the floor.
+        let inside = (SHADOW_SIZE - 2) as f32;
+        pass.set_viewport(1.0, 1.0, inside, inside, 0.0, 1.0);
+        pass.set_scissor_rect(1, 1, SHADOW_SIZE - 2, SHADOW_SIZE - 2);
+        pass.set_bind_group(0, &self.shadow_camera_group, &[]);
+        pass.set_pipeline(&self.shadow);
+        for d in characters {
+            d.draw(&mut pass, &d.fill);
+        }
     }
 }
 

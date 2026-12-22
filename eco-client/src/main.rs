@@ -7,6 +7,7 @@
 mod character;
 mod look;
 mod net;
+mod select;
 mod viewer;
 
 use eco_protocol::DecodeError;

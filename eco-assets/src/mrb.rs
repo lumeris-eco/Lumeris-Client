@@ -1,7 +1,7 @@
 //! `MRB`: models (`*/mrb`) and animations (`*/anim`) in one block container.
 //!
 //! Ported from eco.exe: container `0x532a20`, model loader `0x5203d0`, skeleton `0x51fad0`, mesh `0x51f2c0` with its
-//! vertex build `0x51e780`/`0x51ea10` and weights `0x51e340`/`0x51e4a0`. Animation blocks: [`crate::anim`].
+//! vertex build `0x51e780`/`0x51ea10` and weights `0x51e340`/`0x51e4a0`, boxes `0x51fe00`. Animation blocks: [`crate::anim`].
 
 use std::collections::HashMap;
 
@@ -10,6 +10,7 @@ pub type Name = Vec<u8>;
 
 const MESH: u32 = 1;
 const SKELETON: u32 = 2;
+const BOXES: u32 = 4;
 /// "No bone" in the skeleton and in the skin.
 const NONE: u8 = 255;
 
@@ -30,6 +31,15 @@ pub(crate) struct Block<'a> {
 pub struct Model {
     pub skeleton: Skeleton,
     pub meshes: Vec<Mesh>,
+    /// What a click has to hit. Most models have none.
+    pub boxes: Vec<HitBox>,
+}
+
+pub struct HitBox {
+    pub center: [f32; 3],
+    /// Along each of `axes`.
+    pub size: [f32; 3],
+    pub axes: [[f32; 3]; 3],
 }
 
 #[derive(Default)]
@@ -156,7 +166,22 @@ pub fn parse_model(bytes: &[u8]) -> Option<Model> {
             meshes.push(parse_mesh(b, positions, triangles)?);
         }
     }
-    Some(Model { skeleton, meshes })
+    let boxes = blocks.iter().filter(|b| b.kind == BOXES);
+    let boxes = boxes.filter_map(|b| b.slots[1]).flat_map(|s| {
+        (0..s.count).filter_map(move |i| {
+            let r = s.row(i, 60)?;
+            Some(HitBox {
+                center: f32s(r),
+                size: f32s(&r[12..]),
+                axes: [24, 36, 48].map(|at| f32s(&r[at..])),
+            })
+        })
+    });
+    Some(Model {
+        skeleton,
+        meshes,
+        boxes: boxes.collect(),
+    })
 }
 
 fn parse_skeleton(b: &Block) -> Option<Skeleton> {

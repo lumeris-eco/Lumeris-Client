@@ -1,28 +1,38 @@
-//! Puts a player character together from the game archives and moves it.
+//! Puts characters and other models together from the game archives and moves them.
 //!
 //! From eco.exe: default part names `0x8fb250`, body merge `0x8ff070`, sockets `0x9304e0` (part slot N goes to socket
-//! `sNN`) and `0x52fd00` (their transform), animation names of parts `0x8ff680`, looping `0x50a420`.
+//! `sNN`) and `0x52fd00` (their transform), animation names of parts `0x8ff680`, starting a clip `0x50a000`, looping
+//! and the end of a fade `0x50a420`.
 
 use crate::look::{self, Tables};
 use crate::net::invalid;
 use eco_assets::anim::{Clip, parse_clip};
 use eco_assets::archive::Archive;
 use eco_assets::attr::{Material, parse_attr};
-use eco_assets::mrb::{Mesh, Model, Name, Skeleton, parse_model};
+use eco_assets::mrb::{HitBox, Mesh, Model, Name, Skeleton, parse_model};
 use eco_assets::tex::{Texture, parse_texture};
 use eco_protocol::login;
 use eco_render::material::{Context, parse_context};
 use eco_render::pose::Pose;
 use eco_render::{Drawable, Renderer};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Quat, Vec3};
 use std::io::Result;
 use std::path::Path;
 
 struct Piece {
+    /// See [`Renderer::upload`]: the base of its part plus its place in the model file (`0x938230`).
+    order: u32,
     mesh: Mesh,
     texture: Texture,
     material: Material,
     context: Context,
+}
+
+/// What an attr entry names: a model and its visible meshes.
+struct Loaded {
+    skeleton: Skeleton,
+    boxes: Vec<HitBox>,
+    pieces: Vec<Piece>,
 }
 
 /// A model with its own skeleton and animation.
@@ -31,18 +41,34 @@ struct Part {
     socket: Option<String>,
     skeleton: Skeleton,
     pieces: Vec<Piece>,
-    clip: Option<Clip>,
-    /// Milliseconds into the clip.
+    /// By motion.
+    clips: Vec<(&'static str, Clip)>,
+    /// Index into `clips`.
+    playing: Option<usize>,
+    /// Leads to the start of the playing clip, and is played before it.
+    fade: Option<Clip>,
+    /// Milliseconds into the fade or else the clip.
     time: f32,
     scale: f32,
 }
 
+/// A player character, or any other model.
 pub struct Character {
     /// The body comes first.
     parts: Vec<Part>,
+    /// The body's own; see [`HitBox`].
+    pub boxes: Vec<HitBox>,
+    motion: &'static str,
 }
 
-/// The archives that hold characters and faces.
+/// Draw order of the parts by slot, `0xb7d970`. The body has 100, the pieces added to it 0.
+const PART_ORDER: [u32; 27] = [
+    100, 200, 400, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 100, 300,
+    300, 300, 300, 200, 200, 200, 200, 200,
+];
+const BODY_ORDER: u32 = 100;
+
+/// The archives that hold models.
 struct Archives {
     attr: Vec<Archive>,
     mrb: Vec<Archive>,
@@ -51,9 +77,11 @@ struct Archives {
     ct: Vec<Archive>,
 }
 
-/// Folders with characters or their equipment. The client puts the files of all of them in one map (`0x936d80`), where a
+/// Folders with characters, their equipment, or what rooms are made of. The client puts the files of all of them in one map (`0x936d80`), where a
 /// later folder replaces a name of an earlier one.
-const FOLDERS: [&str; 19] = [
+const FOLDERS: [&str; 21] = [
+    "map",
+    "mapobj",
     "chara",
     "chara2",
     "chara3",
@@ -93,16 +121,18 @@ impl Archives {
         })
     }
 
-    /// The model an attr entry names, and its visible meshes.
-    fn load(&mut self, attr: &str) -> Result<(Skeleton, Vec<Piece>)> {
+    fn load(&mut self, attr: &str, order: u32) -> Result<Loaded> {
         let materials = need(&mut self.attr, attr.as_bytes())?;
         let attr = parse_attr(&materials).ok_or_else(|| invalid(format!("{attr}: rusak")))?;
         let model = need(&mut self.mrb, &attr.model)?;
-        let Model { skeleton, meshes } =
-            parse_model(&model).ok_or_else(|| invalid("model rusak"))?;
+        let Model {
+            skeleton,
+            meshes,
+            boxes,
+        } = parse_model(&model).ok_or_else(|| invalid("model rusak"))?;
         let mut materials = attr.materials;
         let mut pieces = Vec::new();
-        for mesh in meshes {
+        for (order, mesh) in (order..).zip(meshes) {
             let Some(i) = materials.iter().position(|m| m.node == mesh.name) else {
                 continue;
             };
@@ -110,15 +140,19 @@ impl Archives {
             if !material.visible {
                 continue;
             }
-            match self.piece(mesh, material) {
+            match self.piece(order, mesh, material) {
                 Ok(piece) => pieces.push(piece),
                 Err(e) => eprintln!("Sebagian model tidak digambar: {e}"),
             }
         }
-        Ok((skeleton, pieces))
+        Ok(Loaded {
+            skeleton,
+            boxes,
+            pieces,
+        })
     }
 
-    fn piece(&mut self, mesh: Mesh, material: Material) -> Result<Piece> {
+    fn piece(&mut self, order: u32, mesh: Mesh, material: Material) -> Result<Piece> {
         let texture = need(&mut self.tex, &material.textures[0])?;
         let texture = parse_texture(&texture).ok_or_else(|| invalid("tekstur rusak"))?;
         let context = match material.context.as_slice() {
@@ -131,6 +165,7 @@ impl Archives {
         let context = parse_context(&bytes)
             .ok_or_else(|| invalid(format!("material {name} belum didukung")))?;
         Ok(Piece {
+            order,
             mesh,
             texture,
             material,
@@ -139,10 +174,10 @@ impl Archives {
     }
 
     /// The first of `names` that loads.
-    fn first(&mut self, names: &[String]) -> Result<(Skeleton, Vec<Piece>)> {
+    fn first(&mut self, names: &[String], order: u32) -> Result<Loaded> {
         let mut result = Err(invalid("tidak ada nama model"));
         for name in names {
-            result = self.load(name);
+            result = self.load(name, order);
             if result.is_ok() {
                 break;
             }
@@ -160,8 +195,8 @@ impl Archives {
         let mut fitting = Vec::new();
         let mut error = invalid("tidak ada nama model");
         for name in names {
-            match self.load(name) {
-                Ok((_, pieces)) => {
+            match self.load(name, 0) {
+                Ok(Loaded { pieces, .. }) => {
                     let count = pieces.len();
                     let before = fitting.len();
                     fitting.extend(pieces.into_iter().filter(fits));
@@ -206,6 +241,58 @@ fn need(archives: &mut [Archive], name: &[u8]) -> Result<Vec<u8>> {
     find(archives, name)?.ok_or_else(missing)
 }
 
+impl Part {
+    fn new(
+        skeleton: Skeleton,
+        pieces: Vec<Piece>,
+        motions: &[&'static str],
+        mut clip: impl FnMut(&'static str) -> Option<Clip>,
+    ) -> Self {
+        let clips = motions.iter().filter_map(|m| Some((*m, clip(m)?)));
+        Self {
+            socket: None,
+            skeleton,
+            pieces,
+            clips: clips.collect(),
+            playing: None,
+            fade: None,
+            time: 0.0,
+            scale: 1.0,
+        }
+    }
+
+    /// The clip that moves the part now, and the time in it.
+    fn clip(&self) -> Option<(&Clip, f32)> {
+        let clip = self.fade.as_ref().or(Some(&self.clips[self.playing?].1));
+        clip.map(|c| (c, self.time))
+    }
+
+    /// Without a clip for `motion` the part goes on as before.
+    fn play(&mut self, motion: &str, fade: f32) {
+        let Some(next) = self.clips.iter().position(|(m, _)| *m == motion) else {
+            return;
+        };
+        self.fade = self
+            .clip()
+            .and_then(|(clip, time)| clip.fade(time, &self.clips[next].1, fade));
+        self.playing = Some(next);
+        self.time = 0.0;
+    }
+
+    fn advance(&mut self, dt: f32) {
+        if let Some(fade) = &self.fade {
+            self.time += dt * 1000.0;
+            // What is left of `dt` is lost.
+            if self.time > fade.end() {
+                self.fade = None;
+                self.time = 0.0;
+            }
+        } else if let Some((clip, time)) = self.clip() {
+            self.time = advance(time, dt, clip.end());
+        }
+    }
+}
+
 /// Time after `dt` seconds in a looping clip that ends at `end`.
 fn advance(time: f32, dt: f32, end: f32) -> f32 {
     let time = time + dt * 1000.0;
@@ -237,47 +324,87 @@ impl Wardrobe {
     }
 
     /// `worn` are item ids in the order of packet 0x0029. Fails only without a body: other parts that cannot be loaded
-    /// are left out, as in the client.
-    pub fn dress(&mut self, look: &login::Character, worn: &[u32]) -> Result<Character> {
+    /// are left out, as in the client. Also gives the motions for standing and walking on the select screen, the only
+    /// ones that are loaded.
+    pub fn dress(
+        &mut self,
+        look: &login::Character,
+        worn: &[u32],
+    ) -> Result<(Character, [&'static str; 2])> {
         let Self { archives, tables } = self;
         let names = tables.parts(look, worn);
-        let motion = tables.idle(look, worn, &names);
+        let motions = tables.select_motions(look, worn, &names);
         let (upper, others) = names.body.split_first().expect("fixed size");
-        let (skeleton, mut pieces) = archives.first(&look::body_files(look, upper))?;
+        let Loaded {
+            skeleton,
+            boxes,
+            mut pieces,
+        } = archives.first(&look::body_files(look, upper), BODY_ORDER)?;
         for name in others.iter().filter(|n| !n.is_empty()) {
             match archives.body_piece(&look::body_files(look, name), &skeleton) {
                 Ok(more) => pieces.extend(more),
                 Err(e) => eprintln!("Bagian badan {name} dilewati: {e}"),
             }
         }
-        let mut parts = vec![Part {
-            socket: None,
-            skeleton,
-            pieces,
-            clip: archives.clip(&tables.body_clips(look, &names, motion)),
-            time: 0.0,
-            scale: 1.0,
-        }];
-        for (slot, name) in names.slots.iter().enumerate() {
+        let mut parts = vec![Part::new(skeleton, pieces, &motions, |motion| {
+            archives.clip(&tables.body_clips(look, &names, motion))
+        })];
+        for (slot, (name, order)) in names.slots.iter().zip(PART_ORDER).enumerate() {
             let socket = format!("s{slot:02}");
             let mut bones = parts[0].skeleton.bones.iter();
             let there = bones.any(|b| b.socket && b.name == socket.as_bytes());
             if name.is_empty() || !there {
                 continue;
             }
-            match archives.first(&look::slot_files(look, name)) {
-                Ok((skeleton, pieces)) => parts.push(Part {
-                    socket: Some(socket),
-                    skeleton,
-                    pieces,
-                    clip: archives.clip(&tables.slot_clips(look, &names, name, motion)),
-                    time: 0.0,
-                    scale: scale(look, slot),
-                }),
+            match archives.first(&look::slot_files(look, name), order) {
+                Ok(model) => {
+                    let part = Part::new(model.skeleton, model.pieces, &motions, |motion| {
+                        archives.clip(&tables.slot_clips(look, &names, name, motion))
+                    });
+                    parts.push(Part {
+                        socket: Some(socket),
+                        scale: scale(look, slot),
+                        ..part
+                    });
+                }
                 Err(e) => eprintln!("Bagian {name} dilewati: {e}"),
             }
         }
-        Ok(Character { parts })
+        let character = Character {
+            parts,
+            boxes,
+            motion: "",
+        };
+        Ok((character, motions))
+    }
+
+    /// A room, which has no motions.
+    pub fn room(&mut self, attr: &str) -> Result<Character> {
+        self.model(attr, 0, &[], "")
+    }
+
+    /// The figure that stands in for a character that does not exist yet.
+    pub fn empty_slot(&mut self, motions: &[&'static str]) -> Result<Character> {
+        self.model("2018_00_00_00.TXT", BODY_ORDER, motions, "2018_00_")
+    }
+
+    /// A model of its own; its clips are called `clips` and the motion.
+    fn model(
+        &mut self,
+        attr: &str,
+        order: u32,
+        motions: &[&'static str],
+        clips: &str,
+    ) -> Result<Character> {
+        let model = self.archives.load(attr, order)?;
+        let part = Part::new(model.skeleton, model.pieces, motions, |motion| {
+            self.archives.clip(&[format!("{clips}{motion}")])
+        });
+        Ok(Character {
+            parts: vec![part],
+            boxes: model.boxes,
+            motion: "",
+        })
     }
 }
 
@@ -302,24 +429,34 @@ impl Character {
     pub fn upload(&self, renderer: &Renderer) -> Vec<Drawable> {
         let pieces = self.parts.iter().flat_map(|p| &p.pieces);
         pieces
-            .map(|p| renderer.upload(&p.mesh, &p.texture, &p.material, &p.context))
+            .map(|p| renderer.upload(p.order, &p.mesh, &p.texture, &p.material, &p.context))
             .collect()
+    }
+
+    /// Starts `motion` unless it is playing already. `fade` is in milliseconds.
+    pub fn play(&mut self, motion: &'static str, fade: f32) {
+        if self.motion != motion {
+            self.motion = motion;
+            self.parts.iter_mut().for_each(|p| p.play(motion, fade));
+        }
     }
 
     /// Moves the animation on by `dt` seconds.
     pub fn advance(&mut self, dt: f32) {
-        for p in &mut self.parts {
-            if let Some(clip) = &p.clip {
-                p.time = advance(p.time, dt, clip.end());
-            }
-        }
+        self.parts.iter_mut().for_each(|p| p.advance(dt));
+    }
+
+    /// Position and rotation of a named point of a model that stands at the origin.
+    pub fn point(&self, name: &str) -> Option<(Vec3, Quat)> {
+        let mut bones = self.parts[0].skeleton.bones.iter();
+        let bone = bones.find(|b| b.socket && b.name == name.as_bytes())?;
+        Some((bone.position.into(), Quat::from_array(bone.rotation)))
     }
 
     /// Puts the character at `root` in its current pose.
     pub fn place(&self, renderer: &Renderer, drawables: &[Drawable], root: Mat4) {
         let body = &self.parts[0];
-        let pose =
-            |p: &Part, root| Pose::new(&p.skeleton, p.clip.as_ref().map(|c| (c, p.time)), root);
+        let pose = |p: &Part, root| Pose::new(&p.skeleton, p.clip(), root);
         let body_pose = pose(body, root);
         let mut drawables = drawables.iter();
         for part in &self.parts {
@@ -343,9 +480,13 @@ mod tests {
     fn piece_keeps_the_meshes_that_fit() {
         let mut wardrobe = Wardrobe::open(Path::new("../../data")).unwrap();
         // Legs of a machine body on a human one: one of the two meshes has bones that are not there.
-        let (body, _) = wardrobe.archives.load("06_00_00_00.TXT").unwrap();
+        let body = wardrobe
+            .archives
+            .load("06_00_00_00.TXT", 0)
+            .unwrap()
+            .skeleton;
         let legs = ["00_33_33_00.TXT".to_owned()];
-        assert_eq!(wardrobe.archives.load(&legs[0]).unwrap().1.len(), 2);
+        assert_eq!(wardrobe.archives.load(&legs[0], 0).unwrap().pieces.len(), 2);
         let fitting = wardrobe.archives.body_piece(&legs, &body).unwrap();
         assert_eq!(
             (fitting.len(), &*fitting[0].mesh.name),
@@ -357,6 +498,26 @@ mod tests {
                 .body_piece(&["none.TXT".into()], &body)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn next_motion_starts_after_the_fade() {
+        let mut wardrobe = Wardrobe::open(Path::new("../../data")).unwrap();
+        let mut figure = wardrobe.empty_slot(&["135", "113"]).unwrap();
+        figure.play("135", 300.0);
+        assert!(figure.parts[0].fade.is_none());
+        figure.advance(0.5);
+        figure.play("113", 300.0);
+        figure.advance(0.2);
+        figure.play("113", 300.0);
+        assert_eq!(figure.parts[0].clip().unwrap().1, 200.0);
+        assert!(figure.parts[0].fade.is_some());
+        figure.advance(0.2);
+        assert!(figure.parts[0].fade.is_none());
+        assert_eq!(figure.parts[0].clip().unwrap().1, 0.0);
+        // Loaded for none of its parts: everything goes on.
+        figure.play("999", 300.0);
+        assert_eq!(figure.parts[0].playing, Some(1));
     }
 
     #[test]

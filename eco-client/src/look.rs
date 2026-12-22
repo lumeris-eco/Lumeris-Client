@@ -316,17 +316,22 @@ impl Tables {
         hair(look, if own { look.hair_style } else { style })
     }
 
-    /// What a character does on the select screen (`0x6734b0`).
-    pub fn idle(&self, look: &Character, worn: &[u32], parts: &Parts) -> &'static str {
+    /// How a character stands and walks on the select screen (`0x6734b0`).
+    pub fn select_motions(
+        &self,
+        look: &Character,
+        worn: &[u32],
+        parts: &Parts,
+    ) -> [&'static str; 2] {
         // Index 8 is the right hand.
         let weapon = worn.get(8).and_then(|id| self.items.get(id));
         let weapon = weapon.map_or("", |item| &item.kind);
         if look.form == 1 && !parts.slots[HOVER].is_empty() {
-            "900"
+            ["900", "902"]
         } else if body_type(look) == 4 && matches!(weapon, "BOW" | "LEFT_HANDBAG") {
-            "396"
+            ["396", "121"]
         } else {
-            "111"
+            ["111", "121"]
         }
     }
 
@@ -537,7 +542,10 @@ pub(crate) mod tests {
             (17, "21_00_00"),
         ];
         assert_eq!(slots(&parts), want);
-        assert_eq!(t.idle(&dominion, &DOMINION, &parts), "111");
+        assert_eq!(
+            t.select_motions(&dominion, &DOMINION, &parts),
+            ["111", "121"]
+        );
 
         let parts = t.parts(&look(0, 1), &EMIL);
         assert_eq!(parts.body, ["00_1464_00", "23_121_00", "", "", "", "", ""]);

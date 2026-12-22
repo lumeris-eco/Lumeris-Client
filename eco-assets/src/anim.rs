@@ -1,5 +1,5 @@
 //! Animation clips (`*/anim`): keys for named bones. Ported from eco.exe: loader `0x52d950`/`0x52d550`, key search
-//! `0x52da30`, interpolation `0x52dae0`.
+//! `0x52da30`, interpolation `0x52dae0`, cross-fade `0x52e2a0`.
 
 use crate::mrb::{Block, Name, Slot, blocks, f32s, names};
 
@@ -79,6 +79,24 @@ impl Clip {
             scale: line(a.scale, b.scale),
         }
     }
+
+    /// The clip that leads from this one at `time` to the start of `next`, `length` milliseconds long. It moves only
+    /// bones that both have (`0x52e040`); None if there are none.
+    pub fn fade(&self, time: f32, next: &Self, length: f32) -> Option<Self> {
+        let (mut bones, mut keys) = (Vec::new(), Vec::new());
+        for (track, name) in self.bones.iter().enumerate() {
+            // The first one of a repeated name, although playing uses the last.
+            if let Some(to) = next.bones.iter().position(|b| b == name) {
+                bones.push(name.clone());
+                keys.extend([self.sample(track, time), next.sample(to, next.times[0])]);
+            }
+        }
+        (!bones.is_empty()).then(|| Self {
+            bones,
+            times: vec![0.0, length],
+            keys,
+        })
+    }
 }
 
 /// As in the client, the result is not normalised.
@@ -119,6 +137,20 @@ mod tests {
         }
         for n in (0..bytes.len()).step_by(97) {
             assert!(parse_clip(&bytes[..n]).is_none());
+        }
+    }
+
+    #[test]
+    fn fade_leads_from_one_clip_to_the_next() {
+        let mut anim = open("chara/anim");
+        let mut clip = |name| parse_clip(&anim.read(name).unwrap().unwrap()).unwrap();
+        let (idle, walk) = (clip("00_00_111.MRB"), clip("00_00_121.MRB"));
+        let fade = idle.fade(500.0, &walk, 200.0).unwrap();
+        assert_eq!((fade.end(), fade.bones.is_empty()), (200.0, false));
+        for (track, name) in fade.bones.iter().enumerate() {
+            let find = |c: &Clip| c.bones.iter().rposition(|b| b == name).unwrap();
+            assert_eq!(fade.sample(track, 0.0), idle.sample(find(&idle), 500.0));
+            assert_eq!(fade.sample(track, 200.0), walk.sample(find(&walk), 0.0));
         }
     }
 
