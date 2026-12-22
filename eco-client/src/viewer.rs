@@ -264,7 +264,10 @@ impl Viewer<'_> {
         let dt = now.duration_since(self.last).as_secs_f32();
         self.last = now;
         match stage.update(dt, self.held) {
-            Some(Action::Quit) => return Ok(false),
+            Some(Action::Quit) => {
+                println!("Selesai: keluar lewat tombol Cancel");
+                return Ok(false);
+            }
             Some(Action::Delete(slot, key)) => {
                 if let Some(online) = &self.online {
                     // If the thread is gone, its last event says why.
@@ -314,7 +317,10 @@ impl ApplicationHandler for Viewer<'_> {
             return;
         };
         match event {
-            WindowEvent::CloseRequested => events.exit(),
+            WindowEvent::CloseRequested => {
+                println!("Selesai: window ditutup");
+                events.exit();
+            }
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
                 (screen.config.width, screen.config.height) = (size.width, size.height);
                 screen

@@ -11,6 +11,8 @@ use eco_protocol::login::Character;
 const SELECT: u16 = 0x45;
 const DELETE_KEY: u16 = 0x34;
 const MESSAGE: u16 = 1;
+/// The message box that asks before the program ends.
+const QUIT: u16 = 2;
 const CREATE: u16 = 0x56;
 const DELETE: u16 = 0x57;
 /// The arrow that points left goes to the next slot, as in the client.
@@ -160,12 +162,21 @@ fn delete_window(title: &str, text: &Text, (width, height): (i32, i32)) -> Windo
     window
 }
 
-fn message_box(message: &str, text: &Text, (width, height): (i32, i32)) -> Window {
+/// `0x68cf10` and `0x690bb0`. A question has a second button, which has the keys at first.
+fn message_box(
+    id: u16,
+    message: &str,
+    question: bool,
+    text: &Text,
+    (width, height): (i32, i32),
+) -> Window {
     let (text_width, text_height) = text.size(message);
-    let (w, h) = (text_width.max(58) + 32, text_height + 52);
-    let button = [(w - 56) / 2, h - 26, 56, 16];
+    let (narrowest, buttons) = if question { (130, 128) } else { (58, 56) };
+    let (w, h) = (text_width.max(narrowest) + 32, text_height + 52);
+    let left = (w - buttons) / 2;
+    let button = |id, x, u| Control::button(id, [x, h - 26, 56, 16], Sheet::Buttons, (u, 0));
     let mut window = Window {
-        id: MESSAGE,
+        id,
         at: ((width - w) / 2, (height - h) / 2),
         size: (w, h),
         modal: true,
@@ -175,11 +186,15 @@ fn message_box(message: &str, text: &Text, (width, height): (i32, i32)) -> Windo
                 rect: [16, 16, 16 + text_width, 16 + text_height],
                 kind: Kind::Message(message.to_owned()),
             },
-            Control::button(OK, button, Sheet::Buttons, (0, 0)),
+            button(OK, left, 0),
         ],
         ..Default::default()
     };
     window.focus_on(OK);
+    if question {
+        window.controls.push(button(CANCEL, left + 72, 56));
+        window.focus_on(CANCEL);
+    }
     window
 }
 
@@ -227,7 +242,7 @@ impl SelectUi {
         if let Some(window) = self.desktop.window(SELECT) {
             window.at = (20, height - 352);
         }
-        for id in [DELETE_KEY, MESSAGE] {
+        for id in [DELETE_KEY, MESSAGE, QUIT] {
             if let Some(w) = self.desktop.window(id) {
                 w.at = ((width - w.size.0) / 2, (height - w.size.1) / 2);
             }
@@ -271,7 +286,7 @@ impl SelectUi {
     }
 
     pub fn message(&mut self, message: &str, text: &Text) {
-        let window = message_box(message, text, self.desktop.size);
+        let window = message_box(MESSAGE, message, false, text, self.desktop.size);
         self.desktop.open(window);
     }
 
@@ -306,7 +321,14 @@ impl SelectUi {
             (MESSAGE, _) => self.desktop.close(MESSAGE),
             (SELECT, NEXT) => self.select(self.slot + 1),
             (SELECT, PREVIOUS) => self.select(self.slot + SLOTS - 1),
-            (SELECT, CANCEL) => self.quit = true,
+            // The client goes back to its login window, which is not here yet.
+            (SELECT, CANCEL) => {
+                let size = self.desktop.size;
+                let window = message_box(QUIT, "Keluar dari game?", true, text, size);
+                self.desktop.open(window);
+            }
+            (QUIT, OK) => self.quit = true,
+            (QUIT, _) => self.desktop.close(QUIT),
             (SELECT, OK) if self.slots[self.slot].is_some() => {
                 self.state = State::Confirming;
                 self.desktop.hide(SELECT);
@@ -462,6 +484,25 @@ mod tests {
         assert!(ui.desktop.window(DELETE_KEY).is_none());
         assert!(ui.desktop.window(MESSAGE).is_some());
         assert_eq!(wait(&mut ui, &text), None);
+    }
+
+    #[test]
+    fn leaving_asks_first() {
+        let (mut ui, text) = screen(true);
+        for (key, answer) in [
+            (NamedKey::Escape, None),
+            (NamedKey::Enter, Some(Action::Quit)),
+        ] {
+            press(&mut ui, &text, 120, 730);
+            assert_eq!(wait(&mut ui, &text), None);
+            if key == NamedKey::Enter {
+                ui.desktop.key_down(NamedKey::Tab, true);
+            }
+            ui.desktop.key_down(key, false);
+            let command = ui.desktop.key_up(key).unwrap();
+            ui.command(command, &text);
+            assert_eq!(wait(&mut ui, &text), answer);
+        }
     }
 
     #[test]
