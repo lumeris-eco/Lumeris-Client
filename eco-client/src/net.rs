@@ -11,7 +11,7 @@ use std::net::TcpStream;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-const KEYEX_TIMEOUT: Duration = Duration::from_secs(10);
+pub const KEYEX_TIMEOUT: Duration = Duration::from_secs(10);
 /// A connection on which nothing arrives for this long is given up.
 const SILENCE: Duration = Duration::from_secs(300);
 const PING_EVERY: Duration = Duration::from_secs(20);
@@ -128,16 +128,8 @@ impl Connection {
         self.sock.peer_addr().is_ok_and(|a| a.ip().is_loopback())
     }
 
-    /// Next packet with its opcode; the packet still starts with the opcode.
-    pub fn recv(&mut self) -> Result<(u16, Vec<u8>)> {
-        loop {
-            if let Some(packet) = self.poll()? {
-                return Ok(packet);
-            }
-        }
-    }
-
-    /// Like [`Self::recv`], but gives up after a moment. Keeps the connection alive, so call it all the time.
+    /// Next packet with its opcode, or None if none came for a moment; the packet still starts with the opcode. Keeps
+    /// the connection alive, so call it all the time.
     pub fn poll(&mut self) -> Result<Option<(u16, Vec<u8>)>> {
         loop {
             while let Some(packet) = self.packets.next_packet() {
