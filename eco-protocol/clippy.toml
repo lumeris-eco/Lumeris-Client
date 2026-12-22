@@ -1,0 +1,4 @@
+disallowed-types = [
+    { path = "std::net::TcpStream", reason = "eco-protocol only turns bytes into packets; sockets belong to the caller" },
+    { path = "std::net::TcpListener", reason = "eco-protocol only turns bytes into packets; sockets belong to the caller" },
+]
