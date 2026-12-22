@@ -16,7 +16,7 @@ const KEYEX_TIMEOUT: Duration = Duration::from_secs(10);
 const SILENCE: Duration = Duration::from_secs(300);
 const PING_EVERY: Duration = Duration::from_secs(20);
 /// How long one read waits before the limits above are looked at.
-const POLL: Duration = Duration::from_millis(500);
+const POLL: Duration = Duration::from_millis(50);
 
 pub struct Connection {
     sock: TcpStream,
@@ -25,7 +25,7 @@ pub struct Connection {
     buf: Vec<u8>,
     packets: PacketStream,
     last_received: Instant,
-    /// TODO: only pings while waiting in `recv`, and per connection; share one timer once a network thread runs.
+    /// Each connection has its own time; the client pings all of them together.
     last_ping: Instant,
 }
 
@@ -123,13 +123,27 @@ impl Connection {
         self.sock.write_all(&bytes)
     }
 
-    /// Next packet with its opcode; the packet still starts with the opcode. Keeps the connection alive meanwhile.
+    /// Whether the server runs on this computer.
+    pub fn is_local(&self) -> bool {
+        self.sock.peer_addr().is_ok_and(|a| a.ip().is_loopback())
+    }
+
+    /// Next packet with its opcode; the packet still starts with the opcode.
     pub fn recv(&mut self) -> Result<(u16, Vec<u8>)> {
+        loop {
+            if let Some(packet) = self.poll()? {
+                return Ok(packet);
+            }
+        }
+    }
+
+    /// Like [`Self::recv`], but gives up after a moment. Keeps the connection alive, so call it all the time.
+    pub fn poll(&mut self) -> Result<Option<(u16, Vec<u8>)>> {
         loop {
             while let Some(packet) = self.packets.next_packet() {
                 // The client skips a packet too short for an opcode (`0x8905d0`).
                 if let Some(opcode) = packet.first_chunk() {
-                    return Ok((u16::from_be_bytes(*opcode), packet));
+                    return Ok(Some((u16::from_be_bytes(*opcode), packet)));
                 }
             }
             if let Some((frame, used)) = whole(EncryptedFrame::parse(&self.buf))? {
@@ -137,7 +151,8 @@ impl Connection {
                 self.packets.push(&frame.decrypt(&self.aes));
                 continue;
             }
-            if receive(&mut self.sock, &mut self.buf)? {
+            let more = receive(&mut self.sock, &mut self.buf)?;
+            if more {
                 self.last_received = Instant::now();
             } else if self.last_received.elapsed() > SILENCE {
                 return Err(Error::new(ErrorKind::TimedOut, "server tidak menjawab"));
@@ -145,6 +160,9 @@ impl Connection {
             if self.last_ping.elapsed() > PING_EVERY {
                 self.send(&PING)?;
                 self.last_ping = Instant::now();
+            }
+            if !more {
+                return Ok(None);
             }
         }
     }

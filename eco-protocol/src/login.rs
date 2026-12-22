@@ -9,6 +9,7 @@ use md5::Md5;
 use sha1::{Digest, Sha1};
 
 // Server -> client.
+pub const S_DELETE_ACK: u16 = 0x00A6;
 pub const S_VERSION: u16 = 0x0002;
 pub const S_LOGIN_ALLOWED: u16 = 0x001E;
 pub const S_LOGIN_ACK: u16 = 0x0020;
@@ -286,9 +287,32 @@ pub fn parse_char_equip(packet: &[u8]) -> Result<[Vec<u32>; SLOTS], DecodeError>
     Ok(slots)
 }
 
+/// 0x00A5: deletes the character in `slot` for good (`0x86fe00`). The server checks `key`, and in any case sends the
+/// characters again.
+pub fn delete_character(slot: u8, key: &str) -> Vec<u8> {
+    let mut p = vec![0x00, 0xA5, slot, 33];
+    p.extend_from_slice(hex(&Md5::digest(key)).as_bytes());
+    p.push(0);
+    p
+}
+
+/// 0x00A6: 0 if the character is gone, -100 for a wrong key.
+pub fn parse_delete_ack(packet: &[u8]) -> Result<i32, DecodeError> {
+    Ok(i32::from(Body::new(packet)?.uint(1)? as i8))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting() {
+        let p = delete_character(1, "1234");
+        assert_eq!(p[..4], [0, 0xA5, 1, 0x21]);
+        assert_eq!(p[4..], *b"81dc9bdb52d04dc20036dbd8313ed055\0");
+        assert_eq!(parse_delete_ack(&[0, 0xA6, 0x9C]), Ok(-100));
+        assert!(parse_delete_ack(&[0, 0xA6]).is_err());
+    }
 
     const MAC: [u8; 6] = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
 

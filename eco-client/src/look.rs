@@ -49,6 +49,19 @@ struct Item {
     kind: String,
 }
 
+/// What a character does on the select screen.
+#[derive(Clone, Copy)]
+pub struct Motions {
+    pub idle: &'static str,
+    pub walk: &'static str,
+    /// Chosen to play with. TODO: weapons of kind EXSWORD and EXGUN have their own, add with their action table.
+    pub confirm: &'static str,
+    /// While the window that asks for the deletion key is open.
+    pub delete: &'static str,
+    /// The weapon stays in sight in every motion.
+    pub keeps_weapon: bool,
+}
+
 pub struct Tables {
     items: HashMap<u32, Item>,
     /// What an item looks like, by its pict id.
@@ -68,12 +81,12 @@ pub struct Tables {
     dem_substitutes: HashMap<String, [String; 2]>,
 }
 
-fn cell(row: &[String], i: usize) -> &str {
+pub fn cell(row: &[String], i: usize) -> &str {
     row.get(i).map_or("", String::as_str)
 }
 
 /// 0 if it is not a number, like the client's `atoi`.
-fn number(row: &[String], i: usize) -> u32 {
+pub fn number(row: &[String], i: usize) -> u32 {
     cell(row, i).parse().unwrap_or(0)
 }
 
@@ -317,21 +330,33 @@ impl Tables {
     }
 
     /// How a character stands and walks on the select screen (`0x6734b0`).
-    pub fn select_motions(
-        &self,
-        look: &Character,
-        worn: &[u32],
-        parts: &Parts,
-    ) -> [&'static str; 2] {
+    pub fn select_motions(&self, look: &Character, worn: &[u32], parts: &Parts) -> Motions {
         // Index 8 is the right hand.
         let weapon = worn.get(8).and_then(|id| self.items.get(id));
         let weapon = weapon.map_or("", |item| &item.kind);
-        if look.form == 1 && !parts.slots[HOVER].is_empty() {
-            ["900", "902"]
-        } else if body_type(look) == 4 && matches!(weapon, "BOW" | "LEFT_HANDBAG") {
-            ["396", "121"]
-        } else {
-            ["111", "121"]
+        let hovers = look.form == 1 && !parts.slots[HOVER].is_empty();
+        let bow = matches!(weapon, "BOW" | "LEFT_HANDBAG");
+        Motions {
+            idle: match () {
+                _ if hovers => "900",
+                _ if body_type(look) == 4 && bow => "396",
+                _ => "111",
+            },
+            walk: if hovers { "902" } else { "121" },
+            confirm: if hovers { "936" } else { "137" },
+            delete: "134",
+            // Types 24 to 31 of `0x8f5790`.
+            keeps_weapon: matches!(
+                weapon,
+                "EXSWORD"
+                    | "EXGUN"
+                    | "PARTS_BLOW"
+                    | "PARTS_SLASH"
+                    | "PARTS_STAB"
+                    | "PARTS_LONGRANGE"
+                    | "SETPARTS_BLOW"
+                    | "SETPARTS_SLASH"
+            ),
         }
     }
 
@@ -542,10 +567,8 @@ pub(crate) mod tests {
             (17, "21_00_00"),
         ];
         assert_eq!(slots(&parts), want);
-        assert_eq!(
-            t.select_motions(&dominion, &DOMINION, &parts),
-            ["111", "121"]
-        );
+        let motions = t.select_motions(&dominion, &DOMINION, &parts);
+        assert_eq!((motions.idle, motions.walk), ("111", "121"));
 
         let parts = t.parts(&look(0, 1), &EMIL);
         assert_eq!(parts.body, ["00_1464_00", "23_121_00", "", "", "", "", ""]);

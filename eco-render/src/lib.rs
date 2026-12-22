@@ -2,6 +2,7 @@
 
 pub mod material;
 pub mod pose;
+pub mod ui;
 
 use eco_assets::{attr, mrb::Mesh, tex::Texture};
 use glam::Mat4;
@@ -102,7 +103,7 @@ fn upload_texture(
             dimension: wgpu::TextureDimension::D2,
             texture_binding_view_dimension: None,
             format: COLOR_FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         },
         Default::default(),

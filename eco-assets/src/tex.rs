@@ -8,6 +8,30 @@ pub struct Texture {
     pub bgra: Vec<u8>,
 }
 
+/// The interface's pictures, which are PNG files outside the archives. Pure magenta is see-through (`0x99dcf0`).
+pub fn parse_png(bytes: &[u8]) -> Option<Texture> {
+    use png::Transformations;
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(Transformations::normalize_to_color8() | Transformations::ALPHA);
+    let mut reader = decoder.read_info().ok()?;
+    let mut bgra = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut bgra).ok()?;
+    if info.color_type != png::ColorType::Rgba {
+        return None;
+    }
+    for p in bgra.chunks_exact_mut(4) {
+        p.swap(0, 2);
+        if p == [255, 0, 255, 255] {
+            p.fill(0);
+        }
+    }
+    Some(Texture {
+        width: info.width,
+        height: info.height,
+        bgra,
+    })
+}
+
 pub fn parse_texture(bytes: &[u8]) -> Option<Texture> {
     let u16_at = |at: usize| Some(u16::from_le_bytes(*bytes.get(at..)?.first_chunk()?));
     let size_at = |at: usize| u16_at(at).map(usize::from);

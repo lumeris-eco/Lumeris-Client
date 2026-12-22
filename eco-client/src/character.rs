@@ -4,7 +4,7 @@
 //! `sNN`) and `0x52fd00` (their transform), animation names of parts `0x8ff680`, starting a clip `0x50a000`, looping
 //! and the end of a fade `0x50a420`.
 
-use crate::look::{self, Tables};
+use crate::look::{self, Motions, Tables};
 use crate::net::invalid;
 use eco_assets::anim::{Clip, parse_clip};
 use eco_assets::archive::Archive;
@@ -59,7 +59,14 @@ pub struct Character {
     /// The body's own; see [`HitBox`].
     pub boxes: Vec<HitBox>,
     motion: &'static str,
+    /// Stops at the end of the motion instead of starting over.
+    once: bool,
+    keeps_weapon: bool,
 }
+
+/// Motions without a weapon in the hands, and the sockets it hangs on (`0x905590`).
+const EMPTY_HANDED: [&str; 4] = ["113", "134", "135", "137"];
+const WEAPON_SOCKETS: [&str; 4] = ["s12", "s13", "s22", "s24"];
 
 /// Draw order of the parts by slot, `0xb7d970`. The body has 100, the pieces added to it 0.
 const PART_ORDER: [u32; 27] = [
@@ -233,7 +240,7 @@ fn find(archives: &mut [Archive], name: &[u8]) -> Result<Option<Vec<u8>>> {
     Ok(None)
 }
 
-fn need(archives: &mut [Archive], name: &[u8]) -> Result<Vec<u8>> {
+pub fn need(archives: &mut [Archive], name: &[u8]) -> Result<Vec<u8>> {
     let missing = || {
         let name = String::from_utf8_lossy(name);
         invalid(format!("{name} tidak ada di arsip"))
@@ -279,7 +286,7 @@ impl Part {
         self.time = 0.0;
     }
 
-    fn advance(&mut self, dt: f32) {
+    fn advance(&mut self, dt: f32, once: bool) {
         if let Some(fade) = &self.fade {
             self.time += dt * 1000.0;
             // What is left of `dt` is lost.
@@ -288,7 +295,10 @@ impl Part {
                 self.time = 0.0;
             }
         } else if let Some((clip, time)) = self.clip() {
-            self.time = advance(time, dt, clip.end());
+            self.time = match once {
+                true => (time + dt * 1000.0).min(clip.end()),
+                false => advance(time, dt, clip.end()),
+            };
         }
     }
 }
@@ -317,6 +327,12 @@ impl Wardrobe {
         })
     }
 
+    /// The ornament along the top and bottom of the select screen (`0x671160`).
+    pub fn strip(&mut self) -> Result<Texture> {
+        let strip = need(&mut self.archives.tex, b"cs_outline.tga")?;
+        parse_texture(&strip).ok_or_else(|| invalid("cs_outline.tga: rusak"))
+    }
+
     /// Brightness ramp that all toon materials share.
     pub fn ramp(&mut self) -> Result<Texture> {
         let ramp = need(&mut self.archives.tex, b"toon.bmp")?;
@@ -324,16 +340,19 @@ impl Wardrobe {
     }
 
     /// `worn` are item ids in the order of packet 0x0029. Fails only without a body: other parts that cannot be loaded
-    /// are left out, as in the client. Also gives the motions for standing and walking on the select screen, the only
-    /// ones that are loaded.
-    pub fn dress(
-        &mut self,
-        look: &login::Character,
-        worn: &[u32],
-    ) -> Result<(Character, [&'static str; 2])> {
+    /// are left out, as in the client. Also gives the motions of the select screen, the only ones that are loaded.
+    pub fn dress(&mut self, look: &login::Character, worn: &[u32]) -> Result<(Character, Motions)> {
         let Self { archives, tables } = self;
         let names = tables.parts(look, worn);
         let motions = tables.select_motions(look, worn, &names);
+        let Motions {
+            idle,
+            walk,
+            confirm,
+            delete,
+            keeps_weapon,
+        } = motions;
+        let loaded = [idle, walk, confirm, delete];
         let (upper, others) = names.body.split_first().expect("fixed size");
         let Loaded {
             skeleton,
@@ -346,7 +365,7 @@ impl Wardrobe {
                 Err(e) => eprintln!("Bagian badan {name} dilewati: {e}"),
             }
         }
-        let mut parts = vec![Part::new(skeleton, pieces, &motions, |motion| {
+        let mut parts = vec![Part::new(skeleton, pieces, &loaded, |motion| {
             archives.clip(&tables.body_clips(look, &names, motion))
         })];
         for (slot, (name, order)) in names.slots.iter().zip(PART_ORDER).enumerate() {
@@ -358,7 +377,7 @@ impl Wardrobe {
             }
             match archives.first(&look::slot_files(look, name), order) {
                 Ok(model) => {
-                    let part = Part::new(model.skeleton, model.pieces, &motions, |motion| {
+                    let part = Part::new(model.skeleton, model.pieces, &loaded, |motion| {
                         archives.clip(&tables.slot_clips(look, &names, name, motion))
                     });
                     parts.push(Part {
@@ -374,6 +393,8 @@ impl Wardrobe {
             parts,
             boxes,
             motion: "",
+            once: false,
+            keeps_weapon,
         };
         Ok((character, motions))
     }
@@ -404,6 +425,8 @@ impl Wardrobe {
             parts: vec![part],
             boxes: model.boxes,
             motion: "",
+            once: false,
+            keeps_weapon: false,
         })
     }
 }
@@ -437,13 +460,37 @@ impl Character {
     pub fn play(&mut self, motion: &'static str, fade: f32) {
         if self.motion != motion {
             self.motion = motion;
+            self.once = false;
             self.parts.iter_mut().for_each(|p| p.play(motion, fade));
         }
     }
 
+    /// Milliseconds for the change to `motion` where the client does not give a time itself, `0x8f5400`.
+    pub fn usual_fade(&self, motion: &str) -> f32 {
+        let common = |m: &str| m.starts_with(['1', '2']);
+        match common(self.motion) && common(motion) {
+            true => 300.0,
+            false => 150.0,
+        }
+    }
+
+    /// Like [`Self::play`], but stops at the end.
+    pub fn play_once(&mut self, motion: &'static str, fade: f32) {
+        self.play(motion, fade);
+        self.once = true;
+    }
+
+    /// Whether `motion` is at its end, or cannot be played at all.
+    pub fn ended(&self, motion: &str) -> bool {
+        let body = &self.parts[0];
+        let clip = body.playing.map(|i| &body.clips[i]);
+        let clip = clip.filter(|(playing, _)| *playing == motion);
+        clip.is_none_or(|(_, clip)| body.fade.is_none() && body.time >= clip.end())
+    }
+
     /// Moves the animation on by `dt` seconds.
     pub fn advance(&mut self, dt: f32) {
-        self.parts.iter_mut().for_each(|p| p.advance(dt));
+        self.parts.iter_mut().for_each(|p| p.advance(dt, self.once));
     }
 
     /// Position and rotation of a named point of a model that stands at the origin.
@@ -461,6 +508,10 @@ impl Character {
         let mut drawables = drawables.iter();
         for part in &self.parts {
             let at = part.socket.as_ref().and_then(|name| {
+                let bare = EMPTY_HANDED.contains(&self.motion) && !self.keeps_weapon;
+                if bare && WEAPON_SOCKETS.contains(&name.as_str()) {
+                    return Some(Mat4::ZERO);
+                }
                 let at = body_pose.socket(&body.skeleton, name.as_bytes())?;
                 Some(at * Mat4::from_scale(Vec3::splat(part.scale)))
             });

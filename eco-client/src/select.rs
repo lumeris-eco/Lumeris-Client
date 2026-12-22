@@ -4,7 +4,9 @@
 //! `0x931770`, picking `0x8e6010`, `0x519070` and `0x50b300`, drawing `0x671160` and `0x6730e0`.
 
 use crate::character::{Character, Wardrobe};
+use crate::look::Motions;
 use crate::net::invalid;
+use crate::select_ui::Pose;
 use eco_assets::mrb::HitBox;
 use eco_protocol::login;
 use eco_render::{Drawable, Renderer};
@@ -19,6 +21,9 @@ const EYE: Vec3 = Vec3::new(0.0, 175.0, -650.0);
 const WALK_SPEED: f32 = 200.0;
 /// Motions of the figure in an empty slot: selected and not.
 const EMPTY_MOTIONS: [&str; 2] = ["113", "135"];
+/// A character cannot be seen for this long after it is loaded: it fades in for 0.7 seconds, and this screen does not
+/// draw those that are not all there (`0x8fa2d0`, `0x8ea090`).
+const UNSEEN: f32 = 0.7 * 0.99;
 const DEGREES: f32 = 57.295_776;
 
 /// The camera never moves.
@@ -75,8 +80,8 @@ fn rotation(degrees: i32) -> Quat {
 struct Slot {
     character: Character,
     drawables: Vec<Drawable>,
-    /// Standing and walking. None: nobody, just the figure of an empty slot.
-    motions: Option<[&'static str; 2]>,
+    /// None: nobody, just the figure of an empty slot.
+    motions: Option<Motions>,
     home: Point,
     position: Vec3,
     degrees: i32,
@@ -89,25 +94,46 @@ impl Slot {
         Mat4::from_rotation_translation(self.rotation, self.position)
     }
 
-    fn update(&mut self, dt: f32, selected: bool, stand: Point) {
+    /// `selected` is what the selected character does, None for the others.
+    fn update(&mut self, dt: f32, selected: Option<Pose>, stand: Point) {
         self.character.advance(dt);
         let turned = self
             .rotation
             .slerp(rotation(self.degrees), (4.0 * dt).min(1.0));
         self.rotation = turned.normalize();
-        let Some([idle, walk]) = self.motions else {
+        let Some(motions) = self.motions else {
             let [chosen, other] = EMPTY_MOTIONS;
             self.character
-                .play(if selected { chosen } else { other }, 300.0);
+                .play(if selected.is_some() { chosen } else { other }, 300.0);
             return;
         };
-        let target = if selected { stand } else { self.home };
+        if !matches!(selected, Some(Pose::Free) | None) {
+            // `0x6734b0` keeps x and z.
+            self.position.y = stand.position.y;
+        }
+        let fade = |motion| self.character.usual_fade(motion);
+        match selected {
+            Some(Pose::Stand) => {
+                let fade = fade(motions.idle);
+                return self.character.play(motions.idle, fade);
+            }
+            Some(Pose::Confirm) => {
+                let fade = fade(motions.confirm);
+                return self.character.play_once(motions.confirm, fade);
+            }
+            Some(Pose::Delete) => return self.character.play(motions.delete, 200.0),
+            Some(Pose::Free) | None => {}
+        }
+        let target = match selected {
+            Some(_) => stand,
+            None => self.home,
+        };
         if self.position == target.position {
             self.degrees = target.degrees;
-            self.character.play(idle, 200.0);
+            self.character.play(motions.idle, 200.0);
             return;
         }
-        self.character.play(walk, 200.0);
+        self.character.play(motions.walk, 200.0);
         let way = target.position - self.position;
         let step = way.normalize() * dt * WALK_SPEED;
         if step.length() < way.length() {
@@ -140,16 +166,19 @@ pub struct SelectScreen {
     room_drawables: Vec<Drawable>,
     /// None where the character could not be loaded.
     slots: [Option<Slot>; SLOTS],
-    selected: usize,
     /// Where the selected character goes.
     stand: Point,
+    /// Seconds since it was loaded.
+    age: f32,
 }
 
 impl SelectScreen {
-    /// `looks` are the account's characters, each with the item ids it wears.
+    /// `looks` are the account's characters, each with the item ids it wears; the one in slot `selected` is
+    /// in front.
     pub fn load(
         wardrobe: &mut Wardrobe,
         looks: &[(login::Character, Vec<u32>)],
+        selected: usize,
         renderer: &Renderer,
     ) -> Result<Self> {
         let room = wardrobe.room(ROOM)?;
@@ -174,8 +203,7 @@ impl SelectScreen {
                 Some(_) => Point::of(&room, &format!("s{i:02}"))?,
                 None => Point::of(&room, &format!("t{i:02}"))?,
             };
-            // The first slot is selected at the start.
-            let start = if i == 0 && motions.is_some() {
+            let start = if i == selected && motions.is_some() {
                 stand
             } else {
                 home
@@ -204,29 +232,32 @@ impl SelectScreen {
         let mut screen = Self {
             room_drawables,
             slots,
-            selected: 0,
             stand,
+            age: 0.0,
         };
         // Starts the motions.
-        screen.update(0.0);
+        screen.update(0.0, selected, Pose::Free);
         Ok(screen)
     }
 
-    pub fn update(&mut self, dt: f32) {
+    pub fn update(&mut self, dt: f32, selected: usize, pose: Pose) {
+        self.age += dt;
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if let Some(slot) = slot {
-                slot.update(dt, i == self.selected, self.stand);
+                slot.update(dt, (i == selected).then_some(pose), self.stand);
             }
         }
     }
 
-    /// What the dialog's buttons for the next and the previous slot do, `0x673250`.
-    pub fn step(&mut self, forward: bool) {
-        self.selected = (self.selected + if forward { 1 } else { SLOTS - 1 }) % SLOTS;
+    /// Whether the character has shown that it was chosen.
+    pub fn confirmed(&self, slot: usize) -> bool {
+        let slot = self.slots.get(slot).and_then(Option::as_ref);
+        let motion = slot.and_then(|s| Some((s, s.motions?.confirm)));
+        motion.is_none_or(|(s, motion)| s.character.ended(motion))
     }
 
-    /// Selects the nearest character under the cursor; `x` and `y` go from 0 to 1, from the top left.
-    pub fn click(&mut self, x: f32, y: f32, aspect: f32) {
+    /// The nearest character under the cursor; `x` and `y` go from 0 to 1, from the top left.
+    pub fn pick(&self, x: f32, y: f32, aspect: f32) -> Option<usize> {
         let lens = projection(aspect);
         let ahead = Vec3::new(
             (x * 2.0 - 1.0) / lens.x_axis.x,
@@ -238,13 +269,13 @@ impl SelectScreen {
         let hits = slots.filter_map(|(i, s)| Some((i, s.as_ref()?)));
         let hits = hits.filter(|(_, s)| s.hit(EYE, direction));
         let distance = |s: &Slot| s.position.distance(EYE);
-        if let Some((i, _)) = hits.min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b))) {
-            self.selected = i;
-        }
+        let nearest = hits.min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)));
+        nearest.map(|(i, _)| i)
     }
 
     pub fn draw(&self, renderer: &Renderer, target: &wgpu::Texture) {
-        let slots = || self.slots.iter().flatten();
+        let seen = self.age >= UNSEEN;
+        let slots = || self.slots.iter().flatten().filter(|_| seen);
         for s in slots() {
             s.character.place(renderer, &s.drawables, s.root());
         }
@@ -308,7 +339,13 @@ mod tests {
         let mut slot = Slot {
             character: wardrobe.empty_slot(&[]).unwrap(),
             drawables: Vec::new(),
-            motions: Some(["111", "121"]),
+            motions: Some(Motions {
+                idle: "111",
+                walk: "121",
+                confirm: "137",
+                delete: "134",
+                keeps_weapon: false,
+            }),
             home,
             position: home.position,
             degrees: home.degrees,
@@ -324,7 +361,7 @@ mod tests {
         assert!(ahead(0.0, 86.0) && ahead(17.0, 1.0));
         assert!(!ahead(0.0, 87.0) && !ahead(19.0, 1.0));
         let dt = 1.0 / 60.0;
-        slot.update(dt, true, stand);
+        slot.update(dt, Some(Pose::Free), stand);
         let expected = Vec3::new(-105.401_88, 2.395_971, 118.271_28);
         assert!(
             slot.position.abs_diff_eq(expected, 1e-3),
@@ -335,17 +372,17 @@ mod tests {
         let frames = |slot: &mut Slot, selected| {
             let target = if selected { stand } else { home };
             (1..).find(|_| {
-                slot.update(dt, selected, stand);
+                slot.update(dt, selected.then_some(Pose::Free), stand);
                 slot.position == target.position
             })
         };
         assert_eq!(frames(&mut slot, true), Some(104));
-        slot.update(dt, true, stand);
+        slot.update(dt, Some(Pose::Free), stand);
         assert_eq!(slot.degrees, 0);
         assert_eq!(frames(&mut slot, false), Some(105));
         // Turned by the short way: from 0 through 359 to the way back.
         for _ in 0..180 {
-            slot.update(dt, false, stand);
+            slot.update(dt, None, stand);
         }
         assert!(slot.rotation.angle_between(rotation(home.degrees)) < 0.01);
     }

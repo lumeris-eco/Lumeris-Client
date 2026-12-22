@@ -5,14 +5,20 @@
 //! shows a character without logging in.
 
 mod character;
+mod info;
 mod look;
 mod net;
+mod online;
 mod select;
+mod select_ui;
+mod text;
+mod ui;
 mod viewer;
 
 use eco_protocol::DecodeError;
 use eco_protocol::login::{self, Character, Server, ServerEntry};
 use net::{Connection, mac_address};
+use online::Dressed;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{Error, Result, Write};
 use std::net::TcpStream;
@@ -129,11 +135,11 @@ fn connect_any(addresses: &[String]) -> Result<TcpStream> {
     first
 }
 
-/// The characters, and the items worn in each slot.
+/// The connection, the characters, and the items worn in each slot.
 fn characters(
     addresses: &[String],
     account: (&str, &str),
-) -> Result<(Vec<Character>, [Vec<u32>; 4])> {
+) -> Result<(Connection, Vec<Character>, [Vec<u32>; 4])> {
     let (mut c, challenge) = greet(Server::Login, connect_any(addresses)?)?;
     send_login(&mut c, account, challenge)?;
     let mut characters = Vec::new();
@@ -148,7 +154,7 @@ fn characters(
             }
             login::S_CHAR_EQUIP => {
                 if let Some(equipment) = readable(login::parse_char_equip(&p)) {
-                    return Ok((characters, equipment));
+                    return Ok((c, characters, equipment));
                 }
             }
             _ => {}
@@ -194,22 +200,25 @@ fn read_password() -> Result<String> {
     Ok(line.trim_end_matches(['\r', '\n']).to_owned())
 }
 
-/// Logs in and prints what it finds. Returns the characters with the items they wear, if there is an account.
-fn run(addr: &str, user: Option<&str>) -> Result<Vec<(Character, Vec<u32>)>> {
+/// An account that is logged in: both connections and its characters.
+type Session = (Connection, Connection, Vec<Dressed>);
+
+/// Logs in and prints what it finds. None without an account.
+fn run(addr: &str, user: Option<&str>) -> Result<Option<Session>> {
     let password = user.map(|_| read_password()).transpose()?;
     let account = user.zip(password.as_deref());
-    let (_validation, servers) = server_list(addr, account)?;
+    let (validation, servers) = server_list(addr, account)?;
     for (i, s) in servers.iter().enumerate() {
         println!("Server {}: {} ({})", i + 1, s.name, s.addresses.join(", "));
     }
     let Some(account) = account.filter(|_| !servers.is_empty()) else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let server = &servers[choose(servers.len())?];
-    let (chars, equipment) = characters(&server.addresses, account)?;
+    let (connection, chars, equipment) = characters(&server.addresses, account)?;
     println!("{} karakter:", chars.len());
-    let mut dressed = Vec::new();
-    for c in chars {
+    let dressed = online::dressed(chars, &equipment);
+    for (c, worn) in &dressed {
         println!(
             "  [{}] {}  level {}  job {}  ras {}  gender {}  map {}",
             c.slot, c.name, c.level, c.job, c.race, c.gender, c.map_id
@@ -218,25 +227,25 @@ fn run(addr: &str, user: Option<&str>) -> Result<Vec<(Character, Vec<u32>)>> {
             "      bentuk {}  rambut {} warna {}  rambut palsu {}  wajah {}  ekor {}  sayap {} warna {}",
             c.form, c.hair_style, c.hair_color, c.wig, c.face, c.tail, c.wing, c.wing_color
         );
-        let worn = equipment[c.slot].clone();
         let ids: Vec<_> = worn.iter().map(u32::to_string).collect();
         println!("      perlengkapan: {}", ids.join(" "));
-        dressed.push((c, worn));
     }
-    Ok(dressed)
+    Ok(Some((validation, connection, dressed)))
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.as_slice() {
-        [word, data] if word == "model" => viewer::run(Path::new(data), &[]),
+        [word, data] if word == "model" => viewer::run(Path::new(data), None, None),
         [addr] => run(addr, None).map(drop),
         [addr, user] => run(addr, Some(user)).map(drop),
-        [addr, user, data] => run(addr, Some(user)).and_then(|characters| {
-            if characters.is_empty() {
+        [addr, user, data] => run(addr, Some(user)).and_then(|session| {
+            let Some((validation, server, characters)) = session else {
                 return Ok(());
-            }
-            viewer::run(Path::new(data), &characters)
+            };
+            let known = characters.iter().map(|(c, _)| c.clone()).collect();
+            let online = online::start(validation, server, known);
+            viewer::run(Path::new(data), Some(characters), Some(online))
         }),
         _ => {
             eprintln!(
