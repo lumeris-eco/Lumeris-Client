@@ -42,7 +42,7 @@ pub enum Action {
 pub struct LoginUi {
     pub desktop: Desktop,
     pub fade: Fade,
-    settings: Settings,
+    pub settings: Settings,
     texts: Rc<Texts>,
     servers: Vec<Server>,
     worlds: Vec<ServerEntry>,
@@ -131,7 +131,14 @@ impl LoginUi {
             password: String::new(),
         };
         ui.show_servers(text);
+        // Until the logos are gone.
+        ui.desktop.hide(LOGIN);
         ui
+    }
+
+    /// The logos are gone.
+    pub fn appear(&mut self) {
+        self.desktop.show(LOGIN);
     }
 
     fn show_servers(&mut self, text: &Text) {
@@ -176,9 +183,10 @@ impl LoginUi {
 
     /// The other form of the window keeps the corner; a new one goes to its place.
     fn open(&mut self, mut window: Window) {
-        let old = self.desktop.window(LOGIN).map(|w| w.at);
+        let old = self.desktop.window(LOGIN).map(|w| (w.at, w.shelved));
         let height = window.size.1;
-        window.at = old.unwrap_or_else(|| place(self.desktop.size, height));
+        let new = || (place(self.desktop.size, height), false);
+        (window.at, window.shelved) = old.unwrap_or_else(new);
         // A message stays in front.
         let message = self.desktop.take(MESSAGE);
         self.desktop.open(window);
@@ -188,7 +196,7 @@ impl LoginUi {
     }
 
     pub fn resize(&mut self, width: i32, height: i32) {
-        self.desktop.size = (width, height);
+        self.desktop.resize((width, height));
         if let Some(w) = self.desktop.window(LOGIN) {
             w.at = place((width, height), w.size.1);
         }
@@ -332,9 +340,7 @@ impl LoginUi {
         self.fade.update(dt);
         self.desktop.update(dt);
         // A click beside the window does not take the keys from it (`0x75bec1`).
-        if self.desktop.idle() {
-            self.desktop.show(LOGIN);
-        }
+        self.desktop.wake(LOGIN);
     }
 }
 
@@ -355,7 +361,7 @@ mod tests {
     use winit::keyboard::NamedKey;
 
     fn screen(name: &str) -> (LoginUi, Text) {
-        let text = Text::open().unwrap();
+        let text = Text::open(crate::text::LINE).unwrap();
         let texts = Rc::new(Texts::open(Path::new("../../data")).unwrap());
         // Nothing is written there before a test is over.
         let own = std::env::temp_dir().join(format!("eco-login-{name}-{}", std::process::id()));
@@ -365,6 +371,7 @@ mod tests {
         let servers = vec![server("A", "a:1"), server("B", "b:1")];
         let mut ui = LoginUi::new(texts, settings, servers, &text);
         ui.resize(1024, 768);
+        ui.appear();
         (ui, text)
     }
 
@@ -451,6 +458,7 @@ mod tests {
         let close = ui.desktop.key_up(NamedKey::Enter).unwrap();
         assert_eq!(close, (MESSAGE, OK));
         ui.command(close);
+        ui.update(0.1);
         assert!(enter(&mut ui).is_some());
         ui.worlds(vec![world("X"), world("Y")]);
         ui.failed(Failure::Connect, None, &text);

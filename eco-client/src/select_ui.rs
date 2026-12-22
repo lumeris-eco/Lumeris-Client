@@ -134,6 +134,7 @@ fn select_window(title: &str) -> Window {
         id: SELECT,
         size: (261, 332),
         title: Some(title.to_owned()),
+        solid: true,
         mascot: true,
         controls,
         ..Default::default()
@@ -204,7 +205,7 @@ impl SelectUi {
     }
 
     pub fn resize(&mut self, width: i32, height: i32) {
-        self.desktop.size = (width, height);
+        self.desktop.resize((width, height));
         if let Some(window) = self.desktop.window(SELECT) {
             window.at = (20, height - 352);
         }
@@ -370,7 +371,7 @@ mod tests {
         let texts = Rc::new(Texts::open(Path::new("../../data")).unwrap());
         let mut ui = SelectUi::new(texts, &[&named(0), &named(2)], can_delete);
         ui.resize(1024, 768);
-        (ui, Text::open().unwrap())
+        (ui, Text::open(crate::text::LINE).unwrap())
     }
 
     fn press(ui: &mut SelectUi, text: &Text, x: i32, y: i32) {
@@ -422,13 +423,12 @@ mod tests {
         ui.delete_result(-100, &text);
         ui.refresh(&[&named(0), &named(2)]);
         assert_eq!(ui.pose(), Pose::Free);
-        // The message is in front: Enter closes it, then the window behind has the keys again.
+        // The message is in front: Enter closes it, and then no window has the keys.
         ui.desktop.key_down(NamedKey::Enter, false);
         let close = ui.desktop.key_up(NamedKey::Enter);
         assert_eq!(close, Some((MESSAGE, OK)));
         ui.command(close.unwrap(), &text);
-        ui.desktop.key_down(NamedKey::Enter, false);
-        assert_eq!(ui.desktop.key_up(NamedKey::Enter), Some((SELECT, DELETE)));
+        assert!(ui.desktop.idle());
     }
 
     #[test]

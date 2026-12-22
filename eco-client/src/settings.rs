@@ -1,7 +1,8 @@
-//! What the login window starts with: `eco.ini` (`0x87fa20`) and the servers in `server.lst` (`0x885560`).
+//! What is kept from one start to the next: `eco.ini` (`0x87fa20`). And the servers in `server.lst` (`0x885560`).
 //!
 //! The client writes its changes back to `eco.ini`. This one leaves the original's files alone and keeps its own.
 
+use crate::options::Options;
 use eco_assets::table::parse_table;
 use std::io::Result;
 use std::path::{Path, PathBuf};
@@ -15,8 +16,7 @@ pub struct Settings {
     /// An address of the server and of the world that were chosen last.
     pub server: String,
     pub world: String,
-    /// Size of the picture.
-    pub size: (u32, u32),
+    pub options: Options,
     own: PathBuf,
 }
 
@@ -46,33 +46,46 @@ impl Settings {
         // Without a file the defaults below count, as in `defaultoption.csv`.
         let read = |path: &Path| std::fs::read(path).map_or(String::new(), |b| decode(&b));
         let (first, second) = (read(&own), read(&game.join("eco.ini")));
-        let get = |section, key| {
+        let get = |section: &str, key: &str| {
             let found = value(&first, section, key).or_else(|| value(&second, section, key));
-            found.unwrap_or("").to_owned()
+            found.map(str::to_owned)
         };
-        let pixels = |key, default| {
-            let n = get("Windowed", key).parse().ok();
-            n.filter(|n| (640..=8192).contains(n)).unwrap_or(default)
-        };
+        let text = |section, key| get(section, key).unwrap_or_default();
         Self {
-            user: get("Login", "ID"),
-            keep_user: get("Env", "KeepID") == "1",
-            server: get("Network", "LoginSvName"),
-            world: get("Network", "HostName"),
-            size: (pixels("WinX", 1024), pixels("WinY", 768)),
+            user: text("Login", "ID"),
+            keep_user: text("Env", "KeepID") == "1",
+            server: text("Network", "LoginSvName"),
+            world: text("Network", "HostName"),
+            options: Options::read(get, second.is_empty()),
             own,
         }
     }
 
     /// The password is never written. Without `keep_user` neither is the name.
     pub fn save(&self) -> Result<()> {
-        let user = if self.keep_user { &self.user } else { "" };
-        let text = format!(
-            "[Login]\nID={user}\n[Env]\nKeepID={}\n[Network]\nLoginSvName={}\nHostName={}\n",
-            u8::from(self.keep_user),
-            self.server,
-            self.world
-        );
+        let user = if self.keep_user {
+            self.user.clone()
+        } else {
+            String::new()
+        };
+        let mut values = vec![
+            ("Login", "ID", user),
+            ("Env", "KeepID", u8::from(self.keep_user).to_string()),
+            ("Network", "LoginSvName", self.server.clone()),
+            ("Network", "HostName", self.world.clone()),
+        ];
+        values.extend(self.options.write());
+        let mut text = String::new();
+        // Each section once, as only the first of a name is read.
+        while let Some(&(section, ..)) = values.first() {
+            text += &format!("[{section}]\n");
+            values.retain(|(other, key, value)| {
+                if *other == section {
+                    text += &format!("{key}={value}\n");
+                }
+                *other != section
+            });
+        }
         std::fs::write(&self.own, text)
     }
 }
@@ -109,14 +122,16 @@ mod tests {
         let own = dir.join("own.ini");
         let mut s = Settings::open(&dir, own.clone());
         assert_eq!(
-            (s.user.as_str(), s.keep_user, s.size),
-            ("a", true, (1280, 768))
+            (s.user.as_str(), s.keep_user, s.options.window),
+            ("a", true, (1280, 9))
         );
         s.user = "b".into();
         s.server = "h:1".into();
+        s.options.rows[2][1] = 7;
         s.save().unwrap();
         let s = Settings::open(&dir, own.clone());
         assert_eq!((s.user.as_str(), s.server.as_str()), ("b", "h:1"));
+        assert_eq!((s.options.rows[2][1], s.keep_user), (7, true));
         Settings {
             keep_user: false,
             ..s

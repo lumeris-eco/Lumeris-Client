@@ -5,25 +5,45 @@ pub mod pose;
 pub mod ui;
 
 use eco_assets::{attr, mrb::Mesh, tex::Texture};
-use glam::Mat4;
+use glam::{Mat4, Vec3, Vec4};
 use material::{Context, Pass};
 use wgpu::util::DeviceExt;
 
 /// Not sRGB: the client blends the stored values as they are.
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
-const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
+pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 /// Width and height of the texture with the character shadows, `0x9745b0`.
 const SHADOW_SIZE: u32 = 512;
+/// Half the side of a round shadow, in the room's units (`0x8eaed0`).
+const ROUND_SHADOW: f32 = 32.0;
 /// Position, normal, UV, colour, weights and bones.
 const VERTEX_SIZE: usize = 12 + 12 + 8 + 4 + 12 + 4;
+
+/// What the characters throw on the floor, the client's `ShadowType` 0 to 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shadows {
+    None,
+    /// The same round spot under everyone.
+    Round,
+    /// Their own shape.
+    Shape,
+}
 
 pub struct Renderer {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
+    pub shadows: Shadows,
+    /// Whether the characters have a dark rim.
+    pub outlines: bool,
+    samples: u32,
+    shader: wgpu::ShaderModule,
+    pipeline_layout: wgpu::PipelineLayout,
     /// See [`fill_index`].
     fills: Vec<wgpu::RenderPipeline>,
     outline: wgpu::RenderPipeline,
     shadow: wgpu::RenderPipeline,
+    round: wgpu::RenderPipeline,
+    round_group: wgpu::BindGroup,
     shadow_map: wgpu::TextureView,
     camera: wgpu::Buffer,
     camera_group: wgpu::BindGroup,
@@ -138,9 +158,144 @@ fn shadow_map(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
     map.create_view(&Default::default())
 }
 
+/// `kind` names the functions of `model.wgsl`.
+struct Model<'a> {
+    device: &'a wgpu::Device,
+    shader: &'a wgpu::ShaderModule,
+    layout: &'a wgpu::PipelineLayout,
+    samples: u32,
+}
+
+impl Model<'_> {
+    fn pipeline(
+        &self,
+        kind: &str,
+        cull: Option<wgpu::Face>,
+        blend: bool,
+        depth_write: Option<bool>,
+    ) -> wgpu::RenderPipeline {
+        let &Self {
+            device,
+            shader,
+            layout,
+            samples,
+        } = self;
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(kind),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: shader,
+                    entry_point: Some(&format!("{kind}_vertex")),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: VERTEX_SIZE as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Unorm8x4, 4 => Float32x3, 5 => Uint8x4
+                        ],
+                    })],
+                },
+                primitive: wgpu::PrimitiveState {
+                    front_face: wgpu::FrontFace::Cw,
+                    cull_mode: cull,
+                    ..Default::default()
+                },
+                depth_stencil: depth_write.map(|write| wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(write),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: samples,
+                    ..Default::default()
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: shader,
+                    entry_point: Some(&format!("{kind}_fragment")),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: COLOR_FORMAT,
+                        blend: blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+    }
+
+    /// Those that draw on the screen: the fills by [`fill_index`], and the outline.
+    fn screen(&self) -> (Vec<wgpu::RenderPipeline>, wgpu::RenderPipeline) {
+        let fills = (0..8).map(|i| {
+            let cull = Some(wgpu::Face::Back).filter(|_| i & 1 != 0);
+            self.pipeline("fill", cull, i & 2 != 0, Some(i & 4 != 0))
+        });
+        // Only the far side is drawn, so just its rim shows around the model.
+        let outline = self.pipeline("outline", Some(wgpu::Face::Front), true, Some(true));
+        (fills.collect(), outline)
+    }
+}
+
+/// Pipeline and picture of the round shadows, states as in `0x8eaed0`.
+fn round_shadow(
+    device: &wgpu::Device,
+    picture: &wgpu::TextureView,
+) -> (wgpu::RenderPipeline, wgpu::BindGroup) {
+    let shader = device.create_shader_module(wgpu::include_wgsl!("round.wgsl"));
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("round shadow"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("corner"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: 24,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2],
+            })],
+        },
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("spot"),
+            compilation_options: Default::default(),
+            targets: &[Some(COLOR_FORMAT.into())],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(picture),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            },
+        ],
+    });
+    (pipeline, group)
+}
+
 impl Renderer {
-    /// `ramp` is `toon.bmp`: brightness by how much a surface faces the light.
-    pub fn new(device: wgpu::Device, queue: wgpu::Queue, ramp: &Texture) -> Self {
+    /// `ramp` is `toon.bmp`: brightness by how much a surface faces the light. `spot` is `shadow.tga`, the round shadow.
+    pub fn new(device: wgpu::Device, queue: wgpu::Queue, ramp: &Texture, spot: &Texture) -> Self {
         use wgpu::{BufferBindingType::Storage, BufferBindingType::Uniform, ShaderStages};
         let both = ShaderStages::VERTEX_FRAGMENT;
         let image = wgpu::BindingType::Texture {
@@ -181,49 +336,6 @@ impl Renderer {
             immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::include_wgsl!("model.wgsl"));
-        let pipeline = |kind: &str, cull_back, blend: bool, depth_write: Option<bool>| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(kind),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some(&format!("{kind}_vertex")),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: VERTEX_SIZE as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![
-                            0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Unorm8x4, 4 => Float32x3, 5 => Uint8x4
-                        ],
-                    })],
-                },
-                primitive: wgpu::PrimitiveState {
-                    front_face: wgpu::FrontFace::Cw,
-                    cull_mode: cull_back,
-                    ..Default::default()
-                },
-                depth_stencil: depth_write.map(|write| wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(write),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(&format!("{kind}_fragment")),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: COLOR_FORMAT,
-                        blend: blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
         let ramp = upload_texture(&device, &queue, ramp);
         let camera = |shadow_map: &wgpu::TextureView| {
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -253,16 +365,26 @@ impl Renderer {
         let (main_camera, camera_group) = camera(&shadow_map);
         // While the shadows are drawn their texture cannot be read; nothing reads this stand-in.
         let (shadow_camera, shadow_camera_group) = camera(&ramp);
-        let back = Some(wgpu::Face::Back);
-        let fills = (0..8).map(|i| {
-            let cull = back.filter(|_| i & 1 != 0);
-            pipeline("fill", cull, i & 2 != 0, Some(i & 4 != 0))
-        });
+        let spot = upload_texture(&device, &queue, spot);
+        let (round, round_group) = round_shadow(&device, &spot);
+        let model = Model {
+            device: &device,
+            shader: &shader,
+            layout: &pipeline_layout,
+            samples: 1,
+        };
+        let (fills, outline) = model.screen();
         Self {
-            fills: fills.collect(),
-            // Only the far side is drawn, so just its rim shows around the model.
-            outline: pipeline("outline", Some(wgpu::Face::Front), true, Some(true)),
-            shadow: pipeline("shadow", back, false, None),
+            shadows: Shadows::Shape,
+            outlines: true,
+            samples: 1,
+            fills,
+            outline,
+            shadow: model.pipeline("shadow", Some(wgpu::Face::Back), false, None),
+            round,
+            round_group,
+            shader,
+            pipeline_layout,
             shadow_map,
             device,
             queue,
@@ -272,6 +394,20 @@ impl Renderer {
             shadow_camera_group,
             bones_layout,
             material_layout,
+        }
+    }
+
+    /// How many samples a pixel has. The device must support it for [`COLOR_FORMAT`] and [`DEPTH_FORMAT`].
+    pub fn set_samples(&mut self, samples: u32) {
+        if samples != self.samples {
+            self.samples = samples;
+            let model = Model {
+                device: &self.device,
+                shader: &self.shader,
+                layout: &self.pipeline_layout,
+                samples,
+            };
+            (self.fills, self.outline) = model.screen();
         }
     }
 
@@ -378,7 +514,7 @@ impl Renderer {
 
     /// Clears `target` to black, as the client does, and draws the room, then all characters together. `shadow` is
     /// `view_projection` for the camera above, which draws the characters' shadows for the room of the next frame:
-    /// the client is one frame late as well (`0x607d70`).
+    /// the client is one frame late as well (`0x607d70`). `feet` is where the characters stand.
     pub fn draw<'a>(
         &self,
         target: &wgpu::Texture,
@@ -386,37 +522,44 @@ impl Renderer {
         shadow: Mat4,
         room: &'a [Drawable],
         characters: impl Iterator<Item = &'a Drawable>,
+        feet: &[Vec3],
     ) {
         let bytes = |m: [Mat4; 2]| m.into_iter().flat_map(matrix_bytes).collect::<Vec<_>>();
         self.queue
             .write_buffer(&self.camera, 0, &bytes([view_projection, shadow]));
         self.queue
             .write_buffer(&self.shadow_camera, 0, &bytes([shadow, shadow]));
-        let depth = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("depth"),
-            size: target.size(),
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            texture_binding_view_dimension: None,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
+        let attachment = |format| {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: target.size(),
+                mip_level_count: 1,
+                sample_count: self.samples,
+                dimension: wgpu::TextureDimension::D2,
+                texture_binding_view_dimension: None,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            texture.create_view(&Default::default())
+        };
+        let depth = attachment(DEPTH_FORMAT);
+        let target = target.create_view(&Default::default());
+        let samples = (self.samples > 1).then(|| attachment(COLOR_FORMAT));
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &target.create_view(&Default::default()),
+                view: samples.as_ref().unwrap_or(&target),
                 depth_slice: None,
-                resolve_target: None,
+                resolve_target: samples.as_ref().map(|_| &target),
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     store: wgpu::StoreOp::Store,
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &depth.create_view(&Default::default()),
+                view: &depth,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(1.0),
                     store: wgpu::StoreOp::Discard,
@@ -439,7 +582,7 @@ impl Renderer {
             self.draw_sorted(&mut pass, list);
         }
         drop(pass);
-        self.draw_shadows(&mut encoder, &characters);
+        self.draw_shadows(&mut encoder, &characters, shadow, feet);
         self.queue.submit([encoder.finish()]);
     }
 
@@ -452,6 +595,9 @@ impl Renderer {
             for d in same {
                 d.draw(pass, &d.fill);
             }
+            if !self.outlines {
+                continue;
+            }
             pass.set_pipeline(&self.outline);
             for d in same {
                 if let Some(outline) = &d.outline {
@@ -461,8 +607,14 @@ impl Renderer {
         }
     }
 
-    /// Grey silhouettes on white, `0x8efae0` with `ShadowType` 2.
-    fn draw_shadows(&self, encoder: &mut wgpu::CommandEncoder, characters: &[&Drawable]) {
+    /// Grey on white, `0x8efae0`.
+    fn draw_shadows(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        characters: &[&Drawable],
+        camera: Mat4,
+        feet: &[Vec3],
+    ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -483,10 +635,36 @@ impl Renderer {
         let inside = (SHADOW_SIZE - 2) as f32;
         pass.set_viewport(1.0, 1.0, inside, inside, 0.0, 1.0);
         pass.set_scissor_rect(1, 1, SHADOW_SIZE - 2, SHADOW_SIZE - 2);
-        pass.set_bind_group(0, &self.shadow_camera_group, &[]);
-        pass.set_pipeline(&self.shadow);
-        for d in characters {
-            d.draw(&mut pass, &d.fill);
+        match self.shadows {
+            Shadows::None => {}
+            Shadows::Round if feet.is_empty() => {}
+            Shadows::Round => {
+                let corners = [(-1.0, 1.0), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)];
+                let spots = feet.iter().flat_map(|feet| {
+                    [0, 1, 2, 0, 2, 3].map(|i| {
+                        let (x, z): (f32, f32) = corners[i];
+                        let place: Vec4 =
+                            camera * (*feet + ROUND_SHADOW * Vec3::new(x, 0.0, z)).extend(1.0);
+                        (place, [x * 0.5 + 0.5, 0.5 - z * 0.5])
+                    })
+                });
+                let bytes: Vec<u8> = spots
+                    .flat_map(|(place, uv)| place.to_array().into_iter().chain(uv))
+                    .flat_map(f32::to_le_bytes)
+                    .collect();
+                pass.set_pipeline(&self.round);
+                pass.set_bind_group(0, &self.round_group, &[]);
+                let vertices = self.buffer(&bytes, wgpu::BufferUsages::VERTEX);
+                pass.set_vertex_buffer(0, vertices.slice(..));
+                pass.draw(0..feet.len() as u32 * 6, 0..1);
+            }
+            Shadows::Shape => {
+                pass.set_bind_group(0, &self.shadow_camera_group, &[]);
+                pass.set_pipeline(&self.shadow);
+                for d in characters {
+                    d.draw(&mut pass, &d.fill);
+                }
+            }
         }
     }
 }

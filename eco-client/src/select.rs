@@ -279,6 +279,7 @@ impl SelectScreen {
         for s in slots() {
             s.character.place(renderer, &s.drawables, s.root());
         }
+        let feet: Vec<Vec3> = slots().map(|s| s.position).collect();
         let lens = projection(target.width() as f32 / target.height() as f32);
         renderer.draw(
             target,
@@ -286,6 +287,7 @@ impl SelectScreen {
             lens * shadow_view(),
             &self.room_drawables,
             slots().flat_map(|s| &s.drawables),
+            &feet,
         );
     }
 }

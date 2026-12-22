@@ -339,6 +339,12 @@ impl Wardrobe {
         parse_texture(&ramp).ok_or_else(|| invalid("toon.bmp: rusak"))
     }
 
+    /// The round shadow (`0x8a3280`).
+    pub fn spot(&mut self) -> Result<Texture> {
+        let spot = need(&mut self.archives.tex, b"shadow.tga")?;
+        parse_texture(&spot).ok_or_else(|| invalid("shadow.tga: rusak"))
+    }
+
     /// `worn` are item ids in the order of packet 0x0029. Fails only without a body: other parts that cannot be loaded
     /// are left out, as in the client. Also gives the motions of the select screen, the only ones that are loaded.
     pub fn dress(&mut self, look: &login::Character, worn: &[u32]) -> Result<(Character, Motions)> {

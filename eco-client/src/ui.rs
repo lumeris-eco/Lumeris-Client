@@ -2,10 +2,11 @@
 //! the interface, positions inside a window count from its corner.
 //!
 //! From eco.exe: frames `0x997020`, title `0x998e90`, buttons `0x9a9da0` and `0x9aa7a0`, input line `0x9a8e70` and
-//! `0x9aa3c0`, list `0x9a9140` and `0x9aa9b0`, check box `0x9abc50`, message boxes `0x690bb0`, who gets the mouse and the keys `0x54d250` and `0x997db0`, dragging `0x999410`, fades `0x54e0e0`.
+//! `0x9aa3c0`, list `0x9a9140` and `0x9aa9b0`, check box `0x9abc50`, tabs `0x9a9b10` and `0x9aad10`, slider `0x9a9770`, `0x9aac00` and
+//! `0x9aaf40`, scroll bar `0x9a94d0`, `0x9aaa10` and `0x9aae50`, tips `0x9aa190` and `0x9a9c70`, message boxes `0x690bb0`, who gets the mouse and the keys `0x54d250` and `0x997db0`, dragging `0x999410`, fades `0x54e0e0`.
 
 use crate::net::invalid;
-use crate::text::{BROWN, LINE, Text};
+use crate::text::{BROWN, DARK_BROWN, LINE, SMALL, Text};
 use eco_assets::tex::{Texture, parse_png};
 use eco_render::Renderer;
 use eco_render::ui::{Rect, TextureId, Ui};
@@ -22,6 +23,9 @@ const TITLE_HEIGHT: i32 = 33;
 pub const CANCEL: u16 = 2;
 /// Also what Enter in an input line stands for.
 pub const OK: u16 = 1;
+
+/// The cross in the title of a window.
+pub const CLOSE: u16 = 0x14;
 
 /// Id of every message box.
 pub const MESSAGE: u16 = 1;
@@ -41,9 +45,14 @@ pub enum Sheet {
     Labels2,
     Title,
     Mascot,
+    Tabs,
+    Tabs2,
+    Presets,
+    Screenshot,
+    Icons,
 }
 
-const SHEETS: [&str; 8] = [
+const SHEETS: [&str; 13] = [
     "winparts_00",
     "winparts_01",
     "winparts_02",
@@ -52,6 +61,11 @@ const SHEETS: [&str; 8] = [
     "winparts_13",
     "winparts_39",
     "tiny",
+    "winparts_03",
+    "winparts_34",
+    "winparts_15",
+    "winparts_05",
+    "uitype_00",
 ];
 
 /// A part of a sheet: left, top, width, height.
@@ -78,8 +92,56 @@ const INPUT: Frame = Frame {
     cells: [16; 3],
 };
 
+/// Around tips.
+const TIP: Frame = Frame {
+    at: (0, 100),
+    cells: [16; 3],
+};
+/// Around the whole screen.
+const BORDER: Frame = Frame {
+    at: (0, 0),
+    cells: [4; 3],
+};
+
+/// Parts of a scroll bar, from its top.
+const SCROLL_ARROW: i32 = 15;
+
+/// Length and top of the thumb in a scroll bar of this height, and how far it can move.
+fn thumb(height: i32, rows: usize, view: usize, first: usize) -> (i32, i32, i32) {
+    let track = height - 2 * SCROLL_ARROW;
+    let length = (track * view as i32 / rows.max(1) as i32).max(9);
+    let free = track - length;
+    let hidden = rows.saturating_sub(view).max(1) as i32;
+    (length, SCROLL_ARROW + free * first as i32 / hidden, free)
+}
+
+/// How far the thumb of a slider is from its left end; it can go 100 pixels.
+fn knob(value: i32, max: i32) -> i32 {
+    100 * (value - 1) / (max - 1).max(1)
+}
+
 pub enum Kind {
+    /// Stretched to its place.
     Picture(Sprite),
+    /// Small and straight on the window, and the tip that explains it.
+    Name(String, String),
+    /// A small text in the middle of its field, and how far it is moved to the right.
+    Value(String, i32),
+    /// The selected look is below the other.
+    Tab {
+        sprite: Sprite,
+        selected: bool,
+    },
+    /// From 1.
+    Slider {
+        value: i32,
+        max: i32,
+    },
+    Scroll {
+        rows: usize,
+        view: usize,
+        first: usize,
+    },
     /// One line in the middle of its field.
     Label {
         text: String,
@@ -87,10 +149,11 @@ pub enum Kind {
     },
     /// A message, with its lines from the top left.
     Message(String),
-    /// The sprite is the normal look; hover, focus, pressed and disabled follow below it.
+    /// The sprite is the normal look. `looks`: how many heights below it are normal, hover, focus, pressed and disabled.
     Button {
         sprite: Sprite,
         enabled: bool,
+        looks: [i32; 5],
     },
     Input(Input),
     /// Whether it is ticked.
@@ -264,15 +327,43 @@ impl Control {
             kind: Kind::Button {
                 sprite: Sprite(sheet, [u, v, w, h]),
                 enabled: true,
+                looks: [0, 1, 2, 3, 4],
             },
         }
     }
 
-    /// Whether it can be clicked and have the focus.
+    /// Moves a scroll bar by this many rows.
+    fn scroll(&mut self, by: isize) {
+        if let Kind::Scroll { rows, view, first } = &mut self.kind {
+            *first = first
+                .saturating_add_signed(by)
+                .min(rows.saturating_sub(*view));
+        }
+    }
+
+    /// For a button whose sheet has them in another order.
+    pub fn looks(mut self, order: [i32; 5]) -> Self {
+        if let Kind::Button { looks, .. } = &mut self.kind {
+            *looks = order;
+        }
+        self
+    }
+
+    /// Whether it can be clicked.
     fn active(&self) -> bool {
         match self.kind {
             Kind::Button { enabled, .. } => enabled,
-            Kind::Input(_) | Kind::Check(_) | Kind::List(_) => true,
+            Kind::Tab { .. } | Kind::Scroll { .. } => true,
+            _ => self.stops(),
+        }
+    }
+
+    /// Whether it can have the focus.
+    fn stops(&self) -> bool {
+        match self.kind {
+            Kind::Button { enabled, .. } => enabled && self.id != CLOSE,
+            Kind::Tab { selected, .. } => selected,
+            Kind::Input(_) | Kind::Check(_) | Kind::List(_) | Kind::Slider { .. } => true,
             _ => false,
         }
     }
@@ -284,8 +375,14 @@ pub struct Window {
     pub at: (i32, i32),
     pub size: (i32, i32),
     pub title: Option<String>,
+    /// A gear in the title, and a cross that closes the window.
+    pub icon: bool,
     /// The mascot in the corner.
     pub mascot: bool,
+    /// As solid as the active window, also when it is not.
+    pub solid: bool,
+    /// Out of sight because the player wants to see the scene. It still counts otherwise.
+    pub shelved: bool,
     /// Above the fade, and nothing else can be used while it is active.
     pub modal: bool,
     pub hidden: bool,
@@ -325,6 +422,73 @@ impl Window {
         Some((self.id, self.controls[i].id))
     }
 
+    /// Brings a window that is out of sight back to the edge (`0x999a40`).
+    fn pull_back(&mut self, (width, height): (i32, i32)) {
+        let [left, top, right, bottom] = self.rect();
+        let (w, h) = self.size;
+        if right - 8 <= 0 || left + 8 >= width || bottom - 8 <= 0 || top + 8 >= height {
+            let back = |from: i32, to: i32, size: i32, all: i32| match (from < 0, to > all) {
+                (true, _) => 0,
+                (_, true) => all - size,
+                _ => from,
+            };
+            self.at = (back(left, right, w, width), back(top, bottom, h, height));
+        }
+    }
+
+    /// The mouse goes down on a control.
+    fn press(&mut self, i: usize, (x, y): (i32, i32)) -> Capture {
+        let id = self.id;
+        let [left, top, _, bottom] = self.place(self.controls[i].rect);
+        if let Kind::Tab { .. } = self.controls[i].kind {
+            for (n, control) in self.controls.iter_mut().enumerate() {
+                if let Kind::Tab { selected, .. } = &mut control.kind {
+                    *selected = n == i;
+                }
+            }
+        }
+        let control = &mut self.controls[i];
+        let capture = match &mut control.kind {
+            Kind::Slider { value, max } => {
+                let x0 = left + knob(*value, *max);
+                // Beside the thumb a slider only gets the focus.
+                let on = inside([x0 - 5, top - 2, x0 + 17, bottom + 2], (x, y));
+                if on {
+                    Capture::Slide(id, i, x - x0)
+                } else {
+                    Capture::Press(id, i)
+                }
+            }
+            Kind::Scroll { rows, view, first } => {
+                let (length, thumb, _) = thumb(bottom - top, *rows, *view, *first);
+                let part = y - top;
+                let page = *view as isize - 1;
+                let mut press = |by| {
+                    control.scroll(by);
+                    Capture::Press(id, i)
+                };
+                match () {
+                    _ if part < SCROLL_ARROW => {
+                        press(-1);
+                        Capture::Arrow(id, i, -1)
+                    }
+                    _ if part >= bottom - top - SCROLL_ARROW => {
+                        press(1);
+                        Capture::Arrow(id, i, 1)
+                    }
+                    _ if part < thumb => press(-page),
+                    _ if part >= thumb + length => press(page),
+                    _ => Capture::Thumb(id, i, part - thumb),
+                }
+            }
+            _ => Capture::Press(id, i),
+        };
+        if self.controls[i].stops() {
+            self.focus = i;
+        }
+        capture
+    }
+
     fn rect(&self) -> Rect {
         let ((x, y), (w, h)) = (self.at, self.size);
         [x, y, x + w, y + h]
@@ -360,7 +524,7 @@ pub fn message_box(message: &str, text: &Text, (width, height): (i32, i32)) -> W
     window
 }
 
-fn inside([left, top, right, bottom]: Rect, (x, y): (i32, i32)) -> bool {
+pub fn inside([left, top, right, bottom]: Rect, (x, y): (i32, i32)) -> bool {
     (left..right).contains(&x) && (top..bottom).contains(&y)
 }
 
@@ -373,6 +537,24 @@ enum Capture {
     Press(u16, usize),
     /// The same, for the second click on a list.
     Double(u16, usize),
+    /// The thumb of a slider or of a scroll bar, and where on it the mouse took it.
+    Slide(u16, usize, i32),
+    Thumb(u16, usize, i32),
+    /// An arrow of a scroll bar, and which way it goes.
+    Arrow(u16, usize, isize),
+}
+
+impl Capture {
+    fn window(self) -> u16 {
+        match self {
+            Self::Drag(id, _)
+            | Self::Press(id, _)
+            | Self::Double(id, _)
+            | Self::Slide(id, ..)
+            | Self::Thumb(id, ..)
+            | Self::Arrow(id, ..) => id,
+        }
+    }
 }
 
 /// Id of the window and of the button in it that was used.
@@ -391,6 +573,8 @@ pub struct Desktop {
     key: Option<(u16, usize)>,
     /// The last click on a list: when, where, and on which.
     clicked: Option<(Instant, (i32, i32), u16)>,
+    /// How long an arrow of a scroll bar has been held.
+    held: f32,
 }
 
 impl Desktop {
@@ -404,8 +588,65 @@ impl Desktop {
                 _ => {}
             }
         }
+        window.pull_back(self.size);
+        // Nothing takes the keys from a message box (`0x999db0`) or goes in front of it (`0x99a660`).
+        if self.modal() && !window.modal {
+            let boxes = self.windows.iter().position(|w| w.modal && !w.hidden);
+            self.windows.insert(boxes.unwrap_or(0), window);
+            return;
+        }
         self.active = Some(window.id);
         self.windows.push(window);
+    }
+
+    /// The screen has another size.
+    pub fn resize(&mut self, size: (i32, i32)) {
+        self.size = size;
+        for window in &mut self.windows {
+            window.pull_back(size);
+        }
+    }
+
+    /// Takes the keys from the windows, but not from a message box.
+    pub fn leave(&mut self) {
+        if !self.modal() {
+            self.active = None;
+        }
+    }
+
+    /// Puts a window from another screen behind those of this one.
+    pub fn put_behind(&mut self, window: Window) {
+        self.windows.insert(0, window);
+    }
+
+    /// Takes all windows out of sight, or shows them again. A message box still wants its answer meanwhile.
+    pub fn shelve(&mut self, away: bool) {
+        for window in &mut self.windows {
+            window.shelved = away;
+        }
+        if away {
+            self.leave();
+        }
+    }
+
+    /// The tip for what is under the mouse.
+    pub fn tip(&self) -> Option<&str> {
+        let (window, _) = self.hit()?;
+        let mut tips = window.controls.iter().filter_map(|c| match &c.kind {
+            // It ends before the text does.
+            Kind::Name(_, tip) => Some((c.rect, tip)),
+            _ => None,
+        });
+        let found = tips.find(|(r, _)| {
+            let area = window.place([r[0], r[1], r[2] - 50, r[3]]);
+            inside(area, self.cursor)
+        });
+        found.map(|(_, tip)| tip.as_str())
+    }
+
+    /// Whether the mouse is over a window.
+    pub fn covered(&self) -> bool {
+        self.hit().is_some()
     }
 
     pub fn close(&mut self, id: u16) {
@@ -433,29 +674,39 @@ impl Desktop {
         if let Some(w) = self.window(id) {
             w.hidden = true;
         }
+        let active = self.active == Some(id);
         self.release(id);
+        // Only here the next window takes over (`0x998780`).
+        if active {
+            let seen = |w: &&Window| !w.hidden && !w.shelved && !w.disabled;
+            self.active = self.windows.iter().rev().find(seen).map(|w| w.id);
+        }
+    }
+
+    /// Gives the keys to a window in sight if none has them.
+    pub fn wake(&mut self, id: u16) {
+        let seen = |w: &&mut Window| !w.hidden && !w.shelved;
+        if self.idle() && self.window(id).as_ref().is_some_and(seen) {
+            self.show(id);
+        }
     }
 
     /// Shows a window without taking the keys from a message box.
     pub fn show(&mut self, id: u16) {
         if let Some(w) = self.window(id) {
-            w.hidden = false;
+            (w.hidden, w.shelved) = (false, false);
         }
         if !self.modal() {
             self.activate(id);
         }
     }
 
-    /// Forgets what a window that goes away had to do with the mouse and the keys; the next one takes over.
+    /// Forgets what a window that goes away had to do with the mouse and the keys (`0x999220`).
     fn release(&mut self, id: u16) {
         if self.active == Some(id) {
-            let next = self.windows.iter().rev().find(|w| !w.hidden);
-            self.active = next.map(|w| w.id);
+            self.active = None;
         }
-        if matches!(self.capture, Some(Capture::Drag(w, _) | Capture::Press(w, _) | Capture::Double(w, _)) if w == id)
-        {
-            self.capture = None;
-        }
+        self.capture = self.capture.filter(|c| c.window() != id);
         self.key = self.key.filter(|(w, _)| *w != id);
     }
 
@@ -477,7 +728,7 @@ impl Desktop {
             .windows
             .iter()
             .rev()
-            .filter(|w| !w.hidden && !w.disabled);
+            .filter(|w| !w.hidden && !w.shelved && !w.disabled);
         let mut hits = windows.filter(|w| {
             let mut area = w.rect();
             if w.title.is_some() {
@@ -506,9 +757,9 @@ impl Desktop {
         let (x, y) = self.cursor;
         self.activate(id);
         if let Some(i) = control {
-            self.capture = Some(Capture::Press(id, i));
             let window = self.windows.last_mut().expect("just activated");
-            window.focus = i;
+            self.capture = Some(window.press(i, (x, y)));
+            self.held = 0.0;
             let left = window.place(window.controls[i].rect)[0] + 4;
             if let Kind::Input(input) = &mut window.controls[i].kind {
                 input.caret = input.gap(x - left);
@@ -539,8 +790,12 @@ impl Desktop {
     pub fn mouse_move(&mut self, x: i32, y: i32) {
         self.cursor = (x, y);
         let (width, height) = self.size;
-        let Some(Capture::Drag(id, (dx, dy))) = self.capture else {
-            return;
+        let (id, (dx, dy)) = match self.capture {
+            Some(Capture::Drag(id, at)) => (id, at),
+            Some(Capture::Slide(id, i, by) | Capture::Thumb(id, i, by)) => {
+                return self.pull(id, i, by);
+            }
+            _ => return,
         };
         // Keeps the title of a window reachable.
         let y = if x >= width - 100 { y.max(24) } else { y };
@@ -550,15 +805,28 @@ impl Desktop {
             return;
         };
         window.at = (x + dx, y + dy);
-        let [left, top, right, bottom] = window.rect();
-        let (w, h) = window.size;
-        if right - 8 <= 0 || left + 8 >= width || bottom - 8 <= 0 || top + 8 >= height {
-            let back = |from: i32, to: i32, size: i32, all: i32| match (from < 0, to > all) {
-                (true, _) => 0,
-                (_, true) => all - size,
-                _ => from,
-            };
-            window.at = (back(left, right, w, width), back(top, bottom, h, height));
+        window.pull_back((width, height));
+    }
+
+    /// The mouse moves the thumb that it took `by` pixels from its corner.
+    fn pull(&mut self, id: u16, i: usize, by: i32) {
+        let (x, y) = self.cursor;
+        let Some(window) = self.window(id) else {
+            return;
+        };
+        let [left, top, _, bottom] = window.place(window.controls[i].rect);
+        match &mut window.controls[i].kind {
+            Kind::Slider { value, max } => {
+                let at = (x - by - left).clamp(0, 100) as f32;
+                *value = ((*max - 1) as f32 / 100.0 * at + 1.5) as i32;
+            }
+            Kind::Scroll { rows, view, first } => {
+                let hidden = rows.saturating_sub(*view).max(1) as i32;
+                let (_, _, free) = thumb(bottom - top, *rows, *view, *first);
+                let at = (y - by - top - SCROLL_ARROW).clamp(0, free);
+                *first = ((free / (2 * hidden) + at) * hidden / free.max(1)).min(hidden) as usize;
+            }
+            _ => {}
         }
     }
 
@@ -571,15 +839,33 @@ impl Desktop {
                 return (!window.hidden && !window.disabled).then_some((id, OK));
             }
             Capture::Press(id, i) => (id, i),
-            Capture::Drag(..) => return None,
+            _ => return None,
         };
         let (window, control) = self.hit()?;
         control.filter(|&c| window.id == id && c == i)?;
         self.window(id)?.used(i)
     }
 
-    /// The wheel moves a list only while it has the keys, and selects nothing.
+    /// The wheel moves a list only while it has the keys, and selects nothing. A scroll bar moves with the mouse beside it.
     pub fn wheel(&mut self, rows: isize) {
+        let (x, y) = self.cursor;
+        let active = self.active;
+        let windows = self.windows.iter_mut();
+        let mut windows = windows.filter(|w| Some(w.id) == active && !w.hidden && !w.shelved);
+        if let Some(window) = windows.next() {
+            let [left, _, right, _] = window.rect();
+            let above = window.at.1;
+            let mut controls = window.controls.iter_mut();
+            if let Some(bar) = controls.find(|c| matches!(c.kind, Kind::Scroll { .. })) {
+                if inside(
+                    [left, above + bar.rect[1], right, above + bar.rect[3]],
+                    (x, y),
+                ) {
+                    bar.scroll(rows);
+                }
+                return;
+            }
+        }
         if let Some(window) = self.focused() {
             let control = &mut window.controls[window.focus];
             if let Kind::List(list) = &mut control.kind {
@@ -591,8 +877,8 @@ impl Desktop {
     fn focused(&mut self) -> Option<&mut Window> {
         let id = self.active?;
         let window = self.window(id).filter(|w| !w.hidden && !w.disabled)?;
-        let active = window.controls.get(window.focus)?.active();
-        active.then_some(window)
+        let stops = window.controls.get(window.focus)?.stops();
+        stops.then_some(window)
     }
 
     pub fn key_down(&mut self, key: NamedKey, shift: bool) -> Option<Command> {
@@ -602,7 +888,7 @@ impl Desktop {
             let count = window.controls.len();
             let step = if shift { count - 1 } else { 1 };
             let mut next = (1..=count).map(|n| (focus + n * step) % count);
-            window.focus = next.find(|&i| window.controls[i].active())?;
+            window.focus = next.find(|&i| window.controls[i].stops())?;
             return None;
         }
         let control = &mut window.controls[focus];
@@ -613,6 +899,16 @@ impl Desktop {
             Kind::Input(input) => {
                 input.key(key);
                 input.follow(width);
+            }
+            Kind::Slider { value, max } => {
+                *value = match key {
+                    NamedKey::ArrowLeft | NamedKey::ArrowUp | NamedKey::PageUp => *value - 1,
+                    NamedKey::ArrowRight | NamedKey::ArrowDown | NamedKey::PageDown => *value + 1,
+                    NamedKey::Home => 1,
+                    NamedKey::End => *max,
+                    _ => *value,
+                }
+                .clamp(1, *max);
             }
             _ if key == NamedKey::Enter || key == NamedKey::Escape && control.id == CANCEL => {
                 self.key = Some((id, focus));
@@ -663,13 +959,29 @@ impl Desktop {
                 input.phase = 0.0;
             }
         }
+        // A held arrow goes on once a second: the client counts whole ones (`0x9a9fb0`).
+        if let Some(Capture::Arrow(id, i, by)) = self.capture {
+            self.held += dt;
+            let (cursor, again) = (self.cursor, self.held >= 1.0);
+            if again && let Some(window) = self.window(id) {
+                let [left, top, right, bottom] = window.place(window.controls[i].rect);
+                let arrow = match by {
+                    ..0 => [left, top, right, top + SCROLL_ARROW],
+                    _ => [left, bottom - SCROLL_ARROW, right, bottom],
+                };
+                if inside(arrow, cursor) {
+                    window.controls[i].scroll(by);
+                }
+                self.held -= 1.0;
+            }
+        }
     }
 
     /// Everything, with the fade below the message boxes.
     pub fn draw(&self, painter: &mut Painter, fade: &Fade) {
         let shown = |modal| {
             let windows = self.windows.iter();
-            windows.filter(move |w| w.modal == modal && !w.hidden)
+            windows.filter(move |w| w.modal == modal && !w.hidden && !w.shelved)
         };
         for w in shown(false) {
             self.draw_window(painter, w);
@@ -682,26 +994,77 @@ impl Desktop {
 
     fn draw_window(&self, p: &mut Painter, w: &Window) {
         let [left, top, right, bottom] = w.rect();
-        p.frame(&WINDOW, w.rect());
+        // Colour and opacity alike (`0x998e90`).
+        let solid = w.solid || self.active == Some(w.id);
+        let tint = u32::from(p.alphas[usize::from(!solid)]) * 0x0101_0101;
+        p.frame(&WINDOW, w.rect(), tint);
         if let Some(title) = &w.title {
-            p.title([left, right], top - TITLE_ABOVE, title);
+            let room = if w.icon { 30 } else { 0 };
+            p.title([left, right], top - TITLE_ABOVE, title, room);
+        }
+        if w.icon {
+            let icon = Sprite(Sheet::Icons, [0, 200, 40, 40]);
+            p.sprite(icon, left - 5, top - 24);
         }
         if w.mascot {
-            p.sprite(
-                Sprite(Sheet::Mascot, [0, 0, 128, 128]),
-                right - 128,
-                bottom - 128,
-            );
+            let mascot = Sprite(Sheet::Mascot, [0, 0, 128, 128]);
+            p.stretch(mascot, [right - 128, bottom - 128, right, bottom], tint);
         }
         for c in &w.controls {
-            if let Kind::Label { .. } = c.kind {
-                p.frame(&FIELD, w.place(c.rect));
+            if let Kind::Label { .. } | Kind::Value(..) = c.kind {
+                p.frame(&FIELD, w.place(c.rect), tint);
             }
         }
         for (i, c) in w.controls.iter().enumerate() {
             let [left, top, right, bottom] = w.place(c.rect);
             match &c.kind {
-                Kind::Picture(sprite) => p.sprite(*sprite, left, top),
+                Kind::Picture(sprite) => p.stretch(*sprite, w.place(c.rect), WHITE),
+                Kind::Name(text, _) => {
+                    let text = p.small.cut(text, right - left);
+                    let at = (left, top);
+                    p.small.draw(&mut p.ui, at, text, DARK_BROWN, false);
+                }
+                Kind::Value(text, aside) => {
+                    let text = p.small.cut(text, right - left);
+                    let x = left + (right - left - p.small.width(text)) / 2 + aside;
+                    let y = top + (bottom - top - SMALL) / 2 + 1;
+                    p.small.draw(&mut p.ui, (x, y), text, BROWN, false);
+                }
+                Kind::Tab { sprite, selected } => {
+                    let Sprite(sheet, [u, v, width, height]) = *sprite;
+                    let v = v + i32::from(*selected) * height;
+                    p.sprite(Sprite(sheet, [u, v, width, height]), left, top);
+                }
+                Kind::Slider { value, max } => {
+                    let line = Sprite(Sheet::Frames, [108, 84, 6, 12]);
+                    p.stretch(line, [left, top, right - 6, bottom], WHITE);
+                    let held = matches!(self.capture, Some(Capture::Slide(id, n, _)) if (id, n) == (w.id, i));
+                    let u = if held { 96 } else { 84 };
+                    let x = left + knob(*value, *max);
+                    p.sprite(Sprite(Sheet::Frames, [u, 84, 12, 12]), x, top);
+                }
+                Kind::Scroll { rows, view, first } => {
+                    let part = |v, h| Sprite(Sheet::Frames, [144, v, 16, h]);
+                    let (length, y, free) = thumb(bottom - top, *rows, *view, *first);
+                    // The mouse has it between two rows until it lets go.
+                    let y = match self.capture {
+                        Some(Capture::Thumb(id, n, by)) if (id, n) == (w.id, i) => {
+                            SCROLL_ARROW + (self.cursor.1 - by - top - SCROLL_ARROW).clamp(0, free)
+                        }
+                        _ => y,
+                    };
+                    let (y, end) = (top + y, top + y + length);
+                    let track = [left, top + SCROLL_ARROW, right, bottom - SCROLL_ARROW];
+                    p.stretch(Sprite(Sheet::Frames, [160, 72, 16, 9]), track, WHITE);
+                    p.sprite(part(72, 3), left, y);
+                    p.stretch(part(75, 3), [left, y + 3, right, end - 3], WHITE);
+                    p.sprite(part(78, 3), left, end - 3);
+                    for (by, u, y) in [(-1, 224, top), (1, 240, bottom - SCROLL_ARROW)] {
+                        let held = self.capture == Some(Capture::Arrow(w.id, i, by));
+                        let v = if held { 91 } else { 76 };
+                        p.sprite(Sprite(Sheet::Buttons, [u, v, 16, SCROLL_ARROW]), left, y);
+                    }
+                }
                 Kind::Label { text, color } => {
                     let line = p.text.shorten(text, right - left);
                     let x = left + (right - left - p.text.width(&line)) / 2;
@@ -711,7 +1074,11 @@ impl Desktop {
                 Kind::Message(text) => {
                     p.text.draw(&mut p.ui, (left, top), text, BROWN, false);
                 }
-                Kind::Button { sprite, enabled } => {
+                Kind::Button {
+                    sprite,
+                    enabled,
+                    looks,
+                } => {
                     let held = self.capture == Some(Capture::Press(w.id, i))
                         || self.key == Some((w.id, i));
                     let look = match () {
@@ -722,11 +1089,11 @@ impl Desktop {
                         _ => 0,
                     };
                     let Sprite(sheet, [u, v, width, height]) = *sprite;
-                    let looks = Sprite(sheet, [u, v + look * height, width, height]);
-                    p.sprite(looks, left, top);
+                    let v = v + looks[look] * height;
+                    p.sprite(Sprite(sheet, [u, v, width, height]), left, top);
                 }
                 Kind::Input(input) => {
-                    p.frame(&INPUT, w.place(c.rect));
+                    p.frame(&INPUT, w.place(c.rect), WHITE);
                     let (x, y) = (left + 4, top + 3);
                     let shown = &input.text[input.first..][..input.fit(right - left - 8)];
                     let line = if input.plain.is_empty() {
@@ -749,7 +1116,7 @@ impl Desktop {
                     p.sprite(Sprite(Sheet::Buttons, [12 * look, 240, 12, 12]), left, top);
                 }
                 Kind::List(list) => {
-                    p.frame(&INPUT, [left - 4, top - 4, right + 4, bottom + 4]);
+                    p.frame(&INPUT, [left - 4, top - 4, right + 4, bottom + 4], WHITE);
                     let view = ((bottom - top) / ROW) as usize;
                     let rows = list.rows.iter().enumerate().skip(list.first).take(view);
                     for ((n, row), y) in rows.zip((top..).step_by(ROW as usize)) {
@@ -771,6 +1138,9 @@ impl Desktop {
 pub struct Painter {
     pub ui: Ui,
     pub text: Text,
+    pub small: Text,
+    /// How solid the frame of the active window is, and that of the others.
+    pub alphas: [u8; 2],
     sheets: Vec<TextureId>,
 }
 
@@ -789,30 +1159,46 @@ impl Painter {
         }
         Ok(Self {
             ui,
-            text: Text::open()?,
+            text: Text::open(LINE)?,
+            small: Text::open(SMALL)?,
+            alphas: [255; 2],
             sheets,
         })
     }
 
     pub fn sprite(&mut self, sprite: Sprite, x: i32, y: i32) {
         let [_, _, w, h] = sprite.1;
-        self.tile(sprite, [x, y, x + w, y + h]);
+        self.stretch(sprite, [x, y, x + w, y + h], WHITE);
+    }
+
+    pub fn stretch(&mut self, Sprite(sheet, [u, v, w, h]): Sprite, to: Rect, tint: u32) {
+        let sheet = self.sheets[sheet as usize];
+        self.ui.picture(sheet, to, [u, v, u + w, v + h], tint);
+    }
+
+    pub fn border(&mut self, around: Rect) {
+        self.frame(&BORDER, around, WHITE);
     }
 
     /// Repeats the sprite from the top left; the last ones are cut off.
-    fn tile(&mut self, Sprite(sheet, [u, v, w, h]): Sprite, [left, top, right, bottom]: Rect) {
+    fn tile(
+        &mut self,
+        Sprite(sheet, [u, v, w, h]): Sprite,
+        [left, top, right, bottom]: Rect,
+        tint: u32,
+    ) {
         let sheet = self.sheets[sheet as usize];
         for y in (top..bottom).step_by(h as usize) {
             for x in (left..right).step_by(w as usize) {
                 let (w, h) = (w.min(right - x), h.min(bottom - y));
                 let to = [x, y, x + w, y + h];
-                self.ui.picture(sheet, to, [u, v, u + w, v + h], WHITE);
+                self.ui.picture(sheet, to, [u, v, u + w, v + h], tint);
             }
         }
     }
 
     /// Corners as they are, sides repeated, and the middle stretched.
-    fn frame(&mut self, frame: &Frame, [left, top, right, bottom]: Rect) {
+    fn frame(&mut self, frame: &Frame, [left, top, right, bottom]: Rect, tint: u32) {
         let [a, b, c] = frame.cells;
         let (u, v) = frame.at;
         let columns = [(u, a), (u + a, b), (u + a + b, c)];
@@ -823,26 +1209,91 @@ impl Painter {
             for (i, ((u, w), (x0, x1))) in columns.into_iter().zip(xs).enumerate() {
                 let to = [x0, y0, x1, y1];
                 if (i, j) != (1, 1) {
-                    self.tile(Sprite(Sheet::Frames, [u, v, w, h]), to);
+                    self.tile(Sprite(Sheet::Frames, [u, v, w, h]), to, tint);
                 } else if x0 < x1 && y0 < y1 {
-                    let sheet = self.sheets[Sheet::Frames as usize];
-                    self.ui.picture(sheet, to, [u, v, u + w, v + h], WHITE);
+                    self.stretch(Sprite(Sheet::Frames, [u, v, w, h]), to, tint);
                 }
             }
         }
     }
 
-    fn title(&mut self, [left, right]: [i32; 2], top: i32, title: &str) {
+    /// `room` is what the text leaves free for an icon.
+    fn title(&mut self, [left, right]: [i32; 2], top: i32, title: &str, room: i32) {
         let piece = |u, w| Sprite(Sheet::Title, [u, 0, w, TITLE_HEIGHT]);
         self.sprite(piece(0, 30), left, top);
         self.tile(
             piece(30, 6),
             [left + 30, top, right - 26, top + TITLE_HEIGHT],
+            WHITE,
         );
         self.sprite(piece(36, 26), right - 26, top);
         let y = top + (TITLE_HEIGHT - LINE) / 2;
         self.text
-            .draw(&mut self.ui, (left + 7, y), title, WHITE, true);
+            .draw(&mut self.ui, (left + 7 + room, y), title, WHITE, true);
+    }
+}
+
+/// The text that explains what the mouse rests on.
+#[derive(Default)]
+pub struct Tip {
+    text: String,
+    /// Seconds that the mouse has been on it, or that it shows.
+    time: f32,
+    /// Where the mouse was when it came up.
+    shown: Option<(i32, i32)>,
+    /// It was there, and comes back only after the mouse has left.
+    over: bool,
+}
+
+impl Tip {
+    /// `text` is that of what is under the mouse. `on`: whether the player wants tips.
+    pub fn update(&mut self, dt: f32, text: Option<&str>, cursor: (i32, i32), on: bool) {
+        let text = text.unwrap_or("");
+        if text != self.text {
+            // Straight from one to the next there is no wait.
+            let at_once = self.shown.take().is_some();
+            self.time = if at_once { 0.3 } else { 0.0 };
+            (self.text, self.over) = (text.to_owned(), false);
+        } else {
+            self.time += dt;
+        }
+        if self.text.is_empty() || self.over {
+            return;
+        }
+        if self.shown.is_none() && self.time >= 0.3 && on {
+            (self.shown, self.time) = (Some(cursor), 0.0);
+        } else if self.shown.is_some() && self.time >= 5.0 {
+            self.hide();
+        }
+    }
+
+    /// Until the mouse goes elsewhere.
+    pub fn hide(&mut self) {
+        if self.shown.take().is_some() {
+            self.over = true;
+        }
+    }
+
+    pub fn draw(&self, p: &mut Painter, (width, height): (i32, i32)) {
+        let Some((x, y)) = self.shown else {
+            return;
+        };
+        let (w, h) = p.small.size(&self.text);
+        let (w, h) = (w + 32, h + 32);
+        let left = (x - 16).min(width - w).max(0);
+        let top = (y + 24).min(height - h).max(0);
+        // Twice, like the client: below the fade and above it.
+        for _ in 0..2 {
+            p.frame(&TIP, [left, top, left + w, top + h], 0xE0FF_FFFF);
+        }
+        for (line, y) in self
+            .text
+            .split('\n')
+            .zip((top + 16..).step_by(SMALL as usize))
+        {
+            let x = left + (w - p.small.width(line)) / 2;
+            p.small.draw(&mut p.ui, (x, y), line, WHITE, true);
+        }
     }
 }
 
@@ -968,6 +1419,46 @@ mod tests {
     }
 
     #[test]
+    fn shelved_windows_let_the_mouse_through() {
+        let mut d = desktop();
+        d.shelve(true);
+        assert!(d.idle());
+        d.mouse_move(30, 722);
+        assert!(!d.mouse_down());
+        // One that comes meanwhile shows.
+        d.open(Window {
+            modal: true,
+            title: None,
+            ..window(9)
+        });
+        assert!(d.mouse_down());
+        d.mouse_up();
+        // Out of sight, a message box still has the keys and blocks the rest.
+        d.shelve(true);
+        assert!(!d.mouse_down());
+        d.window(9).unwrap().focus_on(OK);
+        d.key_down(NamedKey::Enter, false);
+        assert_eq!(d.key_up(NamedKey::Enter), Some((9, OK)));
+        d.close(9);
+        d.shelve(false);
+        assert!(d.mouse_down());
+    }
+
+    #[test]
+    fn tips_wait_and_go() {
+        let mut tip = Tip::default();
+        let mut after = |dt, text| {
+            tip.update(dt, text, (1, 2), true);
+            tip.shown.is_some()
+        };
+        assert!(!after(0.0, Some("a")) && !after(0.2, Some("a")));
+        assert!(after(0.2, Some("a")) && after(4.0, Some("a")));
+        assert!(after(0.0, Some("b")));
+        assert!(!after(5.1, Some("b")) && !after(1.0, Some("b")));
+        assert!(!after(0.0, None) && !after(0.0, Some("b")) && after(0.3, Some("b")));
+    }
+
+    #[test]
     fn windows_stay_within_reach() {
         let mut d = desktop();
         d.mouse_move(100, 399);
@@ -996,9 +1487,25 @@ mod tests {
         assert!(!d.mouse_down());
         d.key_down(NamedKey::Enter, false);
         assert_eq!(d.key_up(NamedKey::Enter), Some((9, OK)));
+        // One that opens now goes behind it.
+        d.open(window(8));
+        assert!(d.modal());
+        d.mouse_move(30, 722);
+        assert!(!d.mouse_down());
         d.close(9);
-        d.key_down(NamedKey::Enter, false);
-        assert_eq!(d.key_up(NamedKey::Enter), Some((7, OK)));
+        // Nothing has the keys until the next click.
+        assert!(d.idle());
+        assert!(d.mouse_down());
+    }
+
+    #[test]
+    fn a_smaller_screen_pulls_windows_in() {
+        let mut d = desktop();
+        d.resize((1920, 1080));
+        d.window(7).unwrap().at = (1400, 300);
+        d.resize((1024, 768));
+        let (at, size) = d.window(7).map(|w| (w.at, w.size)).unwrap();
+        assert_eq!(at, (1024 - size.0, 300));
     }
 
     #[test]

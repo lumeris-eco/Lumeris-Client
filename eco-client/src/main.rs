@@ -1,11 +1,14 @@
 //! ECO client: `eco-client [folder]`, where the folder is that of the original client, with `data` and `server.lst`.
 
 mod character;
+mod corner;
 mod info;
 mod login_ui;
 mod look;
 mod net;
 mod online;
+mod options;
+mod options_ui;
 mod select;
 mod select_ui;
 mod settings;

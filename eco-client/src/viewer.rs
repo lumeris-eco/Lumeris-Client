@@ -1,21 +1,24 @@
 //! The game window and what it shows in turn: the makers' logos, the login screen, the character select screen.
 //!
-//! From eco.exe: logos `0x75da20`, `0x75d8b0` and `0x75d730`, login pictures `0x75df60`, white behind both `0x54de00`.
+//! From eco.exe: the window `0x552010`, slowing down `0x608cb0`, logos `0x75da20`, `0x75d8b0` and `0x75d730`, login pictures `0x75df60`, white behind both `0x54de00`.
 
 use crate::character::{Wardrobe, need};
+use crate::corner::{Button, Corner, Hit};
 use crate::info::Texts;
 use crate::login_ui::{self, LoginUi};
 use crate::net::invalid;
 use crate::online::{self, Dressed, Event, Online, Order};
+use crate::options::Options;
+use crate::options_ui::{self, Modes, OptionsUi, Outcome};
 use crate::select::SelectScreen;
 use crate::select_ui::{Action, Pose, SelectUi};
 use crate::settings::{self, Settings};
-use crate::ui::{Command, Desktop, Painter};
+use crate::ui::{Command, Desktop, Painter, Tip};
 use eco_assets::archive::Archive;
-use eco_assets::tex::{Texture, parse_texture};
+use eco_assets::tex::parse_texture;
 use eco_protocol::login;
 use eco_render::ui::TextureId;
-use eco_render::{COLOR_FORMAT, Renderer};
+use eco_render::{COLOR_FORMAT, DEPTH_FORMAT, Renderer, Shadows};
 use std::io::{Error, Result};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -29,14 +32,16 @@ use winit::event::{
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::monitor::MonitorHandle;
 use winit::window::{Window, WindowId};
 
 /// Adapter, device and queue; `surface` must be able to show what they draw.
 fn gpu(
     instance: &wgpu::Instance,
     surface: Option<&wgpu::Surface>,
-    ramp: &Texture,
+    wardrobe: &mut Wardrobe,
 ) -> Result<(wgpu::Adapter, Renderer)> {
+    let (ramp, spot) = (wardrobe.ramp()?, wardrobe.spot()?);
     let options = wgpu::RequestAdapterOptions {
         compatible_surface: surface,
         ..Default::default()
@@ -46,32 +51,100 @@ fn gpu(
             .request_adapter(&options)
             .await
             .map_err(Error::other)?;
+        // Only for two samples in a pixel, which not everything can.
+        let extra = wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
         let (device, queue) = adapter
-            .request_device(&Default::default())
+            .request_device(&wgpu::DeviceDescriptor {
+                required_features: adapter.features() & extra,
+                ..Default::default()
+            })
             .await
             .map_err(Error::other)?;
-        Ok((adapter, Renderer::new(device, queue, ramp)))
+        Ok((adapter, Renderer::new(device, queue, &ramp, &spot)))
     })
+}
+
+/// Samples in a pixel for `AntiAlias`: nothing in between if the wanted number does not work (`0x550aa0`).
+fn samples(adapter: &wgpu::Adapter, anti_alias: i32) -> u32 {
+    let works = |count: u32| {
+        let formats = [COLOR_FORMAT, DEPTH_FORMAT];
+        formats.iter().all(|&format| {
+            let flags = adapter.get_texture_format_features(format).flags;
+            flags.sample_count_supported(count)
+        })
+    };
+    // Four are always there, two only with the feature that tells so.
+    let two = adapter
+        .features()
+        .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+    match anti_alias {
+        1 if two && works(2) => 2,
+        2 if works(4) => 4,
+        _ => 1,
+    }
+}
+
+/// Sizes for a window and for the full screen, and that of the screen itself, in the interface's pixels.
+fn modes(monitor: Option<MonitorHandle>) -> (Modes, (u32, u32)) {
+    let Some(monitor) = monitor else {
+        return (Modes::default(), (u32::MAX, u32::MAX));
+    };
+    let size = monitor.size().to_logical::<u32>(monitor.scale_factor());
+    let screen = (size.width, size.height);
+    let sizes = monitor.video_modes().map(|m| m.size());
+    let modes = Modes::new(sizes.map(|s| (s.width, s.height)), screen);
+    (modes, screen)
+}
+
+/// Covers the whole screen with the window, or puts it back.
+fn cover(window: &Window, on: bool) {
+    // The usual way leaves the menu bar over the box in the corner when the mouse goes there.
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::WindowExtMacOS;
+        window.set_borderless_game(true);
+        window.set_simple_fullscreen(on);
+    }
+    #[cfg(not(target_os = "macos"))]
+    window.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
 }
 
 struct Screen {
     window: Arc<Window>,
+    adapter: wgpu::Adapter,
+    /// Size of the picture on the full screen; the system stretches it.
+    full: Option<(u32, u32)>,
+    /// Size that the window should get once it is back from the full screen.
+    wanted: Option<(u32, u32)>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     renderer: Renderer,
 }
 
 impl Screen {
-    fn open(events: &ActiveEventLoop, (width, height): (u32, u32), ramp: &Texture) -> Result<Self> {
+    fn open(
+        events: &ActiveEventLoop,
+        options: &mut Options,
+        wardrobe: &mut Wardrobe,
+    ) -> Result<Self> {
+        let monitor = events
+            .primary_monitor()
+            .or_else(|| events.available_monitors().next());
+        let (modes, screen) = modes(monitor);
+        modes.check(options, screen);
+        let (width, height) = options.window;
+        // The client cuts off the frame that Windows gives it, and brings its own box to drag and close it.
         let attributes = Window::default_attributes()
             .with_title("ECO")
+            .with_decorations(false)
+            .with_resizable(false)
             .with_inner_size(LogicalSize::new(width, height));
         let window = Arc::new(events.create_window(attributes).map_err(Error::other)?);
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance
             .create_surface(window.clone())
             .map_err(Error::other)?;
-        let (adapter, renderer) = gpu(&instance, Some(&surface), ramp)?;
+        let (adapter, renderer) = gpu(&instance, Some(&surface), wardrobe)?;
         let size = window.inner_size();
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
@@ -79,12 +152,97 @@ impl Screen {
         config.format = COLOR_FORMAT;
         config.present_mode = wgpu::PresentMode::AutoVsync;
         surface.configure(&renderer.device, &config);
-        Ok(Self {
+        let mut screen = Self {
             window,
+            adapter,
+            full: None,
+            wanted: None,
             surface,
             config,
             renderer,
-        })
+        };
+        screen.center(options.window);
+        screen.set(options);
+        Ok(screen)
+    }
+
+    fn center(&self, (width, height): (u32, u32)) {
+        if let Some(monitor) = self.window.current_monitor() {
+            let own = LogicalSize::new(width, height).to_physical::<i32>(monitor.scale_factor());
+            let (at, all) = (monitor.position(), monitor.size());
+            // The box in the corner must not end up under the menu bar.
+            // Guess: its height with a notch, as winit does not tell.
+            let bar = if cfg!(target_os = "macos") { 38.0 } else { 0.0 };
+            let bar = (bar * monitor.scale_factor()) as i32;
+            let x = at.x + ((all.width as i32 - own.width) / 2).max(0);
+            let y = at.y + bar + ((all.height as i32 - bar - own.height) / 2).max(0);
+            self.window.set_outer_position(PhysicalPosition::new(x, y));
+        }
+    }
+
+    /// Follows the settings for the screen itself.
+    fn set(&mut self, options: &Options) {
+        self.renderer
+            .set_samples(samples(&self.adapter, options.anti_alias()));
+        let was_full = self.full.is_some();
+        self.full = options.full_screen().then_some(options.full);
+        if self.full.is_some() {
+            if !was_full {
+                cover(&self.window, true);
+            }
+            self.configure();
+            return;
+        }
+        if was_full {
+            cover(&self.window, false);
+            self.wanted = Some(options.window);
+        }
+        let (width, height) = options.window;
+        let now = self.window.inner_size();
+        let now = now.to_logical::<u32>(self.window.scale_factor());
+        if was_full || (now.width, now.height) != options.window {
+            // The size may come at once or with an event.
+            let _ = self
+                .window
+                .request_inner_size(LogicalSize::new(width, height));
+            self.center(options.window);
+        }
+        self.configure();
+    }
+
+    /// Fits the picture to the window.
+    fn configure(&mut self) {
+        let size = self.window.inner_size();
+        let (width, height) = self.full.unwrap_or((size.width, size.height));
+        if width > 0 && height > 0 {
+            (self.config.width, self.config.height) = (width, height);
+            self.surface.configure(&self.renderer.device, &self.config);
+        }
+    }
+
+    /// The window has another size.
+    fn resized(&mut self) {
+        if self.window.fullscreen().is_none()
+            && let Some((width, height)) = self.wanted.take()
+        {
+            // It comes back from the full screen as it was before, not as it was asked for meanwhile.
+            let _ = self
+                .window
+                .request_inner_size(LogicalSize::new(width, height));
+            self.center((width, height));
+        }
+        self.configure();
+    }
+
+    /// Pixel of the picture under a place in the window.
+    fn pixel(&self, at: PhysicalPosition<f64>) -> (f64, f64) {
+        let size = self.window.inner_size();
+        let part =
+            |at: f64, own: u32, picture: u32| at / f64::from(own.max(1)) * f64::from(picture);
+        (
+            part(at.x, size.width, self.config.width),
+            part(at.y, size.height, self.config.height),
+        )
     }
 
     /// Draws and asks for the next frame. False if the window is hidden: then nothing would slow the loop down.
@@ -146,8 +304,22 @@ struct Select {
     ui: SelectUi,
 }
 
+/// What the program has to do after a click or a key.
+enum Act {
+    Order(Order),
+    Minimise,
+    /// The mouse takes the window along.
+    Drag,
+    /// The settings for the screen itself have changed.
+    Screen,
+    Quit,
+}
+
 /// Everything on the screen.
 struct Stage {
+    corner: Corner,
+    options: OptionsUi,
+    tip: Tip,
     painter: Painter,
     texts: Rc<Texts>,
     art: Vec<(TextureId, (i32, i32))>,
@@ -190,6 +362,9 @@ impl Stage {
         // `0x923357`
         login.fade.show_in(0.3);
         Ok(Self {
+            corner: Corner::default(),
+            options: OptionsUi::new(texts.clone()),
+            tip: Tip::default(),
             strip: painter.ui.add(&wardrobe.strip()?),
             painter,
             texts,
@@ -203,6 +378,10 @@ impl Stage {
     }
 
     fn resize(&mut self, width: i32, height: i32) {
+        // Windows stay where they were dragged if the screen only looks different.
+        if self.login.desktop.size == (width, height) {
+            return;
+        }
         self.login.resize(width, height);
         if let Some(select) = &mut self.select {
             select.ui.resize(width, height);
@@ -252,11 +431,20 @@ impl Stage {
             }
             Event::Failed(failure) => {
                 (self.local, self.arrived) = (None, None);
-                let fade = self.select.take().map(|s| s.ui.fade);
+                let fade = self.leave_select().map(|s| s.ui.fade);
                 self.login.failed(failure, fade, &self.painter.text);
             }
         }
         Ok(())
+    }
+
+    /// The login screen again. The settings stay open.
+    fn leave_select(&mut self) -> Option<Select> {
+        let mut select = self.select.take()?;
+        if let Some(window) = select.ui.desktop.take(options_ui::WINDOW) {
+            self.login.desktop.put_behind(window);
+        }
+        Some(select)
     }
 
     /// The select screen, once the login screen is dark and the characters are there.
@@ -273,6 +461,9 @@ impl Stage {
         ui.resize(width, height);
         ui.fade.white = self.login.fade.white;
         ui.desktop.cursor = self.login.desktop.cursor;
+        if let Some(window) = self.login.desktop.take(options_ui::WINDOW) {
+            ui.desktop.put_behind(window);
+        }
         let scene = SelectScreen::load(wardrobe, &characters, ui.slot(), renderer)?;
         self.select = Some(Select { scene, ui });
         self.login.close();
@@ -280,6 +471,38 @@ impl Stage {
     }
 
     fn update(&mut self, dt: f32, held: bool) -> Option<Order> {
+        self.update_tip(dt);
+        let order = self.update_screen(dt, held);
+        self.follow();
+        order
+    }
+
+    fn update_tip(&mut self, dt: f32) {
+        let on = self.login.settings.options.tips();
+        let width = self.login.desktop.size.0;
+        let desktop = match &self.select {
+            Some(select) => &select.ui.desktop,
+            None => &self.login.desktop,
+        };
+        let cursor = desktop.cursor;
+        let text = match self.corner.tip(width, cursor) {
+            Some(_) if desktop.covered() => None,
+            Some(key) => Some(self.texts.get(key)),
+            None => desktop.tip(),
+        };
+        self.tip.update(dt, text, cursor, on);
+    }
+
+    /// The settings window takes over what was done to it.
+    fn follow(&mut self) {
+        let desktop = match &mut self.select {
+            Some(select) => &mut select.ui.desktop,
+            None => &mut self.login.desktop,
+        };
+        self.options.follow(desktop);
+    }
+
+    fn update_screen(&mut self, dt: f32, held: bool) -> Option<Order> {
         if let Some(Select { scene, ui }) = &mut self.select {
             let (pose, slot) = (ui.pose(), ui.slot());
             scene.update(dt, slot, pose);
@@ -289,7 +512,7 @@ impl Stage {
                     Some(Order::Send(login::delete_character(slot as u8, &key)))
                 }
                 Action::Leave => {
-                    self.select = None;
+                    self.leave_select();
                     self.login.back(&self.painter.text);
                     Some(Order::Leave)
                 }
@@ -299,6 +522,7 @@ impl Stage {
             self.login.update(dt);
             return None;
         };
+        self.login.desktop.update(dt);
         let fade = &mut self.login.fade;
         fade.update(dt);
         let before = *left;
@@ -309,30 +533,66 @@ impl Stage {
         } else if *left <= 0.0 && !fade.running() {
             fade.start(false);
             self.logos = None;
+            self.login.appear();
         }
         None
     }
 
-    fn command(&mut self, command: Command) -> Option<login_ui::Action> {
-        match &mut self.select {
-            Some(select) => {
-                select.ui.command(command, &self.painter.text);
-                None
+    fn command(&mut self, command: Command) -> Option<Act> {
+        if command.0 == options_ui::WINDOW {
+            let desktop = match &mut self.select {
+                Some(select) => &mut select.ui.desktop,
+                None => &mut self.login.desktop,
+            };
+            let settings = &mut self.login.settings;
+            let outcome = self
+                .options
+                .command(command.1, desktop, &mut settings.options);
+            if outcome != Outcome::Nothing
+                && let Err(e) = settings.save()
+            {
+                eprintln!("Pengaturan tidak tersimpan: {e}");
             }
-            None => self.login.command(command),
+            return (outcome == Outcome::Screen).then_some(Act::Screen);
         }
+        if let Some(select) = &mut self.select {
+            select.ui.command(command, &self.painter.text);
+            return None;
+        }
+        Some(match self.login.command(command)? {
+            login_ui::Action::Order(order) => Act::Order(order),
+            login_ui::Action::Quit => Act::Quit,
+        })
     }
 
     /// The mouse button went down or up where the cursor is; `x` and `y` are that place from 0 to 1.
-    fn mouse(&mut self, down: bool, x: f32, y: f32, aspect: f32) -> Option<login_ui::Action> {
-        if self.logos.is_some() {
-            return None;
-        }
+    fn mouse(&mut self, down: bool, x: f32, y: f32, aspect: f32) -> Option<Act> {
+        let width = self.login.desktop.size.0;
+        let cursor = self.desktop().cursor;
         if !down {
-            let command = self.desktop().mouse_up()?;
-            return self.command(command);
+            if self.corner.holds() {
+                let button = self.corner.mouse_up(width, cursor)?;
+                return self.corner_button(button);
+            }
+            let command = self.desktop().mouse_up();
+            self.follow();
+            return self.command(command?);
         }
-        if !self.desktop().mouse_down()
+        self.tip.hide();
+        match self.corner.mouse_down(width, cursor) {
+            Some(Hit::Button) => return None,
+            Some(Hit::Box) => return Some(Act::Drag),
+            Some(Hit::Screenshot) => {
+                self.corner.hiding = !self.corner.hiding;
+                let hiding = self.corner.hiding;
+                self.desktop().shelve(hiding);
+                return None;
+            }
+            None => {}
+        }
+        let taken = self.desktop().mouse_down();
+        self.follow();
+        if !taken
             && let Some(Select { scene, ui }) = &mut self.select
             && ui.can_pick()
             && let Some(slot) = scene.pick(x, y, aspect)
@@ -342,10 +602,27 @@ impl Stage {
         None
     }
 
-    fn key(&mut self, event: &KeyEvent, held: ModifiersState) -> Option<login_ui::Action> {
-        if self.logos.is_some() {
-            return None;
+    fn corner_button(&mut self, button: Button) -> Option<Act> {
+        match button {
+            Button::Minimise => Some(Act::Minimise),
+            Button::Close => {
+                if let Err(e) = self.login.settings.save() {
+                    eprintln!("Pengaturan tidak tersimpan: {e}");
+                }
+                Some(Act::Quit)
+            }
+            Button::Settings => {
+                let desktop = match &mut self.select {
+                    Some(select) => &mut select.ui.desktop,
+                    None => &mut self.login.desktop,
+                };
+                self.options.toggle(desktop, &self.login.settings.options);
+                None
+            }
         }
+    }
+
+    fn key(&mut self, event: &KeyEvent, held: ModifiersState) -> Option<Act> {
         let shortcut = held.super_key() || held.control_key() && !held.alt_key();
         let command = match (&event.logical_key, event.state) {
             // A button is pressed once, however long the key is down (`0x9aa360`).
@@ -360,6 +637,11 @@ impl Stage {
             }
             _ => None,
         };
+        let escape = event.logical_key == NamedKey::Escape && event.state.is_pressed();
+        if escape && !held.control_key() && !held.alt_key() {
+            // `0x5536b0`.
+            self.desktop().leave();
+        }
         self.command(command?)
     }
 
@@ -367,6 +649,7 @@ impl Stage {
     fn draw(&mut self, renderer: &Renderer, target: &wgpu::Texture, scale: u32) {
         let (width, height) = self.login.desktop.size;
         let painter = &mut self.painter;
+        painter.alphas = self.login.settings.options.alphas();
         if let Some(Select { scene, ui }) = &mut self.select {
             scene.draw(renderer, target);
             for x in (0..width).step_by(128) {
@@ -391,12 +674,11 @@ impl Stage {
                     .ui
                     .picture(id, [x, y, x + w, y + h], [0, 0, w, h], WHITE);
             }
-            if self.logos.is_some() {
-                self.login.fade.draw(painter, (width, height));
-            } else {
-                self.login.desktop.draw(painter, &self.login.fade);
-            }
+            self.login.desktop.draw(painter, &self.login.fade);
         }
+        self.tip.draw(painter, (width, height));
+        self.corner
+            .draw(painter, (width, height), self.login.desktop.cursor);
         painter.ui.draw(target, scale);
     }
 }
@@ -413,6 +695,8 @@ struct Viewer {
     online: Online,
     /// When the last frame was drawn.
     last: Instant,
+    /// Frames since then, for how many there are in a second.
+    counted: (u32, Instant),
     screen: Option<(Screen, Stage)>,
     cursor: PhysicalPosition<f64>,
     held: bool,
@@ -424,7 +708,10 @@ impl Screen {
     /// The client has no scaling. Where the system wants everything twice as large, the interface follows, in whole
     /// steps so that its pixels stay sharp.
     fn scale(&self) -> u32 {
-        self.window.scale_factor().round().max(1.0) as u32
+        match self.full {
+            Some(_) => 1,
+            None => self.window.scale_factor().round().max(1.0) as u32,
+        }
     }
 
     fn fit(&self, stage: &mut Stage) {
@@ -438,9 +725,11 @@ impl Viewer {
         let Some(settings) = self.settings.take() else {
             return Err(Error::other("window sudah pernah dibuka"));
         };
-        let screen = Screen::open(events, settings.size, &self.wardrobe.ramp()?)?;
+        let mut settings = settings;
+        let screen = Screen::open(events, &mut settings.options, &mut self.wardrobe)?;
         let mut stage = Stage::load(&mut self.wardrobe, &self.game, settings, &screen.renderer)?;
         screen.fit(&mut stage);
+        stage.options.modes = modes(screen.window.current_monitor()).0;
         self.last = Instant::now();
         Ok((screen, stage))
     }
@@ -449,6 +738,22 @@ impl Viewer {
         let Some((screen, stage)) = &mut self.screen else {
             return Ok(());
         };
+        let options = &stage.login.settings.options;
+        screen.renderer.outlines = options.outlines();
+        screen.renderer.shadows = match options.shadow() {
+            0 => Shadows::None,
+            1 => Shadows::Round,
+            _ => Shadows::Shape,
+        };
+        let spare = options.frame_time() - self.last.elapsed().as_secs_f32();
+        // Whole milliseconds, so that a screen that is as fast as the limit goes on at its own pace.
+        std::thread::sleep(Duration::from_millis((spare.max(0.0) * 1000.0) as u64));
+        self.counted.0 += 1;
+        let seconds = self.counted.1.elapsed().as_secs_f32();
+        if seconds >= 0.3 {
+            stage.corner.fps = self.counted.0 as f32 / seconds;
+            self.counted = (0, Instant::now());
+        }
         let now = Instant::now();
         let dt = now.duration_since(self.last).as_secs_f32().min(0.25);
         for event in self.online.events.try_iter() {
@@ -467,19 +772,40 @@ impl Viewer {
         Ok(())
     }
 
-    fn act(&mut self, events: &ActiveEventLoop, action: Option<login_ui::Action>) {
-        match action {
-            Some(login_ui::Action::Order(order)) => {
+    fn act(&mut self, events: &ActiveEventLoop, act: Option<Act>) {
+        let Some((screen, stage)) = &mut self.screen else {
+            return;
+        };
+        match act {
+            Some(Act::Order(order)) => {
                 if let Err(e) = send(&self.online, order) {
                     self.failure = Some(e);
                     events.exit();
                 }
             }
-            Some(login_ui::Action::Quit) => {
-                println!("Selesai: keluar lewat tombol Exit");
+            Some(Act::Minimise) => {
+                // macOS does not minimise a window that covers the screen. It covers it again with the focus.
+                if screen.full.is_some() {
+                    cover(&screen.window, false);
+                }
+                screen.window.set_minimized(true);
+            }
+            Some(Act::Drag) if screen.full.is_none() => {
+                // The system keeps the release of the button to itself.
+                self.held = false;
+                if let Err(e) = screen.window.drag_window() {
+                    eprintln!("Window tidak bisa digeser: {e}");
+                }
+            }
+            Some(Act::Screen) => {
+                screen.set(&stage.login.settings.options);
+                screen.fit(stage);
+            }
+            Some(Act::Quit) => {
+                println!("Selesai: ditutup dari dalam game");
                 events.exit();
             }
-            None => {}
+            Some(Act::Drag) | None => {}
         }
     }
 }
@@ -525,14 +851,22 @@ impl ApplicationHandler for Viewer {
                 println!("Selesai: window ditutup");
                 events.exit();
             }
+            WindowEvent::Focused(focused) => {
+                stage.corner.inactive = !focused;
+                if focused && screen.full.is_some() {
+                    cover(&screen.window, true);
+                }
+            }
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
-                (screen.config.width, screen.config.height) = (size.width, size.height);
-                screen
-                    .surface
-                    .configure(&screen.renderer.device, &screen.config);
+                screen.resized();
                 screen.fit(stage);
                 screen.window.request_redraw();
             }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right | MouseButton::Middle,
+                ..
+            } => stage.tip.hide(),
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
@@ -540,14 +874,17 @@ impl ApplicationHandler for Viewer {
             } => {
                 self.held = state == ElementState::Pressed;
                 let (width, height) = (screen.config.width as f32, screen.config.height as f32);
-                let (x, y) = (self.cursor.x as f32 / width, self.cursor.y as f32 / height);
+                let (x, y) = screen.pixel(self.cursor);
+                let (x, y) = (x as f32 / width, y as f32 / height);
                 let action = stage.mouse(self.held, x, y, width / height);
                 self.act(events, action);
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = position;
-                let at = [position.x, position.y].map(|n| (n / f64::from(screen.scale())) as i32);
+                let (x, y) = screen.pixel(position);
+                let at = [x, y].map(|n| (n / f64::from(screen.scale())) as i32);
                 stage.mouse_move(at[0], at[1]);
+                stage.follow();
             }
             WindowEvent::CursorLeft { .. } => stage.mouse_move(-1, -1),
             WindowEvent::MouseWheel { delta, .. } => {
@@ -558,6 +895,7 @@ impl ApplicationHandler for Viewer {
                 // One row at a time, as in the client.
                 if up != 0.0 {
                     stage.desktop().wheel(-up.signum() as isize);
+                    stage.follow();
                 }
             }
             WindowEvent::ModifiersChanged(keys) => self.modifiers = keys.state(),
@@ -578,6 +916,7 @@ pub fn run(game: &Path, own: PathBuf) -> Result<()> {
         game: game.to_owned(),
         online: online::start(),
         last: Instant::now(),
+        counted: (0, Instant::now()),
         screen: None,
         cursor: PhysicalPosition::default(),
         held: false,
@@ -602,7 +941,7 @@ mod tests {
     fn select_screen_is_drawn_and_characters_change_places() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let mut wardrobe = Wardrobe::open(Path::new("../../data")).unwrap();
-        let (_, renderer) = gpu(&instance, None, &wardrobe.ramp().unwrap()).unwrap();
+        let (_, mut renderer) = gpu(&instance, None, &mut wardrobe).unwrap();
         let target = renderer.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
@@ -652,7 +991,7 @@ mod tests {
             let part = |n: i32, all: u32| n as f32 / all as f32;
             for down in [true, false] {
                 let action = stage.mouse(down, part(x, WIDTH), part(y, HEIGHT), 4.0 / 3.0);
-                if let Some(login_ui::Action::Order(order)) = action {
+                if let Some(Act::Order(order)) = action {
                     return Some(order);
                 }
             }
@@ -682,9 +1021,16 @@ mod tests {
         picture(&mut stage);
         tell(&mut stage, Event::Failed(online::Failure::Refused(-3)));
         picture(&mut stage);
-        // White at the sides, and the two screens differ.
-        assert_eq!(logos[..4], [255; 4]);
+        // White at the sides, inside the border, and the two screens differ.
+        let inside = (WIDTH as usize * 300 + 10) * 4;
+        assert_eq!(logos[inside..inside + 4], [255; 4]);
+        assert_eq!(logos[..4], [24, 30, 47, 255]);
         assert_ne!(logos, login);
+        // The settings stay open from one screen to the next.
+        let gear = |stage: &mut Stage| click(stage, 980, 10);
+        gear(&mut stage);
+        assert!(stage.desktop().window(options_ui::WINDOW).is_some());
+        picture(&mut stage);
         tell(&mut stage, Event::LoggedIn { local: true });
         tell(&mut stage, Event::Characters(characters.to_vec()));
         wait(&mut stage, 2);
@@ -697,6 +1043,17 @@ mod tests {
         assert_eq!(slot(&stage), 2);
         wait(&mut stage, 3);
         let after = picture(&mut stage);
+        assert!(stage.desktop().window(options_ui::WINDOW).is_some());
+        // Controls, then hidden with the rest and back.
+        click(&mut stage, 42 + 88, 64 + 50);
+        stage.mouse_move(42 + 60, 64 + 95);
+        wait(&mut stage, 1);
+        picture(&mut stage);
+        click(&mut stage, 900, 10);
+        let scene = picture(&mut stage);
+        click(&mut stage, 900, 10);
+        gear(&mut stage);
+        assert!(stage.desktop().window(options_ui::WINDOW).is_none());
         // Delete, a key, and then the answer that it was wrong.
         click(&mut stage, 240, 730);
         stage.desktop().typed("1234");
@@ -707,6 +1064,13 @@ mod tests {
             .unwrap();
         picture(&mut stage);
         std::fs::remove_file(own).unwrap();
+        // The other shadows, no rims, and smooth edges.
+        renderer.set_samples(4);
+        (renderer.shadows, renderer.outlines) = (Shadows::Round, false);
+        stage.draw(&renderer, &target, 1);
+        stage.draw(&renderer, &target, 1);
+        let round = read_back(&renderer, &target);
+        pictures.extend_from_slice(&round);
         if let Some(path) = std::env::var_os("ECO_SNAPSHOT") {
             std::fs::write(path, pictures).unwrap();
         }
@@ -716,6 +1080,7 @@ mod tests {
         let changed =
             |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(a, b)| a != b).count();
         assert!(changed(&before, &after) > 10_000 && changed(&after, &asking) > 10_000);
+        assert!(changed(&after, &scene) > 50_000, "windows are hidden");
         // The name of the character that is in front, in brown on the window's yellow.
         let brown = |p: &[u8]| {
             let rows = p.chunks(WIDTH as usize * 4).skip(448).take(14);
