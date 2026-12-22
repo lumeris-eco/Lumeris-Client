@@ -223,6 +223,8 @@ const FPS_LIMIT: Place = (0, 45);
 const MIPMAP: Place = (0, 46);
 const SOUND: Place = (2, 0);
 pub const SOUND_VOLUME: Place = (2, 1);
+const MUSIC: Place = (2, 2);
+pub const MUSIC_VOLUME: Place = (2, 3);
 
 /// Rows of the first tab, and what Low, Medium and High put there.
 pub const PRESETS: [(usize, [i32; 3]); 13] = [
@@ -388,6 +390,10 @@ impl Options {
     /// Whether sound effects can start.
     pub fn sound(&self) -> bool {
         self.get(SOUND) == 0
+    }
+
+    pub fn music(&self) -> bool {
+        self.get(MUSIC) == 0
     }
 
     /// Seconds that a frame takes at least (`0xab3e50`).

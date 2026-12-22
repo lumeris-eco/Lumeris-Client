@@ -1,21 +1,28 @@
-//! Sound effects. From eco.exe: the list `0x9b68e0`, starting one `0x9a4470`, volume `0x9caec0`, the mixer DirectSound.
+//! Sound effects and music. From eco.exe: the lists `0x9b68e0` and `0x9b6500`, starting an effect `0x9a4470`, music
+//! `0x9221e0`, `0x922440` and `0x9cf4d0`, volume `0x9caec0`, the mixer DirectSound.
 //!
 //! Like the client, the game is silent without a sound device or a file, and says nothing in the window.
 
 use crate::character::need;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use eco_assets::archive::Archive;
+use eco_assets::asf::parse_asf;
 use eco_assets::table::parse_table;
 use eco_assets::wav::{Pcm, parse_wav};
+use eco_assets::wma::decode;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::slice::from_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Any button, and the cross in a title bar.
 pub const CLICK: u32 = 2010;
 pub const CLOSE: u32 = 2021;
+/// Music of the login screen (`0x75e140`) and of the character select screen (`0x672a60`).
+pub const LOGIN_MUSIC: u32 = 1000;
+pub const SELECT_MUSIC: u32 = 1150;
 
 /// How loud a volume from 0 to 1 is. DirectSound takes hundredths of a decibel.
 fn gain(volume: f32) -> f32 {
@@ -32,13 +39,219 @@ struct Voice {
     at: f64,
 }
 
+/// Seconds before a piece can be heard: the client first fills that much of its buffer (`0x9e574a`).
+const FILL: f64 = 1.0;
+
+/// A piece of music. It starts over for ever.
+struct Piece {
+    /// None is its end.
+    blocks: Receiver<Option<Pcm>>,
+    block: Pcm,
+    /// Samples taken from the block.
+    taken: usize,
+    /// Two frames, and how far it is from the first to the second.
+    frames: [[f32; 2]; 2],
+    part: f64,
+    /// Seconds until it can be heard.
+    wait: f64,
+    failed: bool,
+}
+
+impl Piece {
+    fn new(blocks: Receiver<Option<Pcm>>) -> Self {
+        Self {
+            blocks,
+            block: Pcm {
+                channels: 1,
+                rate: 1,
+                samples: Vec::new(),
+            },
+            taken: 0,
+            frames: Default::default(),
+            part: 1.0,
+            wait: FILL,
+            failed: false,
+        }
+    }
+
+    /// None at the end, and while the next block is not there yet.
+    fn next(&mut self) -> Option<[f32; 2]> {
+        while self.taken >= self.block.samples.len() {
+            match self.blocks.try_recv() {
+                Ok(Some(block)) => (self.block, self.taken) = (block, 0),
+                Ok(None) => {
+                    self.wait = FILL;
+                    return None;
+                }
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    self.failed = true;
+                    return None;
+                }
+            }
+        }
+        let frame = &self.block.samples[self.taken..];
+        self.taken += self.block.channels;
+        Some([frame[0], *frame.get(1).unwrap_or(&frame[0])])
+    }
+
+    fn mix(&mut self, out: &mut [f32], channels: usize, rate: u32, gain: f32) {
+        for frame in out.chunks_exact_mut(channels) {
+            if self.failed {
+                return;
+            }
+            if self.wait > 0.0 {
+                self.wait -= 1.0 / f64::from(rate);
+                continue;
+            }
+            // TODO: straight lines between the samples take a little of the highest tones; filter if that is heard.
+            while self.part >= 1.0 {
+                let next = self.next();
+                self.frames = [self.frames[1], next.unwrap_or_default()];
+                self.part -= 1.0;
+            }
+            let [a, b] = self.frames;
+            let part = self.part as f32;
+            add(frame, [0, 1].map(|i| (a[i] + (b[i] - a[i]) * part) * gain));
+            // Nothing has arrived yet: the rate is not known either.
+            self.part += match self.block.samples.is_empty() {
+                true => 1.0,
+                false => f64::from(self.block.rate) / f64::from(rate),
+            };
+        }
+    }
+}
+
+/// Adds left and right to one frame of the output. Other speakers stay silent.
+fn add(frame: &mut [f32], [left, right]: [f32; 2]) {
+    match frame {
+        [one] => *one += (left + right) / 2.0,
+        [a, b, ..] => {
+            *a += left;
+            *b += right;
+        }
+        [] => {}
+    }
+}
+
+/// Reads and decodes a piece on a thread of its own, which ends with the receiver.
+fn stream(path: PathBuf) -> Receiver<Option<Pcm>> {
+    let (send, blocks) = sync_channel(8);
+    std::thread::spawn(move || {
+        let asf = std::fs::read(&path).ok().and_then(|b| parse_asf(&b));
+        let Some(mut asf) = asf else {
+            return eprintln!("Musik tidak terbaca: {}", path.display());
+        };
+        // The client stops at the end of the file, while it is about this far behind with playing (`0x9cf661`).
+        asf.duration = asf.duration.saturating_sub((FILL * 1000.0) as u64);
+        loop {
+            if decode(&asf, |pcm| send.send(Some(pcm)).is_ok()).is_none() {
+                return eprintln!("Musik tidak bisa diputar: {}", path.display());
+            }
+            if send.send(None).is_err() {
+                return;
+            }
+        }
+    });
+    blocks
+}
+
+struct Fade {
+    into: bool,
+    now: f32,
+}
+
+/// What to do with the piece that plays.
+#[derive(Debug, PartialEq)]
+enum Change {
+    Nothing,
+    Stop,
+    Open(u32),
+}
+
+/// Which piece plays, and how one follows the other. `playing` is whether one can be heard.
+#[derive(Default)]
+struct Music {
+    wanted: u32,
+    pending: bool,
+    /// The pending one starts without a new fade.
+    restart: bool,
+    /// Stays when the music stops.
+    fade: Option<Fade>,
+}
+
+impl Music {
+    fn request(&mut self, id: u32, playing: bool) -> Change {
+        if self.wanted == id && playing {
+            return Change::Nothing;
+        }
+        (self.wanted, self.pending) = (id, true);
+        if !playing {
+            return Change::Stop;
+        }
+        self.fade = Some(Fade {
+            into: false,
+            now: 1.0,
+        });
+        Change::Nothing
+    }
+
+    fn switch(&mut self, on: bool) -> Change {
+        if !on {
+            return Change::Stop;
+        }
+        (self.pending, self.restart) = (true, true);
+        Change::Nothing
+    }
+
+    fn tick(&mut self, mut playing: bool, on: bool) -> Change {
+        let mut change = Change::Nothing;
+        if playing && let Some(fade) = &mut self.fade {
+            let into = fade.into;
+            fade.now += if into { 1.0 / 30.0 } else { -1.0 / 30.0 };
+            if into && fade.now >= 1.0 {
+                self.fade = None;
+            } else if !into && fade.now <= 0.0 {
+                self.fade = None;
+                (playing, change) = (false, Change::Stop);
+            }
+        }
+        if self.pending && (self.restart || !playing) {
+            change = if on {
+                Change::Open(self.wanted)
+            } else {
+                Change::Stop
+            };
+            if !self.restart {
+                self.fade = Some(Fade {
+                    into: true,
+                    now: 0.0,
+                });
+            }
+            (self.pending, self.restart) = (false, false);
+        }
+        change
+    }
+
+    fn level(&self) -> f32 {
+        self.fade.as_ref().map_or(1.0, |f| f.now)
+    }
+}
+
 #[derive(Default)]
 struct Mixer {
     voices: Vec<Voice>,
     gain: f32,
+    piece: Option<Piece>,
+    music_gain: f32,
 }
 
 impl Mixer {
+    fn playing(&self) -> bool {
+        let piece = self.piece.as_ref();
+        piece.is_some_and(|p| p.wait <= 0.0 && !p.failed)
+    }
+
     /// Fills `out`, which has `channels` samples in a frame. The same sound twice is heard twice.
     fn mix(&mut self, out: &mut [f32], channels: usize, rate: u32) {
         out.fill(0.0);
@@ -61,25 +274,28 @@ impl Mixer {
                     let next = samples.get(i + own).copied().unwrap_or(0.0);
                     (samples[i] + (next - samples[i]) * part) * self.gain
                 };
-                match frame {
-                    [one] => *one += (value(0) + value(1)) / 2.0,
-                    [left, right, ..] => {
-                        *left += value(0);
-                        *right += value(1);
-                    }
-                    [] => {}
-                }
+                add(frame, [value(0), value(1)]);
                 voice.at += step;
             }
         }
         self.voices
             .retain(|v| (v.at as usize) * v.pcm.channels < v.pcm.samples.len());
+        if let Some(piece) = &mut self.piece {
+            piece.mix(out, channels, rate, self.music_gain);
+        }
         out.iter_mut().for_each(|v| *v = v.clamp(-1.0, 1.0));
     }
 }
 
+const MUSIC_LIST: &str = "sound_bgm.csv";
+
 pub struct Sound {
     files: HashMap<u32, PathBuf>,
+    pieces: HashMap<u32, PathBuf>,
+    music: Music,
+    music_on: bool,
+    /// Sixtieths of a second that have not counted yet.
+    ticks: f32,
     /// The client reads the file each time.
     loaded: HashMap<u32, Arc<Pcm>>,
     mixer: Arc<Mutex<Mixer>>,
@@ -91,11 +307,12 @@ pub struct Sound {
     pub played: Vec<u32>,
 }
 
-/// `sound.csv`: the first row of an id counts, and the id's first digit names the file.
-fn files(data: &Path) -> std::io::Result<HashMap<u32, PathBuf>> {
+/// `sound.csv` or `sound_bgm.csv`: the first row of an id counts. An effect's first digit names the file.
+fn files(data: &Path, list: &str) -> std::io::Result<HashMap<u32, PathBuf>> {
     let mut archive = Archive::open(&data.join("xls/table"))?;
     let mut files = HashMap::new();
-    for row in parse_table(&need(from_mut(&mut archive), b"sound.csv")?) {
+    let music = list == MUSIC_LIST;
+    for row in parse_table(&need(from_mut(&mut archive), list.as_bytes())?) {
         let id = row.get(1).map_or("", |id| id.trim());
         let Ok(number) = id.parse::<u32>() else {
             continue;
@@ -105,7 +322,10 @@ fn files(data: &Path) -> std::io::Result<HashMap<u32, PathBuf>> {
             b'4' => "jin",
             _ => "se",
         };
-        let path = data.join(format!("sound/{kind}_{number:04}.wav"));
+        let path = data.join(match music {
+            true => format!("sound/bgm_{number:02}.wma"),
+            false => format!("sound/{kind}_{number:04}.wav"),
+        });
         files.entry(number).or_insert(path);
     }
     Ok(files)
@@ -113,13 +333,19 @@ fn files(data: &Path) -> std::io::Result<HashMap<u32, PathBuf>> {
 
 impl Sound {
     /// Silent until [`Self::start`].
-    pub fn load(data: &Path) -> Self {
-        let files = files(data).unwrap_or_else(|e| {
-            eprintln!("Daftar suara tidak terbaca: {e}");
-            HashMap::new()
-        });
+    pub fn load(data: &Path, music_on: bool) -> Self {
+        let list = |name| {
+            files(data, name).unwrap_or_else(|e| {
+                eprintln!("{name} tidak terbaca: {e}");
+                HashMap::new()
+            })
+        };
         Self {
-            files,
+            files: list("sound.csv"),
+            pieces: list(MUSIC_LIST),
+            music: Music::default(),
+            music_on,
+            ticks: 0.0,
             loaded: HashMap::new(),
             mixer: Arc::default(),
             stream: None,
@@ -135,7 +361,7 @@ impl Sound {
             .inspect_err(|e| eprintln!("Tanpa suara: {e}"))
             .ok();
         if self.stream.is_none() {
-            self.mixer().voices.clear();
+            *self.mixer() = Mixer::default();
         }
     }
 
@@ -168,13 +394,51 @@ impl Sound {
         lock(&self.mixer)
     }
 
-    /// `volume` goes from 0 to 100, and also counts for what is playing already.
-    pub fn update(&mut self, volume: i32) {
-        self.mixer().gain = gain(volume as f32 * 0.01);
+    /// Volumes go from 0 to 100, and also count for what is playing already.
+    pub fn update(&mut self, dt: f32, volume: i32, music_on: bool, music_volume: i32) {
+        if self.music_on != music_on {
+            self.music_on = music_on;
+            let change = self.music.switch(music_on);
+            self.change(change);
+        }
+        // The client counts frames, however fast they come; here they are those of a 60 Hz screen.
+        self.ticks += dt * 60.0;
+        while self.ticks >= 1.0 {
+            self.ticks -= 1.0;
+            let playing = self.mixer().playing();
+            let change = self.music.tick(playing, music_on);
+            self.change(change);
+        }
+        let level = self.music.level();
+        let mut mixer = self.mixer();
+        mixer.gain = gain(volume as f32 * 0.01);
+        mixer.music_gain = gain(music_volume as f32 * 0.01 * level);
+        drop(mixer);
         // TODO: tried once, so sound stays away if no device is left; try again later if players miss it.
         if self.lost.swap(false, Ordering::Relaxed) {
             self.start();
         }
+    }
+
+    /// Lets this piece follow the one that plays.
+    pub fn play_music(&mut self, id: u32) {
+        #[cfg(test)]
+        self.played.push(id);
+        let playing = self.mixer().playing();
+        let change = self.music.request(id, playing);
+        self.change(change);
+    }
+
+    fn change(&mut self, change: Change) {
+        let piece = match change {
+            Change::Nothing => return,
+            Change::Stop => None,
+            Change::Open(id) => self.pieces.get(&id).filter(|_| self.stream.is_some()),
+        };
+        let piece = piece.map(|path| Piece::new(stream(path.clone())));
+        // Until the volume is set for it.
+        let mut mixer = self.mixer();
+        (mixer.piece, mixer.music_gain) = (piece, 0.0);
     }
 
     pub fn play(&mut self, id: u32) {
@@ -256,8 +520,95 @@ mod tests {
     }
 
     #[test]
+    fn one_piece_fades_out_before_the_next() {
+        let mut m = Music::default();
+        assert_eq!(m.request(1000, false), Change::Stop);
+        assert_eq!(m.tick(false, true), Change::Open(1000));
+        // Nothing moves while the buffer fills.
+        assert_eq!((m.tick(false, true), m.level()), (Change::Nothing, 0.0));
+        (0..29).for_each(|_| assert_eq!(m.tick(true, true), Change::Nothing));
+        assert!(m.level() < 1.0);
+        m.tick(true, true);
+        assert!(m.fade.is_none());
+        assert_eq!(m.request(1000, true), Change::Nothing);
+        assert!(!m.pending);
+        m.request(1150, true);
+        (0..15).for_each(|_| assert_eq!(m.tick(true, true), Change::Nothing));
+        assert!((m.level() - 0.5).abs() < 1e-5);
+        // Another wish starts the fade again.
+        m.request(1010, true);
+        (0..29).for_each(|_| assert_eq!(m.tick(true, true), Change::Nothing));
+        assert_eq!(m.tick(true, true), Change::Open(1010));
+        assert_eq!(m.level(), 0.0);
+        // The end of a piece cuts its fade short.
+        (0..30).for_each(|_| assert_eq!(m.tick(true, true), Change::Nothing));
+        m.request(1000, true);
+        m.tick(true, true);
+        assert_eq!(m.tick(false, true), Change::Open(1000));
+    }
+
+    #[test]
+    fn switching_music_off_and_on() {
+        let mut m = Music::default();
+        // Off from the start: it is remembered, and fades in once it is on.
+        m.request(1000, false);
+        assert_eq!(m.tick(false, false), Change::Stop);
+        assert_eq!(m.switch(true), Change::Nothing);
+        assert_eq!((m.tick(false, true), m.level()), (Change::Open(1000), 0.0));
+        (0..30).for_each(|_| assert_eq!(m.tick(true, true), Change::Nothing));
+        // Later there is no fade.
+        assert_eq!(m.switch(false), Change::Stop);
+        assert_eq!(m.tick(false, false), Change::Nothing);
+        m.switch(true);
+        assert_eq!((m.tick(false, true), m.level()), (Change::Open(1000), 1.0));
+    }
+
+    #[test]
+    fn a_piece_waits_crosses_blocks_and_starts_over() {
+        let (send, blocks) = sync_channel(9);
+        let pcm = |samples: &[f32]| {
+            Some(Pcm {
+                channels: 2,
+                rate: 2,
+                samples: samples.to_vec(),
+            })
+        };
+        for _ in 0..2 {
+            send.send(pcm(&[0.2, 0.0])).unwrap();
+            send.send(pcm(&[0.4, 0.1])).unwrap();
+            send.send(None).unwrap();
+        }
+        drop(send);
+        let mut mixer = Mixer {
+            piece: Some(Piece::new(blocks)),
+            music_gain: 1.0,
+            ..Default::default()
+        };
+        let mut heard = Vec::new();
+        for _ in 0..40 {
+            let mut out = [0.0; 2];
+            mixer.mix(&mut out, 2, 4);
+            heard.push(out[0]);
+        }
+        // A second of silence, up from nothing in half steps, down again, and the same once more.
+        let once = |from: usize| -> Vec<f32> { heard[from..from + 14].to_vec() };
+        assert!(heard[..4].iter().all(|v| *v == 0.0), "{heard:?}");
+        let loud = heard.iter().filter(|v| **v > 0.35).count();
+        assert_eq!(loud, 2, "{heard:?}");
+        assert!(once(0).iter().any(|v| (v - 0.3).abs() < 1e-6), "{heard:?}");
+        assert!(!mixer.playing() && mixer.piece.as_ref().unwrap().failed);
+    }
+
+    #[test]
     fn the_list_names_the_files() {
-        let files = files(Path::new("../../data")).unwrap();
+        let music = files(Path::new("../../data"), MUSIC_LIST).unwrap();
+        assert!(
+            [LOGIN_MUSIC, SELECT_MUSIC]
+                .iter()
+                .all(|id| music[id].exists())
+        );
+        assert!(!music.contains_key(&1192));
+        let files = files(Path::new("../../data"), "sound.csv").unwrap();
         for (id, name) in [
             (CLICK, "se_2010.wav"),
             (CLOSE, "se_2021.wav"),

@@ -12,3 +12,4 @@ pub mod props;
 pub mod table;
 pub mod tex;
 pub mod wav;
+pub mod wma;

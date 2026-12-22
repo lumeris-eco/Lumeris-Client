@@ -8,7 +8,7 @@ use crate::info::Texts;
 use crate::login_ui::{self, LoginUi};
 use crate::net::invalid;
 use crate::online::{self, Dressed, Event, Online, Order};
-use crate::options::{Options, SOUND_VOLUME};
+use crate::options::{MUSIC_VOLUME, Options, SOUND_VOLUME};
 use crate::options_ui::{self, Modes, OptionsUi, Outcome};
 use crate::select::SelectScreen;
 use crate::select_ui::{Action, Pose, SelectUi};
@@ -360,6 +360,7 @@ impl Stage {
             eprintln!("server.lst: {e}");
             Vec::new()
         });
+        let sound = Sound::load(&data, settings.options.music());
         let mut login = LoginUi::new(texts.clone(), settings, servers, &painter.text);
         // `0x923357`
         login.fade.show_in(0.3);
@@ -371,7 +372,7 @@ impl Stage {
             painter,
             texts,
             art,
-            sound: Sound::load(&data),
+            sound,
             logos: Some(LOGOS_SECONDS),
             login,
             select: None,
@@ -447,6 +448,7 @@ impl Stage {
         if let Some(window) = select.ui.desktop.take(options_ui::WINDOW) {
             self.login.desktop.put_behind(window);
         }
+        self.sound.play_music(sound::LOGIN_MUSIC);
         Some(select)
     }
 
@@ -470,6 +472,7 @@ impl Stage {
         let scene = SelectScreen::load(wardrobe, &characters, ui.slot(), renderer)?;
         self.select = Some(Select { scene, ui });
         self.login.close();
+        self.sound.play_music(sound::SELECT_MUSIC);
         Ok(())
     }
 
@@ -491,12 +494,15 @@ impl Stage {
         self.update_tip(dt);
         let order = self.update_screen(dt, held);
         self.follow();
-        // Moving the slider is heard at once, and undone without OK.
+        // Moving a slider is heard at once, and undone without OK.
         let open = self.desktop().window(options_ui::WINDOW).is_some();
-        self.sound.update(match open {
-            true => self.options.shown(SOUND_VOLUME),
-            false => self.login.settings.options.get(SOUND_VOLUME),
-        });
+        let options = &self.login.settings.options;
+        let volume = |place| match open {
+            true => self.options.shown(place),
+            false => options.get(place),
+        };
+        let (effects, music) = (volume(SOUND_VOLUME), volume(MUSIC_VOLUME));
+        self.sound.update(dt, effects, options.music(), music);
         order
     }
 
@@ -560,6 +566,7 @@ impl Stage {
             fade.start(false);
             self.logos = None;
             self.login.appear();
+            self.sound.play_music(sound::LOGIN_MUSIC);
         }
         None
     }
@@ -1060,7 +1067,7 @@ mod tests {
         // The settings stay open from one screen to the next.
         let gear = |stage: &mut Stage| click(stage, 980, 10);
         // Login, and the box of the refusal is still open: only buttons make a sound.
-        assert_eq!(stage.sound.played, [sound::CLICK]);
+        assert_eq!(stage.sound.played, [sound::LOGIN_MUSIC, sound::CLICK]);
         gear(&mut stage);
         assert!(stage.desktop().window(options_ui::WINDOW).is_some());
         picture(&mut stage);
@@ -1072,6 +1079,7 @@ mod tests {
         let black = picture(&mut stage);
         wait(&mut stage, 2);
         let before = picture(&mut stage);
+        assert_eq!(stage.sound.played.last(), Some(&sound::SELECT_MUSIC));
         stage.sound.played.clear();
         click(&mut stage, 875, 300);
         assert_eq!(slot(&stage), 2);
