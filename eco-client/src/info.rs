@@ -156,7 +156,7 @@ impl Texts {
     }
 
     /// `0x65fe70`.
-    fn face(&self, face: u32) -> String {
+    pub fn face(&self, face: u32) -> String {
         let listed = self.face_types.iter().find(|r| number(r, 0) == face);
         let face = listed.map_or(face, |row| number(row, 2));
         let built_in = match face {
@@ -183,7 +183,7 @@ impl Texts {
     }
 
     /// `0x87f2e0`.
-    fn hair_color(&self, color: u32, gender: u32) -> String {
+    pub fn hair_color(&self, color: u32, gender: u32) -> String {
         let suffix = match (color, gender) {
             (70..=72, 0) => "M",
             (70..=72, _) => "F",
@@ -194,7 +194,7 @@ impl Texts {
     }
 
     /// `0x8a7950`: a map without a name has that of the area's first.
-    fn map(&self, id: u32) -> String {
+    pub fn map(&self, id: u32) -> String {
         let name = self
             .maps
             .get(&id)

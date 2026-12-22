@@ -7,9 +7,12 @@ use crate::mrb::Name;
 pub struct Attr {
     /// File name of the model.
     pub model: Name,
+    /// Number of the effect that goes with the model, 0 for none.
+    pub effect: u16,
     pub materials: Vec<Material>,
 }
 
+#[derive(Clone)]
 pub struct Material {
     /// Name of the mesh this belongs to. It may be missing from the model; the client then skips the record.
     pub node: Name,
@@ -17,6 +20,8 @@ pub struct Material {
     pub context: Name,
     /// File names, empty where unused.
     pub textures: [Name; 4],
+    /// Name of the part of the effect that moves the textures (`0x9a25e0`).
+    pub movement: Name,
     pub diffuse: [f32; 4],
     pub ambient: [f32; 4],
     pub specular: [f32; 4],
@@ -53,6 +58,7 @@ pub fn parse_attr(bytes: &[u8]) -> Option<Attr> {
                 node: text(r)?,
                 context: text(r + 4)?,
                 textures: [text(r + 8)?, text(r + 12)?, text(r + 16)?, text(r + 20)?],
+                movement: text(r + 24)?,
                 diffuse: color(56)?,
                 ambient: color(72)?,
                 specular: color(88)?,
@@ -64,6 +70,7 @@ pub fn parse_attr(bytes: &[u8]) -> Option<Attr> {
         .collect::<Option<_>>()?;
     Some(Attr {
         model: text(8)?,
+        effect: u16::from_le_bytes(*bytes.get(16..)?.first_chunk()?),
         materials,
     })
 }
@@ -72,6 +79,15 @@ pub fn parse_attr(bytes: &[u8]) -> Option<Attr> {
 mod tests {
     use super::*;
     use crate::archive::tests::open;
+
+    #[test]
+    fn water_moves() {
+        let bytes = open("mapobj/attr").read("26_funsui01.txt");
+        let fountain = parse_attr(&bytes.unwrap().unwrap()).unwrap();
+        let moving = fountain.materials.iter().map(|m| &m.movement[..]);
+        assert_eq!(fountain.effect, 9301);
+        assert!(moving.into_iter().any(|m| m == b"V-[060f]"));
+    }
 
     #[test]
     fn emil_torso_material() {

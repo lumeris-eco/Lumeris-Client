@@ -4,7 +4,8 @@
 //! 1. [`keyex`]: key exchange messages and the session key
 //! 2. [`frame`]: `[u32 BE ct_len][u32 BE pt_len][AES-128-ECB ct]`, and inside the decrypted stream
 //!    `[u16 BE len][u16 BE opcode][body]`
-//! 3. [`login`]: the packets up to the character list
+//! 3. [`login`]: the packets up to the character list, and on to the map server
+//! 4. [`map`]: the packets of the map server
 //!
 //! [`circuit`] and [`vce`] document parts of the original library that the game does not use.
 
@@ -13,6 +14,7 @@ pub mod circuit;
 pub mod frame;
 pub mod keyex;
 pub mod login;
+pub mod map;
 pub mod vce;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -4,9 +4,9 @@ pub mod material;
 pub mod pose;
 pub mod ui;
 
-use eco_assets::{attr, mrb::Mesh, tex::Texture};
+use eco_assets::{attr, ese::Fog, mrb::Mesh, tex::Texture};
 use glam::{Mat4, Vec3, Vec4};
-use material::{Context, Pass};
+use material::{Blend, Context, LIGHT, Pass};
 use wgpu::util::DeviceExt;
 
 /// Not sRGB: the client blends the stored values as they are.
@@ -16,8 +16,18 @@ pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 const SHADOW_SIZE: u32 = 512;
 /// Half the side of a round shadow, in the room's units (`0x8eaed0`).
 const ROUND_SHADOW: f32 = 32.0;
+/// Two matrices, the outline width and the fog.
+const CAMERA_SIZE: u64 = 128 + 48;
+/// Of `uv_offset` in the shader's material.
+const UV_OFFSET: u64 = 56;
+const BLENDS: [Blend; 4] = [Blend::Off, Blend::Alpha, Blend::Add, Blend::Tint];
 /// Position, normal, UV, colour, weights and bones.
 const VERTEX_SIZE: usize = 12 + 12 + 8 + 4 + 12 + 4;
+
+/// Outline width for a camera at this distance (`0x8bae10`, `0x967e50`).
+pub fn outline_width(distance: f32) -> f32 {
+    (1.0 - (distance - 600.0) * 0.000_135_135_14) * 0.003
+}
 
 /// What the characters throw on the floor, the client's `ShadowType` 0 to 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,23 +45,39 @@ pub struct Renderer {
     pub shadows: Shadows,
     /// Whether the characters have a dark rim.
     pub outlines: bool,
-    samples: u32,
     shader: wgpu::ShaderModule,
     pipeline_layout: wgpu::PipelineLayout,
-    /// See [`fill_index`].
-    fills: Vec<wgpu::RenderPipeline>,
-    outline: wgpu::RenderPipeline,
+    /// For the screen.
+    screen: Pipelines,
+    /// For pictures with one sample in a pixel.
+    plain: Pipelines,
     shadow: wgpu::RenderPipeline,
     round: wgpu::RenderPipeline,
     round_group: wgpu::BindGroup,
     shadow_map: wgpu::TextureView,
+    /// Bound where a mesh has only one picture.
+    white: wgpu::TextureView,
     camera: wgpu::Buffer,
     camera_group: wgpu::BindGroup,
+    /// Sees further, and through the fog.
+    sky_camera: wgpu::Buffer,
+    sky_camera_group: wgpu::BindGroup,
+    /// Like `camera`, but without fog.
+    clear_camera: wgpu::Buffer,
+    clear_camera_group: wgpu::BindGroup,
     /// The camera above the characters that draws `shadow_map`.
     shadow_camera: wgpu::Buffer,
     shadow_camera_group: wgpu::BindGroup,
     bones_layout: wgpu::BindGroupLayout,
     material_layout: wgpu::BindGroupLayout,
+}
+
+/// Those that draw what the player sees.
+struct Pipelines {
+    samples: u32,
+    /// See [`fill_index`].
+    fills: Vec<wgpu::RenderPipeline>,
+    outline: wgpu::RenderPipeline,
 }
 
 /// A mesh on the GPU with its material.
@@ -62,9 +88,57 @@ pub struct Drawable {
     index_count: u32,
     bones: wgpu::Buffer,
     bones_group: wgpu::BindGroup,
+    /// How many times it stands somewhere, and how many of these are see-through; those come last.
+    copies: u32,
+    faint: u32,
     context: Context,
+    uniform: wgpu::Buffer,
     fill: wgpu::BindGroup,
     outline: Option<wgpu::BindGroup>,
+}
+
+/// What a mesh looks like.
+pub struct Cover<'a> {
+    pub texture: &'a Texture,
+    /// Only for materials that mix two.
+    pub second: Option<&'a Texture>,
+    pub material: &'a attr::Material,
+    pub context: &'a Context,
+}
+
+/// How a map is seen.
+pub struct MapView {
+    pub view_projection: Mat4,
+    /// The same with a far plane behind the sky.
+    pub sky: Mat4,
+    /// For the camera above that draws the characters' shadows.
+    pub shadow: Mat4,
+    pub outline: f32,
+    pub fog: Option<Fog>,
+    /// The way the light travels.
+    pub light: Vec3,
+}
+
+/// Everything in a map, in the order it is drawn (`0x607d70`).
+#[derive(Default)]
+pub struct Layers<'a> {
+    pub sky: Vec<&'a Drawable>,
+    pub ground: Vec<&'a Drawable>,
+    pub characters: Vec<&'a Drawable>,
+    /// Those that stand on cells, and those that stand anywhere.
+    pub objects: [Vec<&'a Drawable>; 2],
+    /// Characters that are not all there.
+    pub fading: Vec<&'a Drawable>,
+    /// Parts of the ground that one can see through.
+    pub over: Vec<&'a Drawable>,
+}
+
+/// One list of a frame, with the camera that sees it.
+struct Layer<'a> {
+    camera: &'a wgpu::BindGroup,
+    drawables: Vec<&'a Drawable>,
+    /// Only the see-through copies instead of only the others.
+    faint: bool,
 }
 
 fn matrix_bytes(m: Mat4) -> impl Iterator<Item = u8> {
@@ -72,15 +146,48 @@ fn matrix_bytes(m: Mat4) -> impl Iterator<Item = u8> {
 }
 
 /// `Bone` structs of the shader. The client's normals also use the inverse transpose (`0x522670`).
-fn bone_bytes(bones: &[Mat4]) -> Vec<u8> {
-    let each = bones
-        .iter()
-        .flat_map(|b| [*b, b.inverse().transpose()].map(matrix_bytes));
+fn bone_bytes(bones: impl Iterator<Item = (Mat4, f32)>) -> Vec<u8> {
+    let each = bones.flat_map(|(bone, alpha)| {
+        let mut normal = bone.inverse().transpose();
+        normal.w_axis.w = alpha;
+        [bone, normal].map(matrix_bytes)
+    });
     each.flatten().collect()
 }
 
-fn fill_index(cull_back: bool, blend: bool, depth_write: bool) -> usize {
-    usize::from(cull_back) | usize::from(blend) << 1 | usize::from(depth_write) << 2
+/// The reverse is in [`Model::pipelines`].
+fn fill_index(pass: &Pass) -> usize {
+    usize::from(pass.cull_back)
+        | usize::from(pass.depth_write) << 1
+        | usize::from(pass.depth_test) << 2
+        | (pass.blend as usize) << 3
+}
+
+/// How a pipeline treats the depth.
+#[derive(Clone, Copy)]
+struct Depth {
+    test: bool,
+    write: bool,
+}
+
+fn blend_state(blend: Blend) -> Option<wgpu::BlendState> {
+    let onto = |dst_factor| {
+        let component = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::SrcAlpha,
+            dst_factor,
+            operation: wgpu::BlendOperation::Add,
+        };
+        Some(wgpu::BlendState {
+            color: component,
+            alpha: wgpu::BlendComponent::OVER,
+        })
+    };
+    match blend {
+        Blend::Off => None,
+        Blend::Alpha => Some(wgpu::BlendState::ALPHA_BLENDING),
+        Blend::Add => onto(wgpu::BlendFactor::One),
+        Blend::Tint => onto(wgpu::BlendFactor::Src),
+    }
 }
 
 fn layout_entry(
@@ -171,8 +278,8 @@ impl Model<'_> {
         &self,
         kind: &str,
         cull: Option<wgpu::Face>,
-        blend: bool,
-        depth_write: Option<bool>,
+        blend: Blend,
+        depth: Option<Depth>,
     ) -> wgpu::RenderPipeline {
         let &Self {
             device,
@@ -200,10 +307,13 @@ impl Model<'_> {
                     cull_mode: cull,
                     ..Default::default()
                 },
-                depth_stencil: depth_write.map(|write| wgpu::DepthStencilState {
+                depth_stencil: depth.map(|depth| wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(write),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    depth_write_enabled: Some(depth.write && depth.test),
+                    depth_compare: Some(match depth.test {
+                        true => wgpu::CompareFunction::LessEqual,
+                        false => wgpu::CompareFunction::Always,
+                    }),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -217,7 +327,7 @@ impl Model<'_> {
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: COLOR_FORMAT,
-                        blend: blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
+                        blend: blend_state(blend),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
@@ -226,15 +336,27 @@ impl Model<'_> {
             })
     }
 
-    /// Those that draw on the screen: the fills by [`fill_index`], and the outline.
-    fn screen(&self) -> (Vec<wgpu::RenderPipeline>, wgpu::RenderPipeline) {
-        let fills = (0..8).map(|i| {
+    fn pipelines(&self) -> Pipelines {
+        let fills = (0..32).map(|i| {
             let cull = Some(wgpu::Face::Back).filter(|_| i & 1 != 0);
-            self.pipeline("fill", cull, i & 2 != 0, Some(i & 4 != 0))
+            let depth = Depth {
+                test: i & 4 != 0,
+                write: i & 2 != 0,
+            };
+            self.pipeline("fill", cull, BLENDS[i >> 3], Some(depth))
         });
         // Only the far side is drawn, so just its rim shows around the model.
-        let outline = self.pipeline("outline", Some(wgpu::Face::Front), true, Some(true));
-        (fills.collect(), outline)
+        let depth = Depth {
+            test: true,
+            write: true,
+        };
+        let front = Some(wgpu::Face::Front);
+        let outline = self.pipeline("outline", front, Blend::Alpha, Some(depth));
+        Pipelines {
+            samples: self.samples,
+            fills: fills.collect(),
+            outline,
+        }
     }
 }
 
@@ -311,7 +433,7 @@ impl Renderer {
             })
         };
         let camera_layout = layout(&[
-            layout_entry(0, ShaderStages::VERTEX, buffer_type(Uniform)),
+            layout_entry(0, both, buffer_type(Uniform)),
             layout_entry(1, ShaderStages::FRAGMENT, image),
             layout_entry(2, both, image),
         ]);
@@ -325,6 +447,7 @@ impl Renderer {
             layout_entry(1, ShaderStages::FRAGMENT, image),
             layout_entry(2, ShaderStages::FRAGMENT, sampler),
             layout_entry(3, ShaderStages::FRAGMENT, sampler),
+            layout_entry(4, ShaderStages::FRAGMENT, image),
         ]);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
@@ -340,7 +463,7 @@ impl Renderer {
         let camera = |shadow_map: &wgpu::TextureView| {
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("camera"),
-                size: 128,
+                size: CAMERA_SIZE,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -363,6 +486,14 @@ impl Renderer {
         };
         let shadow_map = shadow_map(&device, &queue);
         let (main_camera, camera_group) = camera(&shadow_map);
+        let (sky_camera, sky_camera_group) = camera(&shadow_map);
+        let (clear_camera, clear_camera_group) = camera(&shadow_map);
+        let white = Texture {
+            width: 1,
+            height: 1,
+            bgra: vec![255; 4],
+        };
+        let white = upload_texture(&device, &queue, &white);
         // While the shadows are drawn their texture cannot be read; nothing reads this stand-in.
         let (shadow_camera, shadow_camera_group) = camera(&ramp);
         let spot = upload_texture(&device, &queue, spot);
@@ -373,14 +504,12 @@ impl Renderer {
             layout: &pipeline_layout,
             samples: 1,
         };
-        let (fills, outline) = model.screen();
         Self {
             shadows: Shadows::Shape,
             outlines: true,
-            samples: 1,
-            fills,
-            outline,
-            shadow: model.pipeline("shadow", Some(wgpu::Face::Back), false, None),
+            screen: model.pipelines(),
+            plain: model.pipelines(),
+            shadow: model.pipeline("shadow", Some(wgpu::Face::Back), Blend::Off, None),
             round,
             round_group,
             shader,
@@ -388,8 +517,13 @@ impl Renderer {
             shadow_map,
             device,
             queue,
+            white,
             camera: main_camera,
             camera_group,
+            sky_camera,
+            sky_camera_group,
+            clear_camera,
+            clear_camera_group,
             shadow_camera,
             shadow_camera_group,
             bones_layout,
@@ -399,15 +533,14 @@ impl Renderer {
 
     /// How many samples a pixel has. The device must support it for [`COLOR_FORMAT`] and [`DEPTH_FORMAT`].
     pub fn set_samples(&mut self, samples: u32) {
-        if samples != self.samples {
-            self.samples = samples;
+        if samples != self.screen.samples {
             let model = Model {
                 device: &self.device,
                 shader: &self.shader,
                 layout: &self.pipeline_layout,
                 samples,
             };
-            (self.fills, self.outline) = model.screen();
+            self.screen = model.pipelines();
         }
     }
 
@@ -438,15 +571,9 @@ impl Renderer {
         })
     }
 
-    /// The model is invisible until [`Self::set_bones`] places it. Lower `order`s are drawn first.
-    pub fn upload(
-        &self,
-        order: u32,
-        mesh: &Mesh,
-        texture: &Texture,
-        material: &attr::Material,
-        context: &Context,
-    ) -> Drawable {
+    /// The model is invisible until [`Self::set_bones`] or [`Self::set_copies`] places it. Lower `order`s are drawn
+    /// first. `room` is how many copies there can be; only a rigid mesh can have more than one.
+    pub fn upload(&self, order: u32, mesh: &Mesh, cover: &Cover, room: usize) -> Drawable {
         let mut vertices = Vec::with_capacity(mesh.vertices.len() * VERTEX_SIZE);
         for v in &mesh.vertices {
             for f in v.position.iter().chain(&v.normal).chain(&v.uv) {
@@ -460,7 +587,10 @@ impl Renderer {
         }
         let indices: Vec<u8> = mesh.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
         let bones = self.buffer(
-            &bone_bytes(&vec![Mat4::ZERO; mesh.palette.len().max(1)]),
+            &bone_bytes(std::iter::repeat_n(
+                (Mat4::ZERO, 1.0),
+                mesh.palette.len().max(room).max(1),
+            )),
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
         let bones_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -471,9 +601,16 @@ impl Renderer {
                 resource: bones.as_entire_binding(),
             }],
         });
-        let image = upload_texture(&self.device, &self.queue, texture);
+        let image = upload_texture(&self.device, &self.queue, cover.texture);
+        let second = cover
+            .second
+            .map(|t| upload_texture(&self.device, &self.queue, t));
+        let context = cover.context;
         let group = |pass: &Pass| {
-            let uniform = self.buffer(&pass.uniform(material), wgpu::BufferUsages::UNIFORM);
+            let uniform = self.buffer(
+                &pass.uniform(cover.material),
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            );
             let image_sampler = self.sampler(pass.clamp, pass.nearest);
             let ramp_sampler = self.sampler(true, pass.nearest_ramp);
             let entries = [
@@ -481,18 +618,21 @@ impl Renderer {
                 wgpu::BindingResource::TextureView(&image),
                 wgpu::BindingResource::Sampler(&image_sampler),
                 wgpu::BindingResource::Sampler(&ramp_sampler),
+                wgpu::BindingResource::TextureView(second.as_ref().unwrap_or(&self.white)),
             ];
             let mut binding = 0..;
             let entries = entries.map(|resource| wgpu::BindGroupEntry {
                 binding: binding.next().unwrap_or_default(),
                 resource,
             });
-            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
                 layout: &self.material_layout,
                 entries: &entries,
-            })
+            });
+            (group, uniform)
         };
+        let (fill, uniform) = group(&context.fill);
         Drawable {
             order,
             vertices: self.buffer(&vertices, wgpu::BufferUsages::VERTEX),
@@ -500,41 +640,182 @@ impl Renderer {
             index_count: mesh.indices.len() as u32,
             bones,
             bones_group,
-            fill: group(&context.fill),
-            outline: context.outline.as_ref().map(group),
+            copies: 1,
+            faint: 0,
+            uniform,
+            fill,
+            outline: context.outline.as_ref().map(|pass| group(pass).0),
             context: context.clone(),
         }
     }
 
     /// `bones` is what [`pose::Pose::palette`] gives for the same mesh.
-    pub fn set_bones(&self, drawable: &Drawable, bones: &[Mat4]) {
+    pub fn set_bones(&self, drawable: &Drawable, bones: &[Mat4], alpha: f32) {
+        let bytes = bone_bytes(bones.iter().map(|b| (*b, alpha)));
+        self.queue.write_buffer(&drawable.bones, 0, &bytes);
+    }
+
+    /// Where the copies of a rigid mesh stand, and where those that one can see through, which have this `alpha`.
+    /// Together they must not be more than there is room for.
+    pub fn set_copies(&self, drawable: &mut Drawable, solid: &[Mat4], faint: &[Mat4], alpha: f32) {
+        drawable.copies = (solid.len() + faint.len()) as u32;
+        drawable.faint = faint.len() as u32;
+        let all = solid.iter().map(|m| (*m, 1.0));
+        let bytes = bone_bytes(all.chain(faint.iter().map(|m| (*m, alpha))));
+        self.queue.write_buffer(&drawable.bones, 0, &bytes);
+    }
+
+    /// Whether a skinned mesh is drawn, and if it is see-through.
+    pub fn show(&self, drawable: &mut Drawable, visible: bool, faint: bool) {
+        drawable.copies = visible.into();
+        drawable.faint = (visible && faint).into();
+    }
+
+    /// Moves the picture of a mesh over it, for water.
+    pub fn move_picture(&self, drawable: &Drawable, offset: [f32; 2]) {
+        let bytes = offset.map(f32::to_le_bytes);
         self.queue
-            .write_buffer(&drawable.bones, 0, &bone_bytes(bones));
+            .write_buffer(&drawable.uniform, UV_OFFSET, bytes.as_flattened());
     }
 
     /// Clears `target` to black, as the client does, and draws the room, then all characters together. `shadow` is
     /// `view_projection` for the camera above, which draws the characters' shadows for the room of the next frame:
     /// the client is one frame late as well (`0x607d70`). `feet` is where the characters stand.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw<'a>(
         &self,
         target: &wgpu::Texture,
         view_projection: Mat4,
         shadow: Mat4,
+        outline: f32,
         room: &'a [Drawable],
         characters: impl Iterator<Item = &'a Drawable>,
         feet: &[Vec3],
     ) {
-        let bytes = |m: [Mat4; 2]| m.into_iter().flat_map(matrix_bytes).collect::<Vec<_>>();
-        self.queue
-            .write_buffer(&self.camera, 0, &bytes([view_projection, shadow]));
-        self.queue
-            .write_buffer(&self.shadow_camera, 0, &bytes([shadow, shadow]));
+        self.set_camera(&self.camera, view_projection, shadow, outline, None, LIGHT);
+        self.set_camera(&self.shadow_camera, shadow, shadow, 0.0, None, LIGHT);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let characters: Vec<&Drawable> = characters.collect();
+        let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+        let layers = [room.iter().collect(), characters.clone()].map(|d| self.layer(d));
+        self.draw_layers(&mut encoder, target, &self.screen, clear, layers);
+        self.draw_shadows(&mut encoder, &characters, shadow, feet);
+        self.queue.submit([encoder.finish()]);
+    }
+
+    /// A map with everything in it. Unlike in a room, the shadows are those of this frame. `feet` is where the characters
+    /// stand.
+    pub fn draw_map(&self, target: &wgpu::Texture, view: &MapView, layers: Layers, feet: &[Vec3]) {
+        let &MapView { shadow, .. } = view;
+        let camera = |buffer, seen, fog| {
+            self.set_camera(buffer, seen, shadow, view.outline, fog, view.light);
+        };
+        camera(&self.camera, view.view_projection, view.fog.as_ref());
+        camera(&self.clear_camera, view.view_projection, None);
+        camera(&self.sky_camera, view.sky, None);
+        self.set_camera(&self.shadow_camera, shadow, shadow, 0.0, None, LIGHT);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let casting = [&layers.characters[..], &layers.fading].concat();
+        self.draw_shadows(&mut encoder, &casting, shadow, feet);
+        let [placed, free] = layers.objects;
+        // The client draws what is see-through one object at a time, not mesh by mesh.
+        let faint = [&placed, &free].map(|drawables| Layer {
+            camera: &self.clear_camera_group,
+            drawables: drawables.clone(),
+            faint: true,
+        });
+        let sky = Layer {
+            camera: &self.sky_camera_group,
+            ..self.layer(layers.sky)
+        };
+        let solid = [
+            layers.ground,
+            layers.characters,
+            placed,
+            free,
+            layers.fading,
+            layers.over,
+        ];
+        let solid = solid.map(|drawables| self.layer(drawables));
+        let all = [sky].into_iter().chain(solid).chain(faint);
+        let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+        self.draw_layers(&mut encoder, target, &self.screen, clear, all);
+        self.queue.submit([encoder.finish()]);
+    }
+
+    fn layer<'a>(&'a self, drawables: Vec<&'a Drawable>) -> Layer<'a> {
+        Layer {
+            camera: &self.camera_group,
+            drawables,
+            faint: false,
+        }
+    }
+
+    /// Draws a figure over the picture that is on `target`, without a shadow.
+    pub fn draw_figure(
+        &self,
+        target: &wgpu::Texture,
+        view_projection: Mat4,
+        outline: f32,
+        figure: &[Drawable],
+    ) {
+        self.set_camera(
+            &self.camera,
+            view_projection,
+            view_projection,
+            outline,
+            None,
+            LIGHT,
+        );
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let figure = self.layer(figure.iter().collect());
+        let load = wgpu::LoadOp::Load;
+        self.draw_layers(&mut encoder, target, &self.plain, load, [figure]);
+        self.queue.submit([encoder.finish()]);
+    }
+
+    fn set_camera(
+        &self,
+        camera: &wgpu::Buffer,
+        view_projection: Mat4,
+        shadow: Mat4,
+        outline: f32,
+        fog: Option<&Fog>,
+        light: Vec3,
+    ) {
+        let matrices = [view_projection, shadow].into_iter().flat_map(matrix_bytes);
+        // `0x509da0`. Without any depth the fog is everywhere.
+        let ([slope, base], bgra) = fog.map_or(([0.0, 1.0], [0; 4]), |f| {
+            let depth = f.end - f.start;
+            let line = match depth > 0.001 {
+                true => [-1.0 / depth, f.end / depth],
+                false => [0.0; 2],
+            };
+            (line, f.bgra)
+        });
+        let [b, g, r, _] = bgra.map(|c| f32::from(c) / 255.0);
+        let rest = [outline, 0.0, slope, base, r, g, b, 1.0];
+        let rest = rest.into_iter().chain(light.extend(0.0).to_array());
+        let rest = rest.map(f32::to_le_bytes);
+        let bytes: Vec<u8> = matrices.chain(rest.flatten()).collect();
+        self.queue.write_buffer(camera, 0, &bytes);
+    }
+
+    /// One list after the other, each in the client's order.
+    fn draw_layers<'a>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::Texture,
+        pipelines: &Pipelines,
+        load: wgpu::LoadOp<wgpu::Color>,
+        layers: impl IntoIterator<Item = Layer<'a>>,
+    ) {
         let attachment = |format| {
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
                 size: target.size(),
                 mip_level_count: 1,
-                sample_count: self.samples,
+                sample_count: pipelines.samples,
                 dimension: wgpu::TextureDimension::D2,
                 texture_binding_view_dimension: None,
                 format,
@@ -545,8 +826,7 @@ impl Renderer {
         };
         let depth = attachment(DEPTH_FORMAT);
         let target = target.create_view(&Default::default());
-        let samples = (self.samples > 1).then(|| attachment(COLOR_FORMAT));
-        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let samples = (pipelines.samples > 1).then(|| attachment(COLOR_FORMAT));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -554,7 +834,7 @@ impl Renderer {
                 depth_slice: None,
                 resolve_target: samples.as_ref().map(|_| &target),
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    load,
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -570,38 +850,40 @@ impl Renderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_bind_group(0, &self.camera_group, &[]);
-        let mut room: Vec<&Drawable> = room.iter().collect();
-        let mut characters: Vec<&Drawable> = characters.collect();
-        for list in [&mut room, &mut characters] {
+        for mut layer in layers {
+            pass.set_bind_group(0, layer.camera, &[]);
+            let list = &mut layer.drawables;
+            list.retain(|d| !d.copies(layer.faint).is_empty());
             // As in `0x518900`, but that has the address of the context where this has its first place in the list,
             // and then compares the addresses of the textures.
             let contexts: Vec<&Context> = list.iter().map(|d| &d.context).collect();
             let first = |d: &Drawable| contexts.iter().position(|c| **c == d.context);
             list.sort_by_cached_key(|d| (d.order, first(d)));
-            self.draw_sorted(&mut pass, list);
+            self.draw_sorted(&mut pass, pipelines, list, layer.faint);
         }
-        drop(pass);
-        self.draw_shadows(&mut encoder, &characters, shadow, feet);
-        self.queue.submit([encoder.finish()]);
     }
 
     /// As in `0x518a50`: neighbours with the same context all get its first pass, then its second.
-    fn draw_sorted(&self, pass: &mut wgpu::RenderPass, drawables: &[&Drawable]) {
+    fn draw_sorted(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        pipelines: &Pipelines,
+        drawables: &[&Drawable],
+        faint: bool,
+    ) {
         for same in drawables.chunk_by(|a, b| a.context == b.context) {
             let fill = &same[0].context.fill;
-            let index = fill_index(fill.cull_back, fill.blend, fill.depth_write);
-            pass.set_pipeline(&self.fills[index]);
+            pass.set_pipeline(&pipelines.fills[fill_index(fill)]);
             for d in same {
-                d.draw(pass, &d.fill);
+                d.draw(pass, &d.fill, faint);
             }
             if !self.outlines {
                 continue;
             }
-            pass.set_pipeline(&self.outline);
+            pass.set_pipeline(&pipelines.outline);
             for d in same {
                 if let Some(outline) = &d.outline {
-                    d.draw(pass, outline);
+                    d.draw(pass, outline, faint);
                 }
             }
         }
@@ -662,7 +944,7 @@ impl Renderer {
                 pass.set_bind_group(0, &self.shadow_camera_group, &[]);
                 pass.set_pipeline(&self.shadow);
                 for d in characters {
-                    d.draw(&mut pass, &d.fill);
+                    d.draw(&mut pass, &d.fill, false);
                 }
             }
         }
@@ -670,11 +952,19 @@ impl Renderer {
 }
 
 impl Drawable {
-    fn draw(&self, pass: &mut wgpu::RenderPass, material: &wgpu::BindGroup) {
+    fn copies(&self, faint: bool) -> std::ops::Range<u32> {
+        let solid = self.copies - self.faint;
+        match faint {
+            true => solid..self.copies,
+            false => 0..solid,
+        }
+    }
+
+    fn draw(&self, pass: &mut wgpu::RenderPass, material: &wgpu::BindGroup, faint: bool) {
         pass.set_bind_group(1, &self.bones_group, &[]);
         pass.set_bind_group(2, material, &[]);
         pass.set_vertex_buffer(0, self.vertices.slice(..));
         pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..self.index_count, 0, 0..1);
+        pass.draw_indexed(0..self.index_count, 0, self.copies(faint));
     }
 }

@@ -86,6 +86,8 @@ fn window(title: &str, names: Vec<String>, selected: usize, full: bool) -> Windo
 fn reason(texts: &Texts, failure: Failure) -> String {
     let key = match failure {
         Failure::Connect | Failure::Lost => "CONNECTERROR_SAVER",
+        Failure::MapLost => "RECV_DISCONNECT_GAMESV_TEXT",
+        Failure::NoMapServer => return texts.get("GAME_LOGIN_NOT_FOUND_GMSV").to_owned(),
         Failure::Timeout => "LOGIN_ERR_TIMEOUT",
         Failure::Version => "LOGIN_ERR_PROTO_VERSION",
         Failure::Refused(code) => match code {

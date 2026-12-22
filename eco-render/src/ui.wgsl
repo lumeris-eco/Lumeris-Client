@@ -1,5 +1,5 @@
 @group(0) @binding(0) var image: texture_2d<f32>;
-@group(0) @binding(1) var nearest: sampler;
+@group(0) @binding(1) var filtering: sampler;
 
 struct Corner {
     @builtin(position) position: vec4f,
@@ -14,5 +14,5 @@ fn corner(@location(0) position: vec2f, @location(1) uv: vec2f, @location(2) col
 
 @fragment
 fn texel(in: Corner) -> @location(0) vec4f {
-    return textureSample(image, nearest, in.uv) * in.color;
+    return textureSample(image, filtering, in.uv) * in.color;
 }

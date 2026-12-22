@@ -5,7 +5,6 @@ use eco_protocol::DecodeError;
 use eco_protocol::aes::Aes;
 use eco_protocol::frame::{EncryptedFrame, PacketStream};
 use eco_protocol::keyex::{self, ClientKeyEx, KEYEX_START, KeyExchangeMsg};
-use eco_protocol::login::PING;
 use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::net::TcpStream;
 use std::process::Command;
@@ -27,6 +26,7 @@ pub struct Connection {
     last_received: Instant,
     /// Each connection has its own time; the client pings all of them together.
     last_ping: Instant,
+    ping: &'static [u8],
 }
 
 pub fn invalid(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
@@ -81,8 +81,8 @@ fn parse_mac(ifconfig: &str) -> Option<[u8; 6]> {
 }
 
 impl Connection {
-    /// Does the key exchange on a new connection.
-    pub fn open(mut sock: TcpStream) -> Result<Self> {
+    /// Does the key exchange on a new connection, which `ping` keeps alive.
+    pub fn open(mut sock: TcpStream, ping: &'static [u8]) -> Result<Self> {
         let start = Instant::now();
         sock.set_read_timeout(Some(POLL))?;
         sock.set_nodelay(true)?;
@@ -114,6 +114,7 @@ impl Connection {
             packets: PacketStream::default(),
             last_received: Instant::now(),
             last_ping: Instant::now(),
+            ping,
         })
     }
 
@@ -121,6 +122,11 @@ impl Connection {
     pub fn send(&mut self, packet: &[u8]) -> Result<()> {
         let bytes = EncryptedFrame::encrypt_packet(packet, &self.aes).map_err(invalid)?;
         self.sock.write_all(&bytes)
+    }
+
+    /// How long [`Self::poll`] waits for something.
+    pub fn wait(&mut self, time: Duration) -> Result<()> {
+        self.sock.set_read_timeout(Some(time))
     }
 
     /// Whether the server runs on this computer.
@@ -150,7 +156,7 @@ impl Connection {
                 return Err(Error::new(ErrorKind::TimedOut, "server tidak menjawab"));
             }
             if self.last_ping.elapsed() > PING_EVERY {
-                self.send(&PING)?;
+                self.send(self.ping)?;
                 self.last_ping = Instant::now();
             }
             if !more {

@@ -29,6 +29,13 @@ pub fn parse_strings(bytes: &[u8]) -> HashMap<String, String> {
     strings
 }
 
+/// A plain list with a word in each line, `0x9affd0`. It has no comments.
+pub fn parse_words(bytes: &[u8]) -> Vec<String> {
+    let (text, _) = SHIFT_JIS.decode_without_bom_handling(bytes);
+    let words = text.split(['\t', '\r', '\n']).filter(|w| !w.is_empty());
+    words.map(str::to_owned).collect()
+}
+
 /// `$r` is a new line and `$$` a dollar; any other pair is dropped.
 fn unescape(text: &str) -> String {
     let mut out = String::new();
@@ -67,6 +74,11 @@ mod tests {
         assert_eq!(table[0], ["1", "x, y", "", "z"]);
         assert_eq!((table.len(), table[1][2].as_str()), (2, "w"));
         assert_eq!(table[1][1], "マ");
+    }
+
+    #[test]
+    fn words() {
+        assert_eq!(parse_words(b"#a\r\n\r\n\x83\x7D\tb c"), ["#a", "マ", "b c"]);
     }
 
     #[test]

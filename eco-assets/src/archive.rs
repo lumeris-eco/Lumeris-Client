@@ -120,7 +120,7 @@ pub fn parse_name_table(bytes: &[u8]) -> Option<Vec<&[u8]>> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::{anim, attr, mrb, tex};
+    use crate::{anim, attr, ese, map, mapobj, mof, mrb, tex};
 
     // Data game asli: ../../data relatif dari eco-rs/eco-assets.
     const DATA: &str = "../../data";
@@ -205,6 +205,11 @@ pub(crate) mod tests {
                     "mrb" => mrb::parse_model(&data).is_some(),
                     "attr" => attr::parse_attr(&data).is_some(),
                     "tex" => tex::parse_texture(&data).is_some(),
+                    "map" => map::parse_map(&data).is_some(),
+                    "otl" => mapobj::parse_kinds(&data).is_some(),
+                    "mod" => mapobj::parse_objects(&data).is_some(),
+                    "mof" => mof::parse_mof(&data).is_some(),
+                    "ese" => ese::parse_ese(&data).is_some(),
                     _ => continue,
                 };
                 assert!(parsed, "{hed:?} {i}");
@@ -220,6 +225,8 @@ pub(crate) mod tests {
         });
         let counts = counts.into_inner().unwrap();
         assert_eq!((counts["mrb"], counts["anim"]), (13_294, 83_177));
+        let maps = ["map", "otl", "mod", "mof", "ese"].map(|kind| counts[kind]);
+        assert_eq!(maps, [1455, 647, 747, 533, 1158]);
     }
 
     #[test]

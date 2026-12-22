@@ -7,15 +7,15 @@ use crate::character::{Character, Wardrobe};
 use crate::look::Motions;
 use crate::net::invalid;
 use crate::select_ui::Pose;
-use eco_assets::mrb::HitBox;
 use eco_protocol::login;
-use eco_render::{Drawable, Renderer};
+use eco_render::{Drawable, Renderer, outline_width};
 use glam::camera::lh::{proj::directx, view::look_at_mat4};
 use glam::{Mat4, Quat, Vec3};
 use std::io::Result;
 
 const SLOTS: usize = 4;
 const ROOM: &str = "C_SEL_ROOM.TXT";
+const ANGLE: f32 = 45.0;
 const EYE: Vec3 = Vec3::new(0.0, 175.0, -650.0);
 /// Units per second.
 const WALK_SPEED: f32 = 200.0;
@@ -24,27 +24,43 @@ const EMPTY_MOTIONS: [&str; 2] = ["113", "135"];
 /// A character cannot be seen for this long after it is loaded: it fades in for 0.7 seconds, and this screen does not
 /// draw those that are not all there (`0x8fa2d0`, `0x8ea090`).
 const UNSEEN: f32 = 0.7 * 0.99;
+/// The camera keeps this distance to itself, though it stands nearer; the outlines depend on it (`0x8b95f0`).
+pub const DISTANCE: f32 = 2200.0;
 const DEGREES: f32 = 57.295_776;
 
-/// The camera never moves.
+/// The camera never moves. It is not aimed at anything.
 fn view() -> Mat4 {
-    // Not aimed at anything: the client takes half of a dot product for the angle.
-    let d = EYE.normalize();
-    let (sin, cos) = (d.y * 0.5).sin_cos();
-    let tilt = Quat::from_xyzw(-d.z * sin, 0.0, d.x * sin, cos).normalize();
-    Mat4::from_rotation_translation(tilt, EYE).inverse()
+    eye_view(EYE, Vec3::ZERO)
 }
 
-/// 45 degrees across, whatever the window's shape (`0x8bac80`).
-fn projection(aspect: f32) -> Mat4 {
-    let across = 45f32.to_radians();
+/// Not quite aimed at `target`: the client takes half of a dot product for the angle.
+pub fn eye_view(eye: Vec3, target: Vec3) -> Mat4 {
+    let d = (eye - target).normalize();
+    let (sin, cos) = (d.y * 0.5).sin_cos();
+    let tilt = Quat::from_xyzw(-d.z * sin, 0.0, d.x * sin, cos).normalize();
+    Mat4::from_rotation_translation(tilt, eye).inverse()
+}
+
+/// So many degrees across, whatever the window's shape (`0x8bac80`).
+pub fn projection(degrees: f32, aspect: f32) -> Mat4 {
+    let across = degrees.to_radians();
     let down = 2.0 * ((across / 2.0).tan() / aspect).atan();
     directx::perspective(down, aspect, 100.0, 5000.0)
 }
 
 /// The camera above that the shadows are seen from: the usual projection from another place (`0x8efae0`).
-fn shadow_view() -> Mat4 {
+pub fn shadow_view() -> Mat4 {
     look_at_mat4(Vec3::new(1.0, 1000.0, 0.0), Vec3::ZERO, Vec3::Y)
+}
+
+/// Where the camera looks through a place in the window; `x` and `y` go from 0 to 1, from the top left.
+pub fn ray(lens: Mat4, view: Mat4, x: f32, y: f32) -> Vec3 {
+    let ahead = Vec3::new(
+        (x * 2.0 - 1.0) / lens.x_axis.x,
+        (1.0 - y * 2.0) / lens.y_axis.y,
+        1.0,
+    );
+    view.inverse().transform_vector3(ahead.normalize())
 }
 
 /// A place to stand, with whole degrees as in the client.
@@ -67,13 +83,13 @@ impl Point {
 }
 
 /// Degrees for someone at `from` to face `to`; 0 faces -z, the camera (`0x96cec0`).
-fn facing(from: Vec3, to: Vec3) -> i32 {
+pub fn facing(from: Vec3, to: Vec3) -> i32 {
     let turn = |a: f32| if a < 0.0 { a + 6.283_185_5 } else { a };
     let d = to - from;
     (turn(4.712_389 - turn(d.z.atan2(d.x))) * DEGREES) as i32
 }
 
-fn rotation(degrees: i32) -> Quat {
+pub fn rotation(degrees: i32) -> Quat {
     Quat::from_rotation_y((degrees as f32).to_radians())
 }
 
@@ -142,23 +158,6 @@ impl Slot {
             self.position = target.position;
         }
     }
-
-    /// Whether the line from `eye` along `direction` meets one of the boxes.
-    fn hit(&self, eye: Vec3, direction: Vec3) -> bool {
-        let inside = self.root().inverse();
-        let (eye, direction) = (
-            inside.transform_point3(eye),
-            inside.transform_vector3(direction),
-        );
-        self.character.boxes.iter().any(|b| {
-            let along = |v: Vec3| Vec3::from(b.axes.map(|axis| v.dot(axis.into())));
-            let (from, way) = (along(eye - Vec3::from(b.center)), along(direction));
-            let half = Vec3::from(b.size) / 2.0;
-            let (a, b) = ((-half - from) / way, (half - from) / way);
-            let (enter, leave) = (a.min(b).max_element(), a.max(b).min_element());
-            enter >= 0.0 && enter <= leave
-        })
-    }
 }
 
 pub struct SelectScreen {
@@ -207,15 +206,7 @@ impl SelectScreen {
             } else {
                 home
             };
-            if character.boxes.is_empty() {
-                // `0x8fb1b0`; Titania float.
-                let titania = look.is_some_and(|(look, _)| look.race == 1);
-                character.boxes.push(HitBox {
-                    center: [0.0, if titania { 90.0 } else { 70.0 }, 0.0],
-                    size: [70.0, 140.0, 70.0],
-                    axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-                });
-            }
+            character.stand_in_box(look.is_some_and(|(look, _)| look.race == 1));
             *slot = Some(Slot {
                 drawables: character.upload(renderer),
                 character,
@@ -227,7 +218,7 @@ impl SelectScreen {
             });
         }
         let room_drawables = room.upload(renderer);
-        room.place(renderer, &room_drawables, Mat4::IDENTITY);
+        room.place(renderer, &room_drawables, Mat4::IDENTITY, 1.0);
         let mut screen = Self {
             room_drawables,
             slots,
@@ -261,16 +252,10 @@ impl SelectScreen {
 
     /// The nearest character under the cursor; `x` and `y` go from 0 to 1, from the top left.
     pub fn pick(&self, x: f32, y: f32, aspect: f32) -> Option<usize> {
-        let lens = projection(aspect);
-        let ahead = Vec3::new(
-            (x * 2.0 - 1.0) / lens.x_axis.x,
-            (1.0 - y * 2.0) / lens.y_axis.y,
-            1.0,
-        );
-        let direction = view().inverse().transform_vector3(ahead.normalize());
+        let direction = ray(projection(ANGLE, aspect), view(), x, y);
         let slots = self.slots.iter().enumerate();
         let hits = slots.filter_map(|(i, s)| Some((i, s.as_ref()?)));
-        let hits = hits.filter(|(_, s)| s.hit(EYE, direction));
+        let hits = hits.filter(|(_, s)| s.character.hit(s.root(), EYE, direction));
         let distance = |s: &Slot| s.position.distance(EYE);
         let nearest = hits.min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)));
         nearest.map(|(i, _)| i)
@@ -280,14 +265,15 @@ impl SelectScreen {
         let seen = self.age >= UNSEEN;
         let slots = || self.slots.iter().flatten().filter(|_| seen);
         for s in slots() {
-            s.character.place(renderer, &s.drawables, s.root());
+            s.character.place(renderer, &s.drawables, s.root(), 1.0);
         }
         let feet: Vec<Vec3> = slots().map(|s| s.position).collect();
-        let lens = projection(target.width() as f32 / target.height() as f32);
+        let lens = projection(ANGLE, target.width() as f32 / target.height() as f32);
         renderer.draw(
             target,
             lens * view(),
             lens * shadow_view(),
+            outline_width(DISTANCE),
             &self.room_drawables,
             slots().flat_map(|s| &s.drawables),
             &feet,
@@ -302,7 +288,7 @@ mod tests {
     /// Where a point is in a window of 1024x768, traced by hand from the client's matrices.
     #[test]
     fn camera_matches_the_traced_positions() {
-        let camera = projection(4.0 / 3.0) * view();
+        let camera = projection(ANGLE, 4.0 / 3.0) * view();
         for (point, x, y) in [
             (Vec3::new(0.0, -1.834_091_2, -208.835_37), 512.0, 545.7),
             (
@@ -316,7 +302,7 @@ mod tests {
             let (px, py) = ((p.x + 1.0) * 512.0, (1.0 - p.y) * 384.0);
             assert!((px - x).abs() < 0.1 && (py - y).abs() < 0.1, "{px} {py}");
         }
-        let p = (projection(4.0 / 3.0) * shadow_view())
+        let p = (projection(ANGLE, 4.0 / 3.0) * shadow_view())
             .project_point3(Vec3::new(-106.424, 0.0, 121.444));
         let (u, v) = (p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
         assert!(
@@ -349,7 +335,7 @@ mod tests {
                 walk: "121",
                 confirm: "137",
                 delete: "134",
-                keeps_weapon: false,
+                weapon: 0,
             }),
             home,
             position: home.position,
@@ -358,7 +344,8 @@ mod tests {
         };
         // The figure's own box is 86 high and 36 wide.
         let ahead = |x, y| {
-            slot.hit(
+            slot.character.hit(
+                slot.root(),
                 home.position + slot.rotation * Vec3::new(x, y, -300.0),
                 slot.rotation * Vec3::Z,
             )

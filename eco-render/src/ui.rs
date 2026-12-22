@@ -27,7 +27,8 @@ pub struct Ui {
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
+    /// Nearest texel, and smooth.
+    samplers: [wgpu::Sampler; 2],
     textures: Vec<(wgpu::TextureView, wgpu::BindGroup)>,
     quads: Vec<Quad>,
 }
@@ -85,7 +86,7 @@ impl Ui {
             cache: None,
         });
         let mut ui = Self {
-            sampler: renderer.sampler(true, true),
+            samplers: [true, false].map(|nearest| renderer.sampler(true, nearest)),
             queue: renderer.queue.clone(),
             device,
             pipeline,
@@ -103,6 +104,43 @@ impl Ui {
 
     pub fn add(&mut self, texture: &Texture) -> TextureId {
         let view = upload_texture(&self.device, &self.queue, texture);
+        self.add_view(view, false)
+    }
+
+    /// Like [`Self::add`], for a picture that is drawn in another size than its own.
+    pub fn add_smooth(&mut self, texture: &Texture) -> TextureId {
+        let view = upload_texture(&self.device, &self.queue, texture);
+        self.add_view(view, true)
+    }
+
+    /// A picture to draw on, also with a [`Renderer`], and then to draw in any size.
+    pub fn canvas(&mut self, width: u32, height: u32) -> (TextureId, wgpu::Texture) {
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("canvas"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            texture_binding_view_dimension: None,
+            format: COLOR_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let id = self.add_view(texture.create_view(&Default::default()), true);
+        (id, texture)
+    }
+
+    /// Puts another picture in the place of one from [`Self::add_smooth`].
+    pub fn replace(&mut self, id: TextureId, texture: &Texture) {
+        self.add_smooth(texture);
+        self.textures.swap_remove(id.0);
+    }
+
+    fn add_view(&mut self, view: wgpu::TextureView, smooth: bool) -> TextureId {
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.layout,
@@ -113,7 +151,7 @@ impl Ui {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    resource: wgpu::BindingResource::Sampler(&self.samplers[usize::from(smooth)]),
                 },
             ],
         });

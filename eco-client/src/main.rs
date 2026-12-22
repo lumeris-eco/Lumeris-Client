@@ -1,14 +1,21 @@
 //! ECO client: `eco-client [folder]`, where the folder is that of the original client, with `data` and `server.lst`.
 
+mod actor;
+mod camera;
 mod character;
 mod corner;
+mod create;
+mod create_ui;
+mod field;
 mod info;
+mod loading;
 mod login_ui;
 mod look;
 mod net;
 mod online;
 mod options;
 mod options_ui;
+mod scenery;
 mod select;
 mod select_ui;
 mod settings;
@@ -16,6 +23,7 @@ mod sound;
 mod text;
 mod ui;
 mod viewer;
+mod walk;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

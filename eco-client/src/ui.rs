@@ -51,9 +51,12 @@ pub enum Sheet {
     Presets,
     Screenshot,
     Icons,
+    Choices,
+    Samples,
+    Leave,
 }
 
-const SHEETS: [&str; 13] = [
+const SHEETS: [&str; 16] = [
     "winparts_00",
     "winparts_01",
     "winparts_02",
@@ -67,6 +70,9 @@ const SHEETS: [&str; 13] = [
     "winparts_15",
     "winparts_05",
     "uitype_00",
+    "winparts_35",
+    "winparts_44",
+    "winparts_04",
 ];
 
 /// A part of a sheet: left, top, width, height.
@@ -126,6 +132,10 @@ pub enum Kind {
     Picture(Sprite),
     /// Small and straight on the window, and the tip that explains it.
     Name(String, String),
+    /// One line in the middle of its place, straight on the window.
+    Caption(String),
+    /// A small one, from the left.
+    Note(String),
     /// A small text in the middle of its field, and how far it is moved to the right.
     Value(String, i32),
     /// The selected look is below the other.
@@ -155,6 +165,8 @@ pub enum Kind {
         sprite: Sprite,
         enabled: bool,
         looks: [i32; 5],
+        /// The looks are side by side instead.
+        across: bool,
     },
     Input(Input),
     /// Whether it is ticked.
@@ -222,7 +234,8 @@ pub struct Input {
     phase: f32,
     /// Width of the asterisk that stands for every letter.
     star: i32,
-    /// Widths of the ASCII letters where the text itself shows. Such a line takes no others.
+    /// Widths of the ASCII letters where the text itself shows.
+    /// TODO: any other counts as a full-width one; measure them once more than those can be typed.
     plain: Vec<i32>,
     /// Takes only ASCII letters (`0x9a5960`).
     pub ascii: bool,
@@ -257,7 +270,11 @@ impl Input {
     }
 
     fn width(&self, c: char) -> i32 {
-        self.plain.get(c as usize).copied().unwrap_or(self.star)
+        match self.plain.get(c as usize) {
+            Some(&width) => width,
+            None if self.plain.is_empty() => self.star,
+            None => LINE,
+        }
     }
 
     /// How many letters from the first in view fit in `width`.
@@ -329,6 +346,7 @@ impl Control {
                 sprite: Sprite(sheet, [u, v, w, h]),
                 enabled: true,
                 looks: [0, 1, 2, 3, 4],
+                across: false,
             },
         }
     }
@@ -346,6 +364,14 @@ impl Control {
     pub fn looks(mut self, order: [i32; 5]) -> Self {
         if let Kind::Button { looks, .. } = &mut self.kind {
             *looks = order;
+        }
+        self
+    }
+
+    /// For a button whose looks are side by side in the sheet.
+    pub fn across(mut self) -> Self {
+        if let Kind::Button { across, .. } = &mut self.kind {
+            *across = true;
         }
         self
     }
@@ -389,6 +415,8 @@ pub struct Window {
     pub hidden: bool,
     /// Shows, but takes neither clicks nor keys.
     pub disabled: bool,
+    /// The Tab key does nothing.
+    pub no_tabs: bool,
     pub controls: Vec<Control>,
     /// Index of the control that gets the keys.
     pub focus: usize,
@@ -843,6 +871,17 @@ impl Desktop {
         Some(command)
     }
 
+    /// The button that is held down, with the mouse or a key.
+    pub fn pressed(&self) -> Option<Command> {
+        let mouse = match self.capture {
+            Some(Capture::Press(id, i)) => Some((id, i)),
+            _ => None,
+        };
+        let (id, i) = mouse.or(self.key)?;
+        let window = self.windows.iter().find(|w| w.id == id)?;
+        Some((id, window.controls.get(i)?.id))
+    }
+
     /// A button counts when it is released with the mouse still on it.
     pub fn mouse_up(&mut self) -> Option<Command> {
         let (id, i) = match self.capture.take()? {
@@ -898,6 +937,9 @@ impl Desktop {
         let window = self.focused()?;
         let (id, focus) = (window.id, window.focus);
         if key == NamedKey::Tab {
+            if window.no_tabs {
+                return None;
+            }
             let count = window.controls.len();
             let step = if shift { count - 1 } else { 1 };
             let mut next = (1..=count).map(|n| (focus + n * step) % count);
@@ -1083,6 +1125,14 @@ impl Desktop {
                     let y = top + (bottom - top - LINE) / 2;
                     p.text.draw(&mut p.ui, (x, y), &line, *color, false);
                 }
+                Kind::Caption(text) => {
+                    let x = left + (right - left - p.text.width(text)) / 2;
+                    let y = top + (bottom - top - LINE) / 2;
+                    p.text.draw(&mut p.ui, (x, y), text, BROWN, false);
+                }
+                Kind::Note(text) => {
+                    p.small.draw(&mut p.ui, (left, top), text, BROWN, false);
+                }
                 Kind::Message(text) => {
                     p.text.draw(&mut p.ui, (left, top), text, BROWN, false);
                 }
@@ -1090,6 +1140,7 @@ impl Desktop {
                     sprite,
                     enabled,
                     looks,
+                    across,
                 } => {
                     let held = self.capture == Some(Capture::Press(w.id, i))
                         || self.key == Some((w.id, i));
@@ -1101,7 +1152,10 @@ impl Desktop {
                         _ => 0,
                     };
                     let Sprite(sheet, [u, v, width, height]) = *sprite;
-                    let v = v + looks[look] * height;
+                    let (u, v) = match across {
+                        true => (u + looks[look] * width, v),
+                        false => (u, v + looks[look] * height),
+                    };
                     p.sprite(Sprite(sheet, [u, v, width, height]), left, top);
                 }
                 Kind::Input(input) => {
@@ -1340,6 +1394,11 @@ impl Fade {
 
     pub fn show_in(&mut self, seconds: f32) {
         self.start(false);
+        self.seconds = seconds;
+    }
+
+    pub fn cover_in(&mut self, seconds: f32) {
+        self.start(true);
         self.seconds = seconds;
     }
 

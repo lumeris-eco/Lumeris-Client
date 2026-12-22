@@ -1,6 +1,7 @@
 //! Textures. The entries are named `.tga`/`.bmp` but hold the client's own format. Ported from the loader at
 //! `0x99d440`. Its format 3 (embedded DDS) never occurs in the game data and is not ported.
 
+#[derive(Clone)]
 pub struct Texture {
     pub width: u32,
     pub height: u32,
@@ -29,6 +30,33 @@ pub fn parse_png(bytes: &[u8]) -> Option<Texture> {
         width: info.width,
         height: info.height,
         bgra,
+    })
+}
+
+/// The pictures of the loading screen: BMP files outside the archives, 24 bits. Pure magenta is see-through.
+pub fn parse_bmp(bytes: &[u8]) -> Option<Texture> {
+    let at = |at: usize| Some(u32::from_le_bytes(*bytes.get(at..)?.first_chunk()?));
+    let (start, width, height) = (at(10)? as usize, at(18)?, at(22)?);
+    // Planes and bits in a pixel, and no compression.
+    if !bytes.starts_with(b"BM") || at(26)? != 24 << 16 | 1 || at(30)? != 0 || width == 0 {
+        return None;
+    }
+    let row = usize::try_from(width).ok()?.checked_mul(3)?;
+    let stride = row.checked_next_multiple_of(4)?;
+    let size = stride.checked_mul(usize::try_from(height).ok()?)?;
+    let rows = bytes.get(start..)?.get(..size)?;
+    // The last row comes first.
+    let pixels = rows
+        .rchunks_exact(stride)
+        .flat_map(|r| r[..row].chunks_exact(3));
+    let bgra = pixels.flat_map(|p| match p {
+        [255, 0, 255] => [0; 4],
+        p => [p[0], p[1], p[2], 255],
+    });
+    Some(Texture {
+        width,
+        height,
+        bgra: bgra.collect(),
     })
 }
 

@@ -1,16 +1,15 @@
 //! What a `.CT` file and an attr material mean for drawing. Supported are files whose vertex shader is one of the
-//! client's four toon shaders, or the one for rooms and maps.
+//! client's four toon shaders, or one of the four for rooms, maps and the objects on them.
 
 use eco_assets::attr;
 use eco_assets::props::parse_props;
+use glam::Vec3;
 
-/// The client's one light, `0x8bc110`: direction it travels (map id 0, which the character screens use), colour, and
-/// the ambient render state 0xff4c4c4c.
-const LIGHT_DIRECTION: [f32; 3] = [0.408_248, -0.408_248, 0.816_497];
+/// The client's one light, `0x8bc110`: the way it travels unless a map has its own, colour, and the ambient render
+/// state 0xff4c4c4c.
+pub const LIGHT: Vec3 = Vec3::new(0.408_248, -0.408_248, 0.816_497);
 const LIGHT_DIFFUSE: f32 = 0.65;
 const AMBIENT: f32 = 76.0 / 255.0;
-/// Outline width: `thickness * 0.003` (`0x967e50`), with the thickness of the character screens' camera distance.
-const OUTLINE: f32 = 0.783_784 * 0.003;
 
 /// Colour source of the second texture stage.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -20,20 +19,43 @@ pub(crate) enum Shade {
     White,
 }
 
+/// How a pixel goes over what is there.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Blend {
+    Off,
+    Alpha,
+    /// Adds light.
+    Add,
+    /// Adds what is there, tinted.
+    Tint,
+}
+
+/// A second picture that shows where the vertices are opaque.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Mix {
+    Off,
+    Colored,
+    /// Without the vertex colour.
+    Plain,
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) struct Pass {
     /// 1000 rigid, 1001 skinned; 1004 and 1005 are the same two with vertex colour. 1002 is rigid with vertex colour
-    /// and without light.
+    /// and without light; 1003 is the same for objects, which can fade, and 3 is that for skinned ones. 1007 is 1003 for two
+    /// pictures, of which the object keeps its own opacity.
     shader: u32,
     /// None when every pixel passes.
     alpha_ref: Option<u8>,
     pub cull_back: bool,
-    pub blend: bool,
+    pub blend: Blend,
+    pub depth_test: bool,
     pub depth_write: bool,
     lighting: bool,
     /// The first stage doubles the brightness.
     double: bool,
     shade: Shade,
+    mix: Mix,
     /// Characters cast their shadow on it.
     shadowed: bool,
     pub clamp: bool,
@@ -49,6 +71,13 @@ pub struct Context {
     pub(crate) outline: Option<Pass>,
 }
 
+impl Context {
+    /// Needs a second picture.
+    pub fn mixes(&self) -> bool {
+        self.fill.mix != Mix::Off
+    }
+}
+
 /// None if the file needs another shader.
 pub fn parse_context(bytes: &[u8]) -> Option<Context> {
     let sections = parse_props(bytes);
@@ -56,22 +85,27 @@ pub fn parse_context(bytes: &[u8]) -> Option<Context> {
         let s = sections.iter().find(|s| s.name == name)?;
         let is = |key, value| s.get(key) == Some(value);
         let shader = s.get("VertexShader")?.parse().ok()?;
-        if !is("VSEnable", "1") || !matches!(shader, 1000..=1002 | 1004 | 1005) {
+        if !is("VSEnable", "1") || !matches!(shader, 3 | 1000..=1005 | 1007) {
             return None;
         }
         let tested = is("RS_AlphaTestEnable", "1") && is("RS_AlphaFunc", "GREATER");
-        // Maps also have other ways to blend and to mix two textures, which are not there yet.
-        let known = match shader {
-            1002 => {
-                is("RS_ZEnable", "1")
-                    && (is("RS_AlphaBlendEnable", "0")
-                        || is("RS_SrcBlend", "SRCALPHA") && is("RS_DestBlend", "INVSRCALPHA"))
-                    && (is("TSS0_ColorOp", "MODULATE") || is("TSS0_ColorOp", "MODULATE2X"))
-                    && (is("TSS1_ColorOp", "DISABLE") || is("TSS1_ColorArg1", "CURRENT"))
-            }
-            _ => true,
+        let blend = match (s.get("RS_AlphaBlendEnable")?, s.get("RS_DestBlend")?) {
+            ("1", "ONE") => Blend::Add,
+            ("1", "SRCCOLOR") => Blend::Tint,
+            ("1", _) => Blend::Alpha,
+            _ => Blend::Off,
         };
-        if !known {
+        let map = matches!(shader, 3 | 1002 | 1003 | 1007);
+        let mix = match s.get("TSS1_ColorOp")? {
+            "BLENDDIFFUSEALPHA" if map && is("TSS2_ColorArg1", "DIFFUSE") => Mix::Colored,
+            "BLENDDIFFUSEALPHA" if map => Mix::Plain,
+            _ => Mix::Off,
+        };
+        // Clouds and some effects use the same shaders for more than this, which is not there yet.
+        let plain = s.get("TSS0_ColorOp")?.starts_with("MODULATE")
+            && !is("TSS0_ColorArg1", "CURRENT")
+            && (is("TSS1_ColorOp", "DISABLE") || is("TSS1_ColorArg1", "CURRENT"));
+        if map && (mix == Mix::Off && !plain || shader != 1002 && !is("RS_Lighting", "0")) {
             return None;
         }
         Some(Pass {
@@ -81,21 +115,25 @@ pub fn parse_context(bytes: &[u8]) -> Option<Context> {
                 false => None,
             },
             cull_back: is("RS_CullMode", "CCW"),
-            blend: is("RS_AlphaBlendEnable", "1"),
+            blend,
+            depth_test: !is("RS_ZEnable", "0"),
             depth_write: is("RS_ZWriteEnable", "1"),
             lighting: is("RS_Lighting", "1"),
             double: is("TSS0_ColorOp", "MODULATE2X"),
             shade: match s.get("TSS1_ColorOp")? {
                 "DISABLE" => Shade::Off,
+                _ if map => Shade::Off,
                 _ if is("TSS1_ColorArg1", "CURRENT") => Shade::Off,
                 _ if is("TSS1_ColorArg1", "TFACTOR") => Shade::White,
                 _ => Shade::Ramp,
             },
-            shadowed: is("TSS3_ColorOp", "MODULATE"),
+            mix,
+            // The sky has this stage too, but no shadow in it.
+            shadowed: is("TSS3_ColorOp", "MODULATE") && !is("RS_ZEnable", "0"),
             clamp: is("TSS0_AddressU", "CLAMP"),
             nearest: is("TSS0_MagFilter", "POINT"),
             // The room shader has the character shadow there, always smooth (`0x967410`).
-            nearest_ramp: shader != 1002 && is("TSS1_MagFilter", "POINT"),
+            nearest_ramp: !map && is("TSS1_MagFilter", "POINT"),
         })
     };
     Some(Context {
@@ -107,16 +145,16 @@ pub fn parse_context(bytes: &[u8]) -> Option<Context> {
 impl Pass {
     /// The `Material` uniform of `model.wgsl`. Constants c12, c13 and c15 as in `0x509a90`.
     pub(crate) fn uniform(&self, m: &attr::Material) -> Vec<u8> {
-        let (direction, ambient, light) = match self.lighting {
-            true => (LIGHT_DIRECTION, AMBIENT, LIGHT_DIFFUSE),
-            false => ([0.0; 3], 1.0, 1.0),
+        let (ambient, light) = match self.lighting {
+            true => (AMBIENT, LIGHT_DIFFUSE),
+            false => (1.0, 1.0),
         };
-        // The ambient part is clamped by itself first. Model alpha is 1 until something fades.
+        // The ambient part is clamped by itself first.
         let color: [f32; 3] = std::array::from_fn(|i| {
             let ambient = (ambient * m.ambient[i] + m.emissive[i]).clamp(0.0, 1.0);
-            // The room shader has no diffuse part.
+            // Without light the shaders for maps have no diffuse part.
             match self.shader {
-                1002 => ambient,
+                3 | 1002 | 1003 | 1007 => ambient,
                 _ => ambient + light * m.diffuse[i],
             }
         });
@@ -125,19 +163,23 @@ impl Pass {
             Shade::Ramp => 1,
             Shade::White => 2,
         };
-        let floats = direction
+        let floats = [f32::from(self.lighting), 0.0, 0.0, 0.0]
             .into_iter()
-            .chain([OUTLINE])
             .chain(color)
             .chain([self.alpha_ref.map_or(-1.0, f32::from)]);
         let words = [
             shade,
-            (self.shader >= 1002) as u32,
-            self.shader.is_multiple_of(2) as u32,
+            !matches!(self.shader, 1000 | 1001) as u32,
+            matches!(self.shader, 1000 | 1002 | 1003 | 1004 | 1007) as u32,
             self.double as u32,
             self.shadowed as u32,
+            self.mix as u32,
+            // How far the picture has moved, see `UV_OFFSET`.
             0,
             0,
+            (self.shader != 1002) as u32,
+            (self.shader == 1005) as u32,
+            (self.shader == 1007) as u32,
             0,
         ];
         floats
@@ -177,17 +219,21 @@ mod tests {
         let floor = context("MAP_COLOR_DEF.CT").unwrap();
         let pass = floor.fill;
         assert!(pass.shadowed && pass.cull_back && pass.depth_write && pass.clamp);
-        assert!(!pass.blend && !pass.double && pass.shade == Shade::Off);
+        assert!(pass.blend == Blend::Off && !pass.double && pass.shade == Shade::Off);
         assert!(floor.outline.is_none() && pass.alpha_ref.is_none());
-        assert!(context("map_color_mix.ct").is_none() && context("map_color_g.ct").is_none());
+        let mixed = context("map_color_mix.ct").unwrap().fill;
+        assert!(mixed.mix == Mix::Colored && mixed.shade == Shade::Off && mixed.shadowed);
+        assert_eq!(context("map_color_g.ct").unwrap().fill.blend, Blend::Tint);
+        assert!(context("map_color_vert_al.ct").is_none());
         let furniture = context("MAP_COLOR_DEF_NOSHADOW.CT").unwrap();
         assert!(!furniture.fill.shadowed);
         let shadow = context("MAP_COLOR_SH.CT").unwrap().fill;
-        assert!(shadow.blend && !shadow.depth_write && shadow.alpha_ref == Some(1));
+        assert!(shadow.blend == Blend::Alpha && !shadow.depth_write && shadow.alpha_ref == Some(1));
         // Ambient 1 and diffuse 0.5 make 1: the diffuse part does not count.
         let material = attr::Material {
             node: vec![],
             context: vec![],
+            movement: vec![],
             textures: Default::default(),
             diffuse: [0.5, 0.5, 0.5, 1.0],
             ambient: [1.0, 1.0, 1.0, 0.0],
@@ -201,12 +247,28 @@ mod tests {
     }
 
     #[test]
+    fn contexts_of_objects_and_the_sky() {
+        let mut ct = Archive::open(Path::new("../../data/mapobj/ct")).unwrap();
+        let mut context = |name: &str| parse_context(&ct.read(name).unwrap().unwrap()).unwrap();
+        let grass = context("mapobj_color_arRef1.ct").fill;
+        assert!(grass.shader == 1003 && !grass.cull_back && !grass.shadowed && !grass.clamp);
+        assert_eq!(context("mapobj_color_move.ct").fill.shader, 3);
+        let wall = context("mapobj_color_mix_noshadow_noalpha.ct").fill;
+        assert!(wall.shader == 1007 && wall.mix == Mix::Colored && !wall.shadowed);
+        let mut ct = Archive::open(Path::new("../../data/other/ct")).unwrap();
+        let bytes = ct.read("other_color_sky.ct").unwrap().unwrap();
+        let sky = parse_context(&bytes).unwrap().fill;
+        assert!(!sky.depth_test && !sky.depth_write && !sky.shadowed);
+    }
+
+    #[test]
     fn light_matches_the_traced_constants() {
         let mut ct = Archive::open(Path::new("../../data/chara/ct")).unwrap();
         let context = parse_context(&ct.read(b"BLEND_TOON.CT").unwrap().unwrap()).unwrap();
         let material = attr::Material {
             node: vec![],
             context: vec![],
+            movement: vec![],
             textures: Default::default(),
             diffuse: [0.5, 0.5, 0.5, 1.0],
             ambient: [0.25, 0.25, 0.25, 0.0],
@@ -216,7 +278,7 @@ mod tests {
             visible: true,
         };
         let bytes = context.fill.uniform(&material);
-        assert_eq!(bytes.len(), 64);
+        assert_eq!(bytes.len(), 80);
         let red = f32::from_le_bytes(*bytes[16..].first_chunk().unwrap());
         assert!((red - 0.399_509_8).abs() < 1e-6);
     }

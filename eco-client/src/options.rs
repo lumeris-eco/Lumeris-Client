@@ -4,6 +4,8 @@
 //! writing it `0x8861c0`, setting a row `0x7f42a0`, the presets `0x7f2730`. A row holds the number of the text that shows,
 //! which is not always the number in the file.
 
+use crate::field::Ranges;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// A heading or an empty line.
@@ -214,6 +216,9 @@ pub const RESOLUTION: Place = (0, 2);
 const INACTIVE_ALPHA: Place = (0, 3);
 const ACTIVE_ALPHA: Place = (0, 4);
 const SHADOW: Place = (0, 5);
+const SHADOW_RANGE: Place = (0, 6);
+const OBJECT_RANGE: Place = (0, 7);
+const CHARACTER_RANGE: Place = (0, 8);
 const OUTLINE: Place = (0, 11);
 const ANTI_ALIAS: Place = (0, 12);
 const BUBBLE: Place = (0, 17);
@@ -221,6 +226,7 @@ const BUBBLE_TIME: Place = (0, 18);
 const TIPS: Place = (0, 19);
 const FPS_LIMIT: Place = (0, 45);
 const MIPMAP: Place = (0, 46);
+const LOADING_MODEL: Place = (0, 58);
 const SOUND: Place = (2, 0);
 pub const SOUND_VOLUME: Place = (2, 1);
 const MUSIC: Place = (2, 2);
@@ -374,6 +380,15 @@ impl Options {
         self.get(SHADOW)
     }
 
+    /// How far things are seen in a map.
+    pub fn ranges(&self) -> Ranges {
+        Ranges {
+            objects: self.get(OBJECT_RANGE) as f32 * 100.0,
+            characters: self.get(CHARACTER_RANGE),
+            shadows: self.get(SHADOW_RANGE),
+        }
+    }
+
     pub fn outlines(&self) -> bool {
         self.get(OUTLINE) == 0
     }
@@ -385,6 +400,11 @@ impl Options {
 
     pub fn tips(&self) -> bool {
         self.get(TIPS) == 0
+    }
+
+    /// Whether the loading screen has a figure (`0x757905`).
+    pub fn loading_model(&self) -> bool {
+        self.get(LOADING_MODEL) != 1
     }
 
     /// Whether sound effects can start.
@@ -409,6 +429,11 @@ mod tests {
 
     #[test]
     fn defaults_are_those_of_the_client() {
+        let name = |(tab, row): Place| TABS[tab][row].key.as_ref().unwrap().name;
+        assert_eq!(
+            [LOADING_MODEL, OUTLINE].map(name),
+            ["LoadingModel", "OutlineType"]
+        );
         let rows = TABS.map(<[Row]>::len);
         assert_eq!(rows, [61, 31, 6, 10]);
         // Without a file, and with one that says nothing.

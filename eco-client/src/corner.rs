@@ -67,6 +67,11 @@ impl Corner {
         }
     }
 
+    /// Lets go of the button without using it.
+    pub fn release(&mut self) {
+        self.held = None;
+    }
+
     /// Whether a button is held down.
     pub fn holds(&self) -> bool {
         self.held.is_some()

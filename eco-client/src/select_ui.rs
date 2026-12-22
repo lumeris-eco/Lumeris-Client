@@ -44,8 +44,12 @@ pub enum Pose {
 pub enum Action {
     /// Ask the server to delete the character in this slot.
     Delete(usize, String),
+    /// Make a new character for this slot.
+    Create(usize),
     /// Back to the login screen.
     Leave,
+    /// Enter the game with the character in this slot. The screen is black.
+    Play(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +59,10 @@ enum State {
     Confirming,
     /// The screen goes black before the game.
     Entering,
+    /// A new character is wanted.
+    Creating,
+    /// Until the game or the creation screen has taken over and is done.
+    Playing,
     /// The screen goes black before the deletion is sent.
     Deleting,
     /// Until the server sends the characters again. The client has no time limit here either.
@@ -182,7 +190,35 @@ impl SelectUi {
         ui.desktop.open(select_window(title));
         ui.select(0);
         ui.fade.start(false);
+        ui.create_first();
         ui
+    }
+
+    /// Without any character there is nothing to select (`0x671300`).
+    fn create_first(&mut self) {
+        if self.nobody() {
+            self.select(0);
+            self.create();
+        }
+    }
+
+    fn nobody(&self) -> bool {
+        self.slots.iter().all(Option::is_none)
+    }
+
+    fn create(&mut self) {
+        self.state = State::Creating;
+        self.desktop.hide(SELECT);
+    }
+
+    /// Back from the creation screen without a new character. Without any at all there is only the way out.
+    pub fn uncreated(&mut self) {
+        if self.nobody() {
+            self.fade.start(true);
+            self.leave = true;
+        } else {
+            self.back();
+        }
     }
 
     pub fn slot(&self) -> usize {
@@ -192,7 +228,7 @@ impl SelectUi {
     pub fn pose(&mut self) -> Pose {
         match self.state {
             State::Confirming => Pose::Confirm,
-            State::Entering => Pose::Stand,
+            State::Entering | State::Creating | State::Playing => Pose::Stand,
             State::Deleting | State::Waiting => Pose::Delete,
             State::Idle if self.desktop.window(DELETE_KEY).is_some() => Pose::Delete,
             State::Idle => Pose::Free,
@@ -273,11 +309,12 @@ impl SelectUi {
         self.select(self.slot);
         if self.state == State::Waiting {
             self.back();
+            self.create_first();
         }
     }
 
     /// The window again, and out of the black.
-    fn back(&mut self) {
+    pub fn back(&mut self) {
         self.state = State::Idle;
         self.desktop.show(SELECT);
         self.fade.start(false);
@@ -293,7 +330,7 @@ impl SelectUi {
                 self.state = State::Confirming;
                 self.desktop.hide(SELECT);
             }
-            (SELECT, OK | CREATE) => self.message("Layar buat karakter belum ada.", text),
+            (SELECT, OK | CREATE) => self.create(),
             (SELECT, DELETE) if !self.can_delete => {
                 self.message("Hapus karakter dimatikan untuk server ini.", text);
             }
@@ -317,7 +354,7 @@ impl SelectUi {
     }
 
     /// `confirmed`: the motion of [`Pose::Confirm`] is over. `held`: the left mouse button is down.
-    pub fn update(&mut self, dt: f32, confirmed: bool, held: bool, text: &Text) -> Option<Action> {
+    pub fn update(&mut self, dt: f32, confirmed: bool, held: bool) -> Option<Action> {
         self.desktop.update(dt);
         self.fade.update(dt);
         if self.leave && !self.fade.running() {
@@ -328,10 +365,13 @@ impl SelectUi {
                 self.state = State::Entering;
                 self.fade.start(true);
             }
+            State::Creating if self.nobody() || !self.fade.running() => {
+                self.state = State::Playing;
+                return Some(Action::Create(self.slot));
+            }
             State::Entering if !self.fade.running() => {
-                // The client asks the server for the character's map here.
-                self.back();
-                self.message("Masuk ke map belum ada di client ini.", text);
+                self.state = State::Playing;
+                return Some(Action::Play(self.slot));
             }
             State::Deleting if !self.fade.running() => {
                 self.state = State::Waiting;
@@ -383,8 +423,8 @@ mod tests {
     }
 
     /// The next thing the screen asks for within ten seconds.
-    fn wait(ui: &mut SelectUi, text: &Text) -> Option<Action> {
-        (0..100).find_map(|_| ui.update(0.1, true, false, text))
+    fn wait(ui: &mut SelectUi) -> Option<Action> {
+        (0..100).find_map(|_| ui.update(0.1, true, false))
     }
 
     fn enabled(ui: &mut SelectUi, id: u16) -> bool {
@@ -418,8 +458,8 @@ mod tests {
         ui.desktop.key_down(NamedKey::Backspace, false);
         let enter = ui.desktop.key_down(NamedKey::Enter, false);
         ui.command(enter.unwrap(), &text);
-        assert_eq!(wait(&mut ui, &text), Some(Action::Delete(2, "1234".into())));
-        assert_eq!(wait(&mut ui, &text), None);
+        assert_eq!(wait(&mut ui), Some(Action::Delete(2, "1234".into())));
+        assert_eq!(wait(&mut ui), None);
         ui.delete_result(-100, &text);
         ui.refresh(&[&named(0), &named(2)]);
         assert_eq!(ui.pose(), Pose::Free);
@@ -432,24 +472,41 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_slot_leads_to_a_new_character() {
+        let (mut ui, text) = screen(true);
+        assert_eq!(wait(&mut ui), None);
+        ui.select(1);
+        press(&mut ui, &text, 180, 730);
+        assert_eq!(wait(&mut ui), Some(Action::Create(1)));
+        ui.uncreated();
+        assert_eq!((ui.pose(), wait(&mut ui)), (Pose::Free, None));
+        // The last one is deleted: at once to a new one, and from there only out.
+        ui.state = State::Waiting;
+        ui.refresh(&[]);
+        assert_eq!(ui.update(0.0, false, false), Some(Action::Create(0)));
+        ui.uncreated();
+        assert_eq!(wait(&mut ui), Some(Action::Leave));
+    }
+
+    #[test]
     fn deleting_can_be_cancelled_or_be_off() {
         let (mut ui, text) = screen(true);
         press(&mut ui, &text, 240, 730);
         press(&mut ui, &text, 550, 400);
         assert_eq!(ui.pose(), Pose::Free);
-        assert_eq!(wait(&mut ui, &text), None);
+        assert_eq!(wait(&mut ui), None);
         let (mut ui, text) = screen(false);
         press(&mut ui, &text, 240, 730);
         assert!(ui.desktop.window(DELETE_KEY).is_none());
         assert!(ui.desktop.window(MESSAGE).is_some());
-        assert_eq!(wait(&mut ui, &text), None);
+        assert_eq!(wait(&mut ui), None);
     }
 
     #[test]
     fn cancel_leaves() {
         let (mut ui, text) = screen(true);
         press(&mut ui, &text, 120, 730);
-        assert_eq!(wait(&mut ui, &text), Some(Action::Leave));
+        assert_eq!(wait(&mut ui), Some(Action::Leave));
     }
 
     #[test]
@@ -457,12 +514,13 @@ mod tests {
         let (mut ui, text) = screen(true);
         press(&mut ui, &text, 40, 730);
         assert_eq!(ui.pose(), Pose::Confirm);
-        ui.update(0.1, false, false, &text);
+        ui.update(0.1, false, false);
         assert_eq!(ui.pose(), Pose::Confirm);
-        ui.update(0.1, true, false, &text);
+        ui.update(0.1, true, false);
         assert_eq!(ui.pose(), Pose::Stand);
-        assert_eq!(wait(&mut ui, &text), None);
+        assert_eq!(wait(&mut ui), Some(Action::Play(0)));
+        assert_eq!(ui.pose(), Pose::Stand);
+        ui.back();
         assert_eq!(ui.pose(), Pose::Free);
-        assert!(ui.desktop.window(MESSAGE).is_some());
     }
 }

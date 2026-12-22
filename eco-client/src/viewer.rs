@@ -2,22 +2,29 @@
 //!
 //! From eco.exe: the window `0x552010`, slowing down `0x608cb0`, logos `0x75da20`, `0x75d8b0` and `0x75d730`, login pictures `0x75df60`, white behind both `0x54de00`.
 
+use crate::actor::Loader;
 use crate::character::{Wardrobe, need};
 use crate::corner::{Button, Corner, Hit};
+use crate::create::CreateScreen;
+use crate::create_ui::{self, CreateUi, Lists};
+use crate::field::{self, Field};
 use crate::info::Texts;
+use crate::loading::Loading;
 use crate::login_ui::{self, LoginUi};
+use crate::look::Tables;
 use crate::net::invalid;
-use crate::online::{self, Dressed, Event, Online, Order};
+use crate::online::{self, Dressed, Event, Failure, Online, Order};
 use crate::options::{MUSIC_VOLUME, Options, SOUND_VOLUME};
 use crate::options_ui::{self, Modes, OptionsUi, Outcome};
 use crate::select::SelectScreen;
 use crate::select_ui::{Action, Pose, SelectUi};
 use crate::settings::{self, Settings};
 use crate::sound::{self, Sound};
-use crate::ui::{Command, Desktop, Painter, Tip};
+use crate::ui::{self, Command, Desktop, Fade, Painter, Tip};
 use eco_assets::archive::Archive;
 use eco_assets::tex::parse_texture;
 use eco_protocol::login;
+use eco_protocol::map::{Me, News};
 use eco_render::ui::TextureId;
 use eco_render::{COLOR_FORMAT, DEPTH_FORMAT, Renderer, Shadows};
 use std::io::{Error, Result};
@@ -271,6 +278,8 @@ impl Screen {
 
 /// How often a hidden window checks whether it can be seen again.
 const HIDDEN_RETRY: Duration = Duration::from_millis(100);
+/// How far a touchpad moves for one notch of a wheel. A guess: the original has no touchpads.
+const PIXELS_PER_NOTCH: f32 = 40.0;
 
 const WHITE: u32 = 0xFFFF_FFFF;
 /// The client counts 90 frames, however fast they come; here they are the frames of a 60 Hz screen.
@@ -303,6 +312,37 @@ fn art_places(width: i32, height: i32) -> [(i32, i32); 6] {
 struct Select {
     scene: SelectScreen,
     ui: SelectUi,
+    /// In front of it while a new character is made.
+    create: Option<Create>,
+}
+
+/// The character creation screen.
+struct Create {
+    scene: CreateScreen,
+    ui: CreateUi,
+    /// Which way the wheel went since the last frame: one step in each, as in the client.
+    wheel: f32,
+    /// Where the mouse was when the figure was last turned with it.
+    drag: Option<i32>,
+}
+
+/// The windows that can be used now.
+fn front<'a>(
+    field: &'a mut Option<Field>,
+    select: &'a mut Option<Select>,
+    login: &'a mut Desktop,
+) -> &'a mut Desktop {
+    if let Some(field) = field {
+        return &mut field.desktop;
+    }
+    match select {
+        Some(Select {
+            create: Some(create),
+            ..
+        }) => &mut create.ui.desktop,
+        Some(select) => &mut select.ui.desktop,
+        None => login,
+    }
 }
 
 /// What the program has to do after a click or a key.
@@ -323,6 +363,7 @@ struct Stage {
     tip: Tip,
     painter: Painter,
     texts: Rc<Texts>,
+    lists: Rc<Lists>,
     art: Vec<(TextureId, (i32, i32))>,
     strip: TextureId,
     sound: Sound,
@@ -331,6 +372,21 @@ struct Stage {
     login: LoginUi,
     /// In front of the login screen while it is there.
     select: Option<Select>,
+    /// The map, instead of the characters.
+    field: Option<Field>,
+    /// What loads maps and those in them, while no map uses it.
+    loader: Option<Loader>,
+    tables: Rc<Tables>,
+    /// For the map server.
+    orders: Vec<Order>,
+    shift: bool,
+    loading: Loading,
+    /// The loading screen is in front of everything but the box in the corner.
+    is_loading: bool,
+    /// Set when a new character is wanted: its slot.
+    creating: Option<usize>,
+    /// Set when the loading screen has to come.
+    to_load: bool,
     /// Set once the account is in: whether the world runs on this computer.
     local: Option<bool>,
     /// The characters, until the screen is dark.
@@ -347,6 +403,7 @@ impl Stage {
         let data = game.join("data");
         let mut painter = Painter::open(renderer, &data)?;
         let texts = Rc::new(Texts::open(&data)?);
+        let lists = Rc::new(Lists::open(&data)?);
         let mut archive = Archive::open(&data.join("sprite/background/bg"))?;
         let mut art = Vec::new();
         for name in ART {
@@ -355,6 +412,8 @@ impl Stage {
             let size = (texture.width as i32, texture.height as i32);
             art.push((painter.ui.add(&texture), size));
         }
+        let count = texts.get("GAME_LOADING_BG_NUM");
+        let loading = Loading::open(&data, count, &mut painter)?;
         // Like the client, an empty list says enough.
         let servers = settings::servers(game).unwrap_or_else(|e| {
             eprintln!("server.lst: {e}");
@@ -371,11 +430,21 @@ impl Stage {
             strip: painter.ui.add(&wardrobe.strip()?),
             painter,
             texts,
+            lists,
             art,
             sound,
             logos: Some(LOGOS_SECONDS),
             login,
             select: None,
+            field: None,
+            loader: Some(Loader::start(data)),
+            tables: wardrobe.tables.clone(),
+            orders: Vec::new(),
+            shift: false,
+            loading,
+            is_loading: false,
+            creating: None,
+            to_load: false,
             local: None,
             arrived: None,
         })
@@ -387,24 +456,67 @@ impl Stage {
             return;
         }
         self.login.resize(width, height);
+        if let Some(field) = &mut self.field {
+            field.desktop.resize((width, height));
+        }
         if let Some(select) = &mut self.select {
             select.ui.resize(width, height);
+            if let Some(create) = &mut select.create {
+                create.ui.resize(width, height);
+            }
         }
     }
 
-    /// The windows that can be used now.
     fn desktop(&mut self) -> &mut Desktop {
-        match &mut self.select {
-            Some(select) => &mut select.ui.desktop,
-            None => &mut self.login.desktop,
+        front(&mut self.field, &mut self.select, &mut self.login.desktop)
+    }
+
+    fn create(&mut self) -> Option<&mut Create> {
+        self.select.as_mut()?.create.as_mut()
+    }
+
+    /// The right button turns the figure of a new character as long as it is held, wherever the mouse is.
+    fn right_button(&mut self, down: bool) {
+        self.tip.hide();
+        let x = self.login.desktop.cursor.0;
+        if let Some(field) = self.field.as_mut().filter(|_| !self.is_loading) {
+            field.right_button(down);
+        }
+        if let Some(create) = self.create() {
+            create.drag = down.then_some(x);
+        }
+    }
+
+    fn wheel(&mut self, up: f32) {
+        self.desktop().wheel(-up.signum() as isize);
+        self.follow();
+        if let Some(field) = self.field.as_mut().filter(|_| !self.is_loading) {
+            field.wheel(up);
+        }
+        if let Some(create) = self.create() {
+            create.wheel = up;
         }
     }
 
     /// Also for the screen behind, which may come back while the mouse rests.
     fn mouse_move(&mut self, x: i32, y: i32) {
         self.login.desktop.mouse_move(x, y);
+        if let Some(field) = &mut self.field {
+            field.mouse_move(x, y);
+        }
         if let Some(select) = &mut self.select {
             select.ui.desktop.mouse_move(x, y);
+        }
+        if let Some(create) = self.create() {
+            create.ui.desktop.mouse_move(x, y);
+            // That is where the mouse is said to be when it has left the window.
+            if (x, y) != (-1, -1)
+                && let Some(from) = &mut create.drag
+            {
+                let turn = (*from - x) as f32 * 0.5;
+                *from = x;
+                create.scene.turn(create.ui.figure(), turn.to_radians());
+            }
         }
     }
 
@@ -412,11 +524,21 @@ impl Stage {
     fn event(&mut self, event: Event, wardrobe: &mut Wardrobe, renderer: &Renderer) -> Result<()> {
         match event {
             Event::Worlds(worlds) => self.login.worlds(worlds),
+            Event::Map(News::Me(me)) if self.field.is_none() => self.enter_field(*me),
+            Event::Map(news) => {
+                if let Some(field) = &mut self.field {
+                    let actions = field.news(news, &self.tables);
+                    self.obey(actions);
+                }
+            }
             Event::LoggedIn { local } => {
                 self.local = Some(local);
                 // Those of an earlier login may have come late.
                 self.arrived = None;
-                self.login.logged_in();
+                // From a map it is dark already.
+                if self.field.is_none() {
+                    self.login.logged_in();
+                }
             }
             Event::Characters(characters) => match &mut self.select {
                 // TODO: the window stands still for about a quarter of a second, mostly while it is black; load on
@@ -426,8 +548,15 @@ impl Stage {
                     select.scene = SelectScreen::load(wardrobe, &characters, slot, renderer)?;
                     select.ui.refresh(&names(&characters));
                 }
-                None => self.arrived = Some(characters),
+                None if self.local.is_some() => self.arrived = Some(characters),
+                // Nobody has asked for them.
+                None => {}
             },
+            Event::Created(code) => {
+                if let Some(create) = self.select.as_mut().and_then(|s| s.create.as_mut()) {
+                    create.ui.result(code, &self.painter.text);
+                }
+            }
             Event::Deleted(code) => {
                 if let Some(select) = &mut self.select {
                     select.ui.delete_result(code, &self.painter.text);
@@ -435,32 +564,152 @@ impl Stage {
             }
             Event::Failed(failure) => {
                 (self.local, self.arrived) = (None, None);
-                let fade = self.leave_select().map(|s| s.ui.fade);
+                self.creating = None;
+                let mut fade = self.leave_field();
+                (self.to_load, self.is_loading) = (false, false);
+                if let Some(select) = self.leave_select() {
+                    fade = Some(select.create.map_or(select.ui.fade, |c| c.ui.fade));
+                }
                 self.login.failed(failure, fade, &self.painter.text);
             }
         }
         Ok(())
     }
 
+    /// The map instead of the characters. The screen is dark.
+    fn enter_field(&mut self, me: Me) {
+        let Some(loader) = self.loader.take() else {
+            return;
+        };
+        let size = self.login.desktop.size;
+        let window = self.desktop().take(options_ui::WINDOW);
+        let mut field = Field::new(me, self.texts.clone(), loader, &self.tables, size);
+        field.desktop.cursor = self.login.desktop.cursor;
+        if let Some(window) = window {
+            field.desktop.put_behind(window);
+        }
+        // It is dark, and stays so until the map is shown.
+        if let Some(select) = &mut self.select {
+            field.fade = std::mem::take(&mut select.ui.fade);
+        }
+        (self.select, self.field) = (None, Some(field));
+        self.to_load = true;
+    }
+
+    /// Gives how dark it was. The settings stay open.
+    fn leave_field(&mut self) -> Option<Fade> {
+        let mut field = self.field.take()?;
+        if let Some(window) = field.desktop.take(options_ui::WINDOW) {
+            self.login.desktop.put_behind(window);
+        }
+        let mut fade = std::mem::take(&mut field.fade);
+        if self.to_load || self.is_loading {
+            fade.start(true);
+        }
+        self.loader = Some(field.into_loader());
+        self.sound.play_music(sound::LOGIN_MUSIC);
+        Some(fade)
+    }
+
+    fn obey(&mut self, actions: impl IntoIterator<Item = field::Action>) {
+        for action in actions {
+            match action {
+                field::Action::Send(packet) => self.orders.push(Order::Map(packet)),
+                field::Action::Load => self.to_load = true,
+                field::Action::Music(id) => self.sound.play_music(id),
+                field::Action::Leave => self.orders.push(Order::LeaveMap),
+            }
+        }
+    }
+
     /// The login screen again. The settings stay open.
     fn leave_select(&mut self) -> Option<Select> {
-        let mut select = self.select.take()?;
-        if let Some(window) = select.ui.desktop.take(options_ui::WINDOW) {
+        self.select.as_ref()?;
+        let window = self.desktop().take(options_ui::WINDOW);
+        let select = self.select.take()?;
+        if let Some(window) = window {
             self.login.desktop.put_behind(window);
         }
         self.sound.play_music(sound::LOGIN_MUSIC);
         Some(select)
     }
 
-    /// The select screen, once the login screen is dark and the characters are there.
+    /// The character select screen again, with the settings and a message if they are open.
+    fn leave_create(&mut self) -> Option<&mut SelectUi> {
+        let select = self.select.as_mut()?;
+        let mut create = select.create.take()?;
+        for id in [options_ui::WINDOW, ui::MESSAGE] {
+            if let Some(window) = create.ui.desktop.take(id) {
+                select.ui.desktop.open(window);
+            }
+        }
+        // The client has one fade for all screens (`0x54d970`).
+        select.ui.fade = std::mem::take(&mut create.ui.fade);
+        Some(&mut select.ui)
+    }
+
+    fn enter_create(
+        &mut self,
+        slot: usize,
+        wardrobe: &mut Wardrobe,
+        renderer: &Renderer,
+    ) -> Result<()> {
+        let Some(select) = &mut self.select else {
+            return Ok(());
+        };
+        let size = self.login.desktop.size;
+        let (texts, lists) = (self.texts.clone(), self.lists.clone());
+        let mut ui = CreateUi::new(texts, lists, slot, size, &self.painter.text);
+        ui.desktop.cursor = self.login.desktop.cursor;
+        if let Some(window) = select.ui.desktop.take(options_ui::WINDOW) {
+            ui.desktop.put_behind(window);
+        }
+        select.create = Some(Create {
+            scene: CreateScreen::open(wardrobe, renderer)?,
+            ui,
+            wheel: 0.0,
+            drag: None,
+        });
+        Ok(())
+    }
+
+    /// The next screen, once the last one is dark and what it needs is there.
     fn enter(&mut self, wardrobe: &mut Wardrobe, renderer: &Renderer) -> Result<()> {
-        if self.local.is_none() || self.login.fade.running() {
+        if std::mem::take(&mut self.to_load) {
+            let figure = self.login.settings.options.loading_model();
+            let size = self.login.desktop.size;
+            let painter = &mut self.painter;
+            self.loading
+                .start(size, figure, wardrobe, painter, renderer);
+            self.is_loading = true;
+        }
+        if let Some(field) = self.field.as_mut().filter(|_| self.arrived.is_none()) {
+            let mut actions = Vec::new();
+            let received = field.receive(&self.tables, renderer, &mut actions);
+            self.obey(actions);
+            if let Err(e) = received {
+                eprintln!("Map tidak bisa dibuka: {e}");
+                self.orders = vec![Order::Leave];
+                return self.event(Event::Failed(Failure::NoMapServer), wardrobe, renderer);
+            }
+        }
+        if let Some(slot) = self.creating.take() {
+            self.enter_create(slot, wardrobe, renderer)?;
+        }
+        // TODO: the window stands still while a figure is dressed again; keep what was loaded if that is felt.
+        if let Some(Create { scene, ui, .. }) = self.create()
+            && let Some(shown) = ui.changed()
+        {
+            scene.show(wardrobe, &shown.looks, shown.fresh, ui.figure(), renderer);
+        }
+        if self.local.is_none() || self.field.is_none() && self.login.fade.running() {
             return Ok(());
         }
         let Some(characters) = self.arrived.take() else {
             return Ok(());
         };
         let can_delete = self.local.take() == Some(true);
+        self.leave_field();
         let mut ui = SelectUi::new(self.texts.clone(), &names(&characters), can_delete);
         let (width, height) = self.login.desktop.size;
         ui.resize(width, height);
@@ -470,7 +719,11 @@ impl Stage {
             ui.desktop.put_behind(window);
         }
         let scene = SelectScreen::load(wardrobe, &characters, ui.slot(), renderer)?;
-        self.select = Some(Select { scene, ui });
+        self.select = Some(Select {
+            scene,
+            ui,
+            create: None,
+        });
         self.login.close();
         self.sound.play_music(sound::SELECT_MUSIC);
         Ok(())
@@ -509,14 +762,12 @@ impl Stage {
     fn update_tip(&mut self, dt: f32) {
         let on = self.login.settings.options.tips();
         let width = self.login.desktop.size.0;
-        let desktop = match &self.select {
-            Some(select) => &select.ui.desktop,
-            None => &self.login.desktop,
-        };
+        let desktop = front(&mut self.field, &mut self.select, &mut self.login.desktop);
         let cursor = desktop.cursor;
         let text = match self.corner.tip(width, cursor) {
             Some(_) if desktop.covered() => None,
             Some(key) => Some(self.texts.get(key)),
+            None if self.is_loading => None,
             None => desktop.tip(),
         };
         self.tip.update(dt, text, cursor, on);
@@ -524,28 +775,56 @@ impl Stage {
 
     /// The settings window takes over what was done to it.
     fn follow(&mut self) {
-        let desktop = match &mut self.select {
-            Some(select) => &mut select.ui.desktop,
-            None => &mut self.login.desktop,
-        };
+        let desktop = front(&mut self.field, &mut self.select, &mut self.login.desktop);
         self.options.follow(desktop);
     }
 
     fn update_screen(&mut self, dt: f32, held: bool) -> Option<Order> {
-        if let Some(Select { scene, ui }) = &mut self.select {
+        if self.is_loading {
+            let ready = self.field.as_ref().is_some_and(Field::ready);
+            if self.loading.update(dt, ready) {
+                self.is_loading = false;
+                // `0x911850`
+                self.corner.hiding = false;
+                self.field.iter_mut().for_each(Field::show);
+            }
+            return None;
+        }
+        if let Some(field) = &mut self.field {
+            let ranges = self.login.settings.options.ranges();
+            let (actions, sounds) = field.update(dt, &self.tables, ranges);
+            self.obey(actions);
+            sounds.into_iter().for_each(|id| self.play(id));
+            return None;
+        }
+        if self.create().is_some() {
+            return self.update_create(dt);
+        }
+        if let Some(Select { scene, ui, .. }) = &mut self.select {
             let (pose, slot) = (ui.pose(), ui.slot());
             let sounds = scene.update(dt, slot, pose);
             if self.login.settings.options.sound() {
                 sounds.into_iter().for_each(|id| self.sound.play(id));
             }
             let confirmed = pose == Pose::Confirm && scene.confirmed(slot);
-            return match ui.update(dt, confirmed, held, &self.painter.text)? {
+            return match ui.update(dt, confirmed, held)? {
                 Action::Delete(slot, key) => {
                     Some(Order::Send(login::delete_character(slot as u8, &key)))
                 }
+                Action::Create(slot) => {
+                    self.creating = Some(slot);
+                    None
+                }
+                Action::Play(slot) => Some(Order::Play(slot as u8)),
                 Action::Leave => {
-                    self.leave_select();
+                    let select = self.leave_select();
                     self.login.back(&self.painter.text);
+                    if let Some(select) = select
+                        && select.ui.fade.covers()
+                    {
+                        self.login.fade = select.ui.fade;
+                        self.login.fade.start(false);
+                    }
                     Some(Order::Leave)
                 }
             };
@@ -571,12 +850,36 @@ impl Stage {
         None
     }
 
+    fn update_create(&mut self, dt: f32) -> Option<Order> {
+        let on = self.login.settings.options.sound();
+        let create = self.select.as_mut()?.create.as_mut()?;
+        let Create {
+            scene, ui, wheel, ..
+        } = create;
+        // `0x6621d0`: two radians in a second.
+        scene.turn(ui.figure(), ui.turning() * 2.0 * dt);
+        if *wheel != 0.0 {
+            scene.zoom(std::mem::take(wheel));
+        }
+        let sounds = scene.update(dt);
+        sounds
+            .into_iter()
+            .filter(|_| on)
+            .for_each(|id| self.sound.play(id));
+        match ui.update(dt)? {
+            create_ui::Action::Create(packet) => return Some(Order::Send(packet)),
+            create_ui::Action::Play(slot) => {
+                self.leave_create()?.select(slot);
+                return Some(Order::Play(slot as u8));
+            }
+            create_ui::Action::Back => self.leave_create()?.uncreated(),
+        }
+        None
+    }
+
     fn command(&mut self, command: Command) -> Option<Act> {
         if command.0 == options_ui::WINDOW {
-            let desktop = match &mut self.select {
-                Some(select) => &mut select.ui.desktop,
-                None => &mut self.login.desktop,
-            };
+            let desktop = front(&mut self.field, &mut self.select, &mut self.login.desktop);
             let settings = &mut self.login.settings;
             let outcome = self
                 .options
@@ -588,8 +891,16 @@ impl Stage {
             }
             return (outcome == Outcome::Screen).then_some(Act::Screen);
         }
+        if let Some(field) = &mut self.field {
+            let actions = field.command(command);
+            self.obey(actions);
+            return None;
+        }
         if let Some(select) = &mut self.select {
-            select.ui.command(command, &self.painter.text);
+            match &mut select.create {
+                Some(create) => create.ui.command(command, &self.painter.text),
+                None => select.ui.command(command, &self.painter.text),
+            }
             return None;
         }
         Some(match self.login.command(command)? {
@@ -608,11 +919,24 @@ impl Stage {
                 return self.corner_button(button);
             }
             let command = self.desktop().mouse_up();
+            if let Some(field) = &mut self.field {
+                field.release();
+            }
+            if self.is_loading {
+                self.desktop().sound = None;
+                return None;
+            }
             self.play_click();
             self.follow();
             return self.command(command?);
         }
         self.tip.hide();
+        if self.is_loading {
+            // The box only moves the window then, wherever it is held (`0x5536b0`).
+            let hit = self.corner.mouse_down(width, cursor);
+            self.corner.release();
+            return matches!(hit, Some(Hit::Box | Hit::Button)).then_some(Act::Drag);
+        }
         match self.corner.mouse_down(width, cursor) {
             Some(Hit::Button) => return None,
             Some(Hit::Box) => return Some(Act::Drag),
@@ -627,8 +951,24 @@ impl Stage {
         }
         let taken = self.desktop().mouse_down();
         self.follow();
-        if !taken
-            && let Some(Select { scene, ui }) = &mut self.select
+        if taken {
+            return None;
+        }
+        if let Some(field) = &mut self.field {
+            field.press(self.shift);
+            return None;
+        }
+        if let Some(Create { scene, ui, .. }) = self.create() {
+            if ui.can_pick()
+                && let Some(race) = scene.pick(x, y, aspect)
+                && race != ui.figure()
+            {
+                ui.choose(race);
+                scene.choose(race);
+            }
+            return None;
+        }
+        if let Some(Select { scene, ui, .. }) = &mut self.select
             && ui.can_pick()
             && let Some(slot) = scene.pick(x, y, aspect)
         {
@@ -645,13 +985,14 @@ impl Stage {
                 if let Err(e) = self.login.settings.save() {
                     eprintln!("Pengaturan tidak tersimpan: {e}");
                 }
+                if let Some(field) = &mut self.field {
+                    field.ask_to_leave();
+                    return None;
+                }
                 Some(Act::Quit)
             }
             Button::Settings => {
-                let desktop = match &mut self.select {
-                    Some(select) => &mut select.ui.desktop,
-                    None => &mut self.login.desktop,
-                };
+                let desktop = front(&mut self.field, &mut self.select, &mut self.login.desktop);
                 self.options.toggle(desktop, &self.login.settings.options);
                 None
             }
@@ -659,6 +1000,15 @@ impl Stage {
     }
 
     fn key(&mut self, event: &KeyEvent, held: ModifiersState) -> Option<Act> {
+        if self.is_loading {
+            // Whoever lets go of an arrow meanwhile does not walk on.
+            if let (Some(field), Key::Named(key), ElementState::Released) =
+                (&mut self.field, &event.logical_key, event.state)
+            {
+                field.key(*key, false);
+            }
+            return None;
+        }
         let shortcut = held.super_key() || held.control_key() && !held.alt_key();
         let command = match (&event.logical_key, event.state) {
             // A button is pressed once, however long the key is down (`0x9aa360`).
@@ -675,9 +1025,15 @@ impl Stage {
         };
         self.play_click();
         let escape = event.logical_key == NamedKey::Escape && event.state.is_pressed();
-        if escape && !held.control_key() && !held.alt_key() {
+        if escape && !event.repeat && !held.control_key() && !held.alt_key() {
             // `0x5536b0`.
-            self.desktop().leave();
+            match &mut self.field {
+                Some(field) => field.escape(),
+                None => self.desktop().leave(),
+            }
+        }
+        if let (Some(field), Key::Named(key)) = (&mut self.field, &event.logical_key) {
+            field.key(*key, event.state.is_pressed());
         }
         self.command(command?)
     }
@@ -687,15 +1043,30 @@ impl Stage {
         let (width, height) = self.login.desktop.size;
         let painter = &mut self.painter;
         painter.alphas = self.login.settings.options.alphas();
-        if let Some(Select { scene, ui }) = &mut self.select {
-            scene.draw(renderer, target);
+        if self.is_loading {
+            self.loading.draw(painter, renderer, (width, height));
+        } else if let Some(field) = &mut self.field {
+            let ranges = self.login.settings.options.ranges();
+            field.draw_scene(renderer, target, ranges);
+            field.draw(painter, self.corner.hiding);
+        } else if let Some(Select { scene, ui, create }) = &mut self.select {
+            let (desktop, fade) = match create {
+                Some(create) => {
+                    create.scene.draw(renderer, target);
+                    (&create.ui.desktop, &create.ui.fade)
+                }
+                None => {
+                    scene.draw(renderer, target);
+                    (&ui.desktop, &ui.fade)
+                }
+            };
             for x in (0..width).step_by(128) {
                 for y in [0, height - 64] {
                     let to = [x, y, x + 128, y + 64];
                     painter.ui.picture(self.strip, to, [0, 0, 128, 64], WHITE);
                 }
             }
-            ui.desktop.draw(painter, &ui.fade);
+            desktop.draw(painter, fade);
         } else {
             painter.ui.fill([0, 0, width, height], WHITE);
             let shown = if self.logos.is_some() { 0..3 } else { 3..6 };
@@ -737,6 +1108,8 @@ struct Viewer {
     screen: Option<(Screen, Stage)>,
     cursor: PhysicalPosition<f64>,
     held: bool,
+    /// What a touchpad has moved since the last whole notch.
+    scrolled: f32,
     modifiers: ModifiersState,
     failure: Option<Error>,
 }
@@ -801,6 +1174,9 @@ impl Viewer {
         // Loading does not count: the first frame after it would skip what is about to start.
         self.last = Instant::now();
         if let Some(order) = stage.update(dt, self.held) {
+            send(&self.online, order)?;
+        }
+        for order in stage.orders.drain(..) {
             send(&self.online, order)?;
         }
         events.set_control_flow(match screen.draw(stage) {
@@ -891,6 +1267,9 @@ impl ApplicationHandler for Viewer {
             }
             WindowEvent::Focused(focused) => {
                 stage.corner.inactive = !focused;
+                if let Some(field) = stage.field.as_mut().filter(|_| !focused) {
+                    field.lose_focus();
+                }
                 if focused && screen.full.is_some() {
                     cover(&screen.window, true);
                 }
@@ -901,8 +1280,13 @@ impl ApplicationHandler for Viewer {
                 screen.window.request_redraw();
             }
             WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Right,
+                ..
+            } => stage.right_button(state.is_pressed()),
+            WindowEvent::MouseInput {
                 state: ElementState::Pressed,
-                button: MouseButton::Right | MouseButton::Middle,
+                button: MouseButton::Middle,
                 ..
             } => stage.tip.hide(),
             WindowEvent::MouseInput {
@@ -927,16 +1311,27 @@ impl ApplicationHandler for Viewer {
             WindowEvent::CursorLeft { .. } => stage.mouse_move(-1, -1),
             WindowEvent::MouseWheel { delta, .. } => {
                 let up = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(by) => by.y as f32,
+                    MouseScrollDelta::LineDelta(_, 0.0) => 0.0,
+                    MouseScrollDelta::LineDelta(_, y) => y.signum() * y.abs().max(1.0).trunc(),
+                    MouseScrollDelta::PixelDelta(by) => {
+                        self.scrolled += by.y as f32 / PIXELS_PER_NOTCH;
+                        let whole = self.scrolled.trunc();
+                        self.scrolled -= whole;
+                        whole
+                    }
                 };
                 // One row at a time, as in the client.
                 if up != 0.0 {
-                    stage.desktop().wheel(-up.signum() as isize);
-                    stage.follow();
+                    stage.wheel(up);
                 }
             }
-            WindowEvent::ModifiersChanged(keys) => self.modifiers = keys.state(),
+            WindowEvent::ModifiersChanged(keys) => {
+                self.modifiers = keys.state();
+                stage.shift = self.modifiers.shift_key();
+                if let Some(field) = &mut stage.field {
+                    field.modifiers(self.modifiers.control_key(), self.modifiers.alt_key());
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 let action = stage.key(&event, self.modifiers);
                 self.act(events, action);
@@ -958,6 +1353,7 @@ pub fn run(game: &Path, own: PathBuf) -> Result<()> {
         screen: None,
         cursor: PhysicalPosition::default(),
         held: false,
+        scrolled: 0.0,
         modifiers: ModifiersState::empty(),
         failure: None,
     };
@@ -967,34 +1363,20 @@ pub fn run(game: &Path, own: PathBuf) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::look::tests::{DOMINION, EMIL, look};
+    use eco_protocol::map;
 
-    const WIDTH: u32 = 1024;
-    const HEIGHT: u32 = 768;
+    pub const WIDTH: u32 = 1024;
+    pub const HEIGHT: u32 = 768;
 
     /// Draws into memory. Set `ECO_SNAPSHOT` to a file name to keep the pictures (raw BGRA, 1024x768 each).
     #[test]
     fn select_screen_is_drawn_and_characters_change_places() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let mut wardrobe = Wardrobe::open(Path::new("../../data")).unwrap();
-        let (_, mut renderer) = gpu(&instance, None, &mut wardrobe).unwrap();
-        let target = renderer.device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width: WIDTH,
-                height: HEIGHT,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            texture_binding_view_dimension: None,
-            format: COLOR_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let mut renderer = renderer(&mut wardrobe);
+        let target = picture(&renderer);
         let named = |slot, name: &str, job, look| login::Character {
             slot,
             name: name.into(),
@@ -1116,6 +1498,49 @@ mod tests {
             .event(Event::Deleted(-100), &mut wardrobe, &renderer)
             .unwrap();
         picture(&mut stage);
+        // Wrong key: the message is closed. A new character in the second slot, first the races and then one figure.
+        stage.select.as_mut().unwrap().ui.back();
+        wait(&mut stage, 2);
+        click(&mut stage, 512, 399);
+        stage.select.as_mut().unwrap().ui.select(1);
+        click(&mut stage, 180, 730);
+        wait(&mut stage, 1);
+        stage.enter(&mut wardrobe, &renderer).unwrap();
+        wait(&mut stage, 2);
+        let races = picture(&mut stage);
+        click(&mut stage, 750, 440);
+        assert_eq!(stage.create().unwrap().ui.figure(), 2);
+        stage.right_button(true);
+        stage.mouse_move(590, 400);
+        stage.right_button(false);
+        wait(&mut stage, 1);
+        let turned = picture(&mut stage);
+        click(&mut stage, 200, 725);
+        for _ in 0..2 {
+            click(&mut stage, 266, 552);
+        }
+        stage.enter(&mut wardrobe, &renderer).unwrap();
+        (0..5).for_each(|_| {
+            stage.wheel(-3.0);
+            wait(&mut stage, 1);
+        });
+        let detail = picture(&mut stage);
+        click(&mut stage, 102, 690);
+        stage.enter(&mut wardrobe, &renderer).unwrap();
+        wait(&mut stage, 1);
+        picture(&mut stage);
+        click(&mut stage, 200, 725);
+        click(&mut stage, 160, 524);
+        stage.desktop().typed("Baru");
+        let order = click(&mut stage, 80, 725).or_else(|| stage.update(0.1, false));
+        assert!(matches!(order, Some(Order::Send(_))));
+        stage
+            .event(Event::Created(0), &mut wardrobe, &renderer)
+            .unwrap();
+        // It plays at once.
+        let order = (0..120).find_map(|_| stage.update(1.0 / 60.0, false));
+        assert!(matches!(order, Some(Order::Play(1))));
+        assert!(stage.create().is_none() && slot(&stage) == 1);
         std::fs::remove_file(own).unwrap();
         // The other shadows, no rims, and smooth edges.
         renderer.set_samples(4);
@@ -1143,6 +1568,7 @@ mod tests {
             |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(a, b)| a != b).count();
         assert!(changed(&before, &after) > 10_000 && changed(&after, &asking) > 10_000);
         assert!(changed(&after, &scene) > 50_000, "windows are hidden");
+        assert!(changed(&races, &turned) > 5_000 && changed(&turned, &detail) > 100_000);
         // The name of the character that is in front, in brown on the window's yellow.
         let brown = |p: &[u8]| {
             let rows = p.chunks(WIDTH as usize * 4).skip(448).take(14);
@@ -1152,7 +1578,174 @@ mod tests {
         assert!(brown(&before) > 5 && brown(&after) > 5);
     }
 
-    fn read_back(r: &Renderer, texture: &wgpu::Texture) -> Vec<u8> {
+    /// From the choice of a character through two maps and back to the characters.
+    #[test]
+    fn a_character_walks_through_maps() {
+        let mut wardrobe = Wardrobe::open(Path::new("../../data")).unwrap();
+        let renderer = renderer(&mut wardrobe);
+        let target = picture(&renderer);
+        let own = std::env::temp_dir().join(format!("eco-field-{}", std::process::id()));
+        let settings = Settings::open(Path::new("/nowhere"), own);
+        let mut stage =
+            Stage::load(&mut wardrobe, Path::new("../.."), settings, &renderer).unwrap();
+        stage.resize(WIDTH as i32, HEIGHT as i32);
+        let character = login::Character {
+            name: "Aragon".into(),
+            level: 60,
+            map_id: 10_023_000,
+            ..look(0, 1)
+        };
+        let spot = |x, y| map::Spot {
+            cell: (x, y),
+            direction: 4,
+        };
+        let me = Me {
+            actor: 1,
+            character: character.clone(),
+            spot: spot(128, 140),
+            speed: 410,
+            outfit: map::Outfit {
+                pictures: vec![60_156_400, 50_240_500, 50_240_600],
+                ..Default::default()
+            },
+        };
+        let mut pictures = Vec::new();
+        let mut picture = |stage: &mut Stage| {
+            stage.draw(&renderer, &target, 1);
+            stage.draw(&renderer, &target, 1);
+            let picture = read_back(&renderer, &target);
+            pictures.extend_from_slice(&picture);
+            picture
+        };
+        // Gives what the servers are told.
+        let mut run = |stage: &mut Stage, frames: usize| {
+            let mut told = Vec::new();
+            for _ in 0..frames {
+                stage.enter(&mut wardrobe, &renderer).unwrap();
+                assert!(stage.update(1.0 / 60.0, false).is_none());
+                told.append(&mut stage.orders);
+            }
+            told
+        };
+        let mut load = |stage: &mut Stage| {
+            for _ in 0..5000 {
+                let told = run(stage, 1);
+                if !told.is_empty() {
+                    return told;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("the map is not loaded");
+        };
+        let sent = |told: &[Order], packet: &[u8]| {
+            let mut told = told.iter();
+            told.any(|o| matches!(o, Order::Map(p) if p[..] == *packet))
+        };
+        let event = |stage: &mut Stage, news| {
+            let actions = stage.field.as_mut().unwrap().news(news, &stage.tables);
+            stage.obey(actions);
+        };
+        // Without anything loading: the scene only goes on.
+        let pass = |stage: &mut Stage, frames: usize| {
+            (0..frames).for_each(|_| assert!(stage.update(1.0 / 60.0, false).is_none()));
+        };
+        // Nothing to leave yet: the settings stay open.
+        let settings = ui::Window {
+            id: options_ui::WINDOW,
+            ..Default::default()
+        };
+        stage.desktop().open(settings);
+        assert!(stage.leave_select().is_none());
+        assert!(stage.desktop().take(options_ui::WINDOW).is_some());
+        stage.enter_field(me);
+        assert!(sent(&load(&mut stage), &map::MAP_LOADED));
+        assert!(!stage.is_loading);
+        pass(&mut stage, 90);
+        let town = picture(&mut stage);
+        // Beside the character on the ground, and then it stands somewhere else.
+        stage.mouse_move(700, 560);
+        for down in [true, false] {
+            assert!(stage.mouse(down, 0.7, 0.7, 4.0 / 3.0).is_none());
+        }
+        let told = load(&mut stage);
+        assert!(
+            matches!(&told[0], Order::Map(p) if p[..2] == [0x11, 0xF8]),
+            "a step"
+        );
+        pass(&mut stage, 60);
+        let walked = picture(&mut stage);
+        let changed =
+            |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(a, b)| a != b).count();
+        assert!(changed(&town, &walked) > 10_000);
+        // Through a gate.
+        event(
+            &mut stage,
+            News::ChangeMap {
+                map: 10_015_000,
+                spot: spot(100, 100),
+            },
+        );
+        // The last steps may still be told.
+        while !sent(&load(&mut stage), &map::MAP_LOADED) {}
+        pass(&mut stage, 90);
+        let forest = picture(&mut stage);
+        assert!(changed(&town, &forest) > 300_000);
+        // Asks to leave, waits, and gets the characters again.
+        stage.field.as_mut().unwrap().escape();
+        picture(&mut stage);
+        // Beside the question nothing can be clicked.
+        stage.mouse_move(300, 600);
+        assert!(stage.mouse(true, 0.3, 0.8, 4.0 / 3.0).is_none());
+        pass(&mut stage, 30);
+        assert!(stage.orders.is_empty());
+        assert!(stage.mouse(false, 0.3, 0.8, 4.0 / 3.0).is_none());
+        stage.mouse_move(512, 398);
+        for down in [true, false] {
+            assert!(stage.mouse(down, 0.5, 0.52, 4.0 / 3.0).is_none());
+        }
+        assert!(sent(&stage.orders, &map::LEAVE));
+        assert!(sent(&stage.orders, &map::act(135, true)));
+        stage.orders.clear();
+        event(&mut stage, News::MayLeave(0));
+        assert!(matches!(load(&mut stage)[..], [Order::LeaveMap]));
+        for news in [
+            Event::LoggedIn { local: true },
+            Event::Characters(vec![(character, EMIL.to_vec())]),
+        ] {
+            stage.event(news, &mut wardrobe, &renderer).unwrap();
+        }
+        stage.enter(&mut wardrobe, &renderer).unwrap();
+        assert!(stage.field.is_none() && stage.select.is_some() && stage.loader.is_some());
+        if let Some(path) = std::env::var_os("ECO_SNAPSHOT") {
+            std::fs::write(path, pictures).unwrap();
+        }
+    }
+
+    pub fn renderer(wardrobe: &mut Wardrobe) -> Renderer {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        gpu(&instance, None, wardrobe).unwrap().1
+    }
+
+    /// Something to draw into.
+    pub fn picture(renderer: &Renderer) -> wgpu::Texture {
+        renderer.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: WIDTH,
+                height: HEIGHT,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            texture_binding_view_dimension: None,
+            format: COLOR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    }
+
+    pub fn read_back(r: &Renderer, texture: &wgpu::Texture) -> Vec<u8> {
         let buffer = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: (WIDTH * HEIGHT * 4).into(),

@@ -3,15 +3,18 @@
 //!
 //! From eco.exe: item list `0x6732b0`, default names `0x8fb250`, merging `0x8fc1d0`, file names `0x8fa750` (body) and
 //! `0x8fa8f0` (parts), animation names `0x8fedc0` and `0x8ff680`, and their replacements `0x936150` and `0x936780`.
+//! For maps: motions by weapon `0x903425` and `0x8e4350`, NPCs `0x963fc0`, monsters `0x960470`, partners `0x5576b0`.
 
 use crate::net::invalid;
 use eco_assets::archive::Archive;
 use eco_assets::table::parse_table;
 use eco_protocol::login::Character;
+use eco_protocol::map::Outfit;
 use std::array::from_fn;
 use std::collections::{HashMap, HashSet};
 use std::io::Result;
 use std::path::Path;
+use std::sync::LazyLock;
 
 /// Indexes into [`Parts::body`]: pieces that share the first one's skeleton.
 const UPPER: usize = 0;
@@ -58,11 +61,69 @@ pub struct Motions {
     pub confirm: &'static str,
     /// While the window that asks for the deletion key is open.
     pub delete: &'static str,
-    /// The weapon stays in sight in every motion.
-    pub keeps_weapon: bool,
+    /// Kind of weapon, for [`Tables::hidden`]. TODO: only whether it is one of those that always stay in sight.
+    pub weapon: u32,
+}
+
+/// Someone who stands in a map without the server saying so.
+#[derive(Clone)]
+pub struct Npc {
+    pub id: u32,
+    pub name: String,
+    /// A second line under the name.
+    pub title: String,
+    pub map: u32,
+    pub cell: (i32, i32),
+    /// Steps of 45 degrees; from 8 on they start in between.
+    pub direction: u32,
+    pub scale: f32,
+    /// Has no name to see, and cannot be clicked.
+    pub nameless: bool,
+    pub pict: u32,
+    pub motion: u16,
+    /// How solid it gets.
+    pub alpha: f32,
+    /// There from the start.
+    pub shown: bool,
+    pub shadow: bool,
+}
+
+pub struct Monster {
+    pub name: String,
+    pub pict: u32,
+    pub scale: f32,
+    /// Row of [`Tables::act`].
+    pub set: u32,
+    pub level: u32,
+    /// Of the name, for special ones (`0x8e4770`).
+    pub color: Option<u32>,
+}
+
+const ALL_HANDS: [&str; 4] = ["s12", "s13", "s22", "s24"];
+
+/// What someone does, as a column of [`Tables::act`].
+pub const STAND: usize = 1;
+pub const WALK: usize = 6;
+/// The client runs with the motion of this one, not with 7.
+pub const RUN: usize = 9;
+pub const REST: usize = 0x22;
+
+/// Motions as they are written in file names.
+pub fn motion(number: u16) -> &'static str {
+    static NAMES: LazyLock<Vec<String>> =
+        LazyLock::new(|| (0..10_000).map(|n| format!("{n:03}")).collect());
+    NAMES.get(usize::from(number)).map_or("", String::as_str)
 }
 
 pub struct Tables {
+    pub npcs: Vec<Npc>,
+    pub monsters: HashMap<u32, Monster>,
+    /// Motions by set and by what is done.
+    acts: HashMap<u32, Vec<u16>>,
+    /// `weapon_visible.csv`: by motion, for each kind of weapon.
+    visible: HashMap<u16, Vec<u32>>,
+    /// Look of a partner to its set.
+    partner_sets: HashMap<u32, u32>,
     items: HashMap<u32, Item>,
     /// What an item looks like, by its pict id.
     picts: HashMap<u32, Parts>,
@@ -77,6 +138,8 @@ pub struct Tables {
     rewards: Vec<HashMap<u32, String>>,
     /// Motion to play when one is missing.
     substitutes: HashMap<String, String>,
+    /// Looks and sizes of the partners.
+    pub partners: Vec<(u32, f32)>,
     /// The same for the DEM machine body: walking, hovering.
     dem_substitutes: HashMap<String, [String; 2]>,
 }
@@ -110,7 +173,14 @@ impl Tables {
             }
         }
         let mut picts = HashMap::new();
-        for name in ["itempict", "partner_itempict", "monsterpict", "npcpict"] {
+        for name in [
+            "itempict",
+            "partner_itempict",
+            "monsterpict",
+            "npcpict",
+            "marionettepict",
+            "furniturepict",
+        ] {
             for row in table(&format!("{name}.csv"))? {
                 // The first row with an id counts, unlike for items.
                 picts.entry(number(&row, 0)).or_insert_with(|| Parts {
@@ -134,6 +204,62 @@ impl Tables {
             let look = (number(&row, 2), number(&row, 3));
             faces.entry(number(&row, 1)).or_insert(look);
         }
+        let real = |row: &[String], i| cell(row, i).parse().unwrap_or(0.0);
+        let mut npcs = Vec::new();
+        for name in ["npc.csv", "npc2.csv"] {
+            npcs.extend(table(name)?.iter().map(|r| Npc {
+                id: number(r, 0),
+                name: cell(r, 1).to_owned(),
+                title: cell(r, 16).to_owned(),
+                map: number(r, 2),
+                cell: (number(r, 3) as i32, number(r, 4) as i32),
+                direction: number(r, 5),
+                scale: real(r, 6),
+                nameless: number(r, 8) == 1,
+                pict: number(r, 9),
+                motion: number(r, 10) as u16,
+                alpha: 1.0 - number(r, 11) as f32 / 255.0,
+                shown: number(r, 12) == 1,
+                shadow: number(r, 13) == 0,
+            }));
+        }
+        npcs.retain(|n| n.id > 0);
+        let monsters = table("monster.csv")?;
+        let monsters = monsters.iter().map(|r| {
+            let monster = Monster {
+                name: cell(r, 1).to_owned(),
+                pict: number(r, 2),
+                scale: real(r, 6),
+                set: number(r, 9),
+                level: number(r, 10),
+                color: [
+                    ("_FAKE", 0xFF6E_C7FF),
+                    ("_CHRONICLE", 0xFFA7_57A8),
+                    ("_PLAYER", 0xFFE6_00E6),
+                ]
+                .into_iter()
+                .find(|(flag, _)| cell(r, 3).contains(flag))
+                .map(|(_, color)| color),
+            };
+            (number(r, 0), monster)
+        });
+        let acts = table("chr_act_tbl.csv")?;
+        let acts = acts.iter().map(|r| {
+            // TODO: of several motions in a cell only the first is used; the others are for blows in a row.
+            let first = |cell: &String| cell.split('|').next()?.trim().parse().ok();
+            let motions = r.iter().map(|cell| first(cell).unwrap_or(0)).collect();
+            (number(r, 0), motions)
+        });
+        let visible = table("weapon_visible.csv")?;
+        let visible = visible.iter().map(|r| {
+            let modes = (0..r.len()).map(|i| number(r, i)).collect();
+            (number(r, 0) as u16, modes)
+        });
+        let visible = visible.collect();
+        let partners = table("partner_info.csv")?;
+        let partner_sets = partners.iter().map(|r| (number(r, 0), number(r, 4)));
+        let partner_sets = partner_sets.collect();
+        let partners = partners.iter().map(|r| (number(r, 2), real(r, 3)));
         let text = |row: &[String], i| cell(row, i).to_owned();
         let mut dem_substitutes = HashMap::new();
         for row in table("dem_act_tbl.csv")? {
@@ -142,8 +268,14 @@ impl Tables {
             dem_substitutes.entry(text(&row, 0)).or_insert(motions);
         }
         Ok(Self {
+            npcs,
+            monsters: monsters.collect(),
+            acts: acts.collect(),
+            visible,
+            partner_sets,
             items,
             picts,
+            partners: partners.collect(),
             face_types: table("face_type.csv")?
                 .iter()
                 .map(|r| (number(r, 0), text(r, 1)))
@@ -159,13 +291,80 @@ impl Tables {
         })
     }
 
-    /// `worn` in the order of packet 0x0029.
+    /// What a partner, a monster or an NPC is made of. Names may have the prefix of a player character, see [`borrowed`].
+    pub fn creature(&self, pict: u32) -> Option<Parts> {
+        let mut parts = self.picts.get(&pict)?.clone();
+        for name in parts.body.iter_mut().chain(&mut parts.slots) {
+            if name == "null" {
+                name.clear();
+            }
+        }
+        unprefixed(&parts.body[UPPER]).is_some().then_some(parts)
+    }
+
+    /// The motion for what is done by someone with this set.
+    pub fn act(&self, set: u32, what: usize) -> &'static str {
+        let row = self.acts.get(&set).or_else(|| self.acts.get(&0));
+        motion(row.and_then(|r| r.get(what)).copied().unwrap_or(0))
+    }
+
+    /// The set of a player character with these weapons (`0x903425`).
+    pub fn set(&self, look: &Character, outfit: &Outfit) -> u32 {
+        let hand = weapon_hand(outfit);
+        hand.get(usize::from(look.form == 1)).copied().unwrap_or(0)
+    }
+
+    /// [`Self::hidden`] for some motions.
+    pub fn hands(
+        &self,
+        motions: &[&'static str],
+        kind: u32,
+    ) -> Vec<(&'static str, &'static [&'static str])> {
+        let each = motions.iter().map(|m| (*m, self.hidden(m, kind)));
+        each.collect()
+    }
+
+    /// The hands that are empty in a motion, for a kind of weapon (`0x8f5790`, `0x905590`).
+    pub fn hidden(&self, motion: &str, kind: u32) -> &'static [&'static str] {
+        let number: u16 = motion.parse().unwrap_or(0);
+        let row = self.visible.get(&number);
+        // No weapon counts as the first kind here (`0x9628d0`).
+        let mode = match row.and_then(|r| r.get(kind.max(1) as usize)) {
+            Some(&mode) => mode,
+            None => weapon_mode(number, kind),
+        };
+        match mode {
+            1 => &ALL_HANDS[1..],
+            2 => &ALL_HANDS[..3],
+            3 => &ALL_HANDS,
+            4 => &ALL_HANDS[..1],
+            5 => &["s12", "s24"],
+            _ => &[],
+        }
+    }
+
+    /// The set of a partner that looks like this (`0x8e8737`).
+    pub fn partner_set(&self, pict: u32) -> u32 {
+        let fallback = || {
+            let same = self.monsters.iter().filter(|(_, m)| m.pict == pict);
+            same.min_by_key(|(id, _)| **id).map(|(_, m)| m.set)
+        };
+        let set = self.partner_sets.get(&pict).copied();
+        set.or_else(fallback).unwrap_or(0)
+    }
+
+    /// `worn` are item ids in the order of packet 0x0029.
     pub fn parts(&self, look: &Character, worn: &[u32]) -> Parts {
+        let pict = |id| self.items.get(id).map_or(0, |item| item.pict);
+        self.wear(look, &worn.iter().map(pict).collect::<Vec<_>>())
+    }
+
+    /// The same for what the items look like, which is what the map server sends.
+    pub fn wear(&self, look: &Character, worn: &[u32]) -> Parts {
         // What an item fills in replaces what an earlier one did, "null" included; the item's type does not matter.
         let mut parts = Parts::default();
         for (i, id) in worn.iter().take(14).enumerate() {
-            let pict = self.items.get(id).map_or(0, |item| item.pict);
-            let Some(pict) = self.picts.get(&pict).filter(|_| pict > 0) else {
+            let Some(pict) = self.picts.get(id).filter(|_| *id > 0) else {
                 continue;
             };
             let from = pict.body.iter().chain(&pict.slots);
@@ -346,7 +545,7 @@ impl Tables {
             confirm: if hovers { "936" } else { "137" },
             delete: "134",
             // Types 24 to 31 of `0x8f5790`.
-            keeps_weapon: matches!(
+            weapon: match matches!(
                 weapon,
                 "EXSWORD"
                     | "EXGUN"
@@ -356,7 +555,10 @@ impl Tables {
                     | "PARTS_LONGRANGE"
                     | "SETPARTS_BLOW"
                     | "SETPARTS_SLASH"
-            ),
+            ) {
+                true => 24,
+                false => 0,
+            },
         }
     }
 
@@ -467,6 +669,61 @@ fn recolor(name: &mut String, color: u32, find: impl Fn(&str) -> Option<usize>) 
     }
 }
 
+/// Kinds of weapons out of range count as none.
+fn weapon(kind: u32) -> u32 {
+    if kind < 35 { kind } else { 0 }
+}
+
+/// The hand that counts for motions (`0x8fdd60`).
+fn weapon_hand(outfit: &Outfit) -> &[u32] {
+    let kind = |hand: &[u32]| weapon(hand.get(2).copied().unwrap_or(0));
+    let [first, second] = &outfit.hands;
+    match kind(first) == 10 || (kind(second) == 0 && kind(first) != 0) {
+        true => first,
+        false => second,
+    }
+}
+
+pub fn weapon_kind(outfit: &Outfit) -> u32 {
+    weapon(weapon_hand(outfit).get(2).copied().unwrap_or(0))
+}
+
+/// The rest of `0x8f5790`. TODO: as if the option `WeaponEverVisible` were off; with it, 111 and 121 are like 112
+/// and 122.
+fn weapon_mode(motion: u16, kind: u32) -> u32 {
+    match (motion / 100, motion) {
+        _ if (24..32).contains(&kind) => 0,
+        (8 | 80, _) => 3,
+        (2..=4, _) if kind == 32 => 3,
+        (3 | 4, _) => 0,
+        (2, 200..=206) => 1,
+        (2, _) => 3,
+        (1, 111 | 121 | 156 | 157) => 0,
+        (1, 112 | 122 | 154 | 155 | 183 | 184 | 186 | 187) => match kind {
+            4 | 12 if motion < 154 => 5,
+            12 | 14 | 16 | 22 | 23 | 32 => 0,
+            _ => 4,
+        },
+        (1 | 20..=24, _) => 3,
+        _ => 0,
+    }
+}
+
+/// A creature can have parts of a player character, whose names already start with the prefix: the character that has
+/// this prefix, and the rest of the name (`0x8fa750`, `0x8fedc0`).
+pub fn borrowed(name: &str) -> Option<(Character, String)> {
+    let (prefix, rest) = name
+        .split_once('_')
+        .filter(|(prefix, _)| prefix.len() < 3)?;
+    let prefix: u32 = prefix.parse().ok()?;
+    let look = Character {
+        race: prefix / 2,
+        gender: prefix % 2,
+        ..Default::default()
+    };
+    Some((look, rest.to_owned()))
+}
+
 /// Whether a name still needs a prefix. None if it is not a part name at all.
 fn unprefixed(name: &str) -> Option<bool> {
     name.find('_').map(|at| at < 3)
@@ -546,6 +803,21 @@ pub(crate) mod tests {
     fn slots(parts: &Parts) -> Vec<(usize, &str)> {
         let slots = parts.slots.iter().map(String::as_str).enumerate();
         slots.filter(|(_, name)| !name.is_empty()).collect()
+    }
+
+    #[test]
+    fn hands_without_a_weapon() {
+        let t = tables();
+        let hidden = |motion, kind| t.hidden(motion, kind).len();
+        // Kind 2: seen while one stands or fights, not while one sits; in one hand for some skills.
+        assert_eq!(
+            ["111", "331", "135", "201", "210"].map(|m| hidden(m, 2)),
+            [0, 0, 4, 3, 4]
+        );
+        // From the table, and not for the parts of machines.
+        assert_eq!([0, 2, 26].map(|kind| hidden("9016", kind)), [4, 4, 0]);
+        assert_eq!((hidden("135", 26), hidden("112", 4)), (0, 2));
+        assert_eq!(motion(9016), "9016");
     }
 
     #[test]

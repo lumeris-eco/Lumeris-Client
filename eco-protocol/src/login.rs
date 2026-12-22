@@ -9,16 +9,22 @@ use md5::Md5;
 use sha1::{Digest, Sha1};
 
 // Server -> client.
+pub const S_CREATE_ACK: u16 = 0x00A1;
 pub const S_DELETE_ACK: u16 = 0x00A6;
 pub const S_VERSION: u16 = 0x0002;
 pub const S_LOGIN_ALLOWED: u16 = 0x001E;
 pub const S_LOGIN_ACK: u16 = 0x0020;
 pub const S_CHAR_LIST: u16 = 0x0028;
 pub const S_CHAR_EQUIP: u16 = 0x0029;
+/// The login server is done with the character chosen for the map server.
+pub const S_CHAR_STATUS: u16 = 0x002B;
 pub const S_LIST_READY: u16 = 0x0030;
 pub const S_SERVER_LIST_START: u16 = 0x0032;
 pub const S_SERVER_ENTRY: u16 = 0x0033;
 pub const S_SERVER_LIST_END: u16 = 0x0034;
+/// The same number as [`S_SERVER_ENTRY`], but from the login server.
+pub const S_MAP_SERVER: u16 = 0x0033;
+pub const S_MAP_ID: u16 = 0x00A8;
 
 /// Sent right after an accepted login on the validation server, and again while [`S_LIST_READY`] is not 0.
 pub const ASK_LIST_READY: [u8; 2] = [0x00, 0x2F];
@@ -107,14 +113,14 @@ pub fn login(
 }
 
 /// Reads a packet body in order. The packet is already complete, so running out of bytes is a bad packet.
-struct Body<'a>(&'a [u8]);
+pub(crate) struct Body<'a>(&'a [u8]);
 
 impl<'a> Body<'a> {
-    fn new(packet: &'a [u8]) -> Result<Self, DecodeError> {
+    pub(crate) fn new(packet: &'a [u8]) -> Result<Self, DecodeError> {
         packet.get(2..).map(Body).ok_or(DecodeError::BadContentLen)
     }
 
-    fn bytes(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
+    pub(crate) fn bytes(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
         let (head, rest) = self
             .0
             .split_at_checked(n)
@@ -124,7 +130,7 @@ impl<'a> Body<'a> {
     }
 
     /// Big-endian unsigned number of `width` (at most 4) bytes.
-    fn uint(&mut self, width: usize) -> Result<u32, DecodeError> {
+    pub(crate) fn uint(&mut self, width: usize) -> Result<u32, DecodeError> {
         Ok(self
             .bytes(width)?
             .iter()
@@ -132,7 +138,7 @@ impl<'a> Body<'a> {
     }
 
     /// Length of an array of at most `max` elements.
-    fn count(&mut self, max: usize) -> Result<usize, DecodeError> {
+    pub(crate) fn count(&mut self, max: usize) -> Result<usize, DecodeError> {
         let n = match self.uint(1)? {
             0xFD => self.uint(4)?,
             // A 64-bit length, of which the client only takes small ones.
@@ -145,7 +151,7 @@ impl<'a> Body<'a> {
     }
 
     /// UTF-8 text of at most `max` bytes, up to the first NUL if there is one (`0x9b4720`).
-    fn text(&mut self, max: usize) -> Result<String, DecodeError> {
+    pub(crate) fn text(&mut self, max: usize) -> Result<String, DecodeError> {
         let len = self.count(max)?;
         let bytes = self.bytes(len)?;
         let bytes = bytes.split(|&b| b == 0).next().unwrap_or_default();
@@ -154,7 +160,7 @@ impl<'a> Body<'a> {
     }
 
     /// Numbers of `width` bytes each.
-    fn array(&mut self, width: usize, max: usize) -> Result<Vec<u32>, DecodeError> {
+    pub(crate) fn array(&mut self, width: usize, max: usize) -> Result<Vec<u32>, DecodeError> {
         (0..self.count(max)?).map(|_| self.uint(width)).collect()
     }
 }
@@ -287,6 +293,27 @@ pub fn parse_char_equip(packet: &[u8]) -> Result<[Vec<u32>; SLOTS], DecodeError>
     Ok(slots)
 }
 
+/// 0x00A0: a new character in its slot, with the name and the look of `c` (`0x86fd90`, `0x871870`). None if the name
+/// does not fit. Lumeris bans accounts that send hair which does not go with race and gender.
+pub fn create_character(c: &Character) -> Option<Vec<u8>> {
+    let length = c.name.len() + 1;
+    if length > 32 || c.name.contains('\0') {
+        return None;
+    }
+    let mut p = vec![0x00, 0xA0, u8::try_from(c.slot).ok()?, length as u8];
+    p.extend_from_slice(c.name.as_bytes());
+    p.extend([0, c.race as u8, c.gender as u8]);
+    p.extend((c.hair_style as u16).to_be_bytes());
+    p.push(c.hair_color as u8);
+    p.extend((c.face as u16).to_be_bytes());
+    Some(p)
+}
+
+/// 0x00A1: 0 if the character is there now. The server then sends the characters again.
+pub fn parse_create_ack(packet: &[u8]) -> Result<i32, DecodeError> {
+    Ok(Body::new(packet)?.uint(4)? as i32)
+}
+
 /// 0x00A5: deletes the character in `slot` for good (`0x86fe00`). The server checks `key`, and in any case sends the
 /// characters again.
 pub fn delete_character(slot: u8, key: &str) -> Vec<u8> {
@@ -301,9 +328,70 @@ pub fn parse_delete_ack(packet: &[u8]) -> Result<i32, DecodeError> {
     Ok(i32::from(Body::new(packet)?.uint(1)? as i8))
 }
 
+/// 0x00A7: plays the character in `slot` (`0x871bf0`).
+pub fn select_character(slot: u8) -> Vec<u8> {
+    vec![0x00, 0xA7, slot]
+}
+
+/// 0x00A8: the map it is on; None if the server has none for it (`0x871b70`).
+pub fn parse_map_id(packet: &[u8]) -> Result<Option<u32>, DecodeError> {
+    let id = Body::new(packet)?.uint(4)?;
+    Ok((id as i32 > 0).then_some(id))
+}
+
+/// 0x0032 to the login server: which map server has `map` (`0x875de0`).
+pub fn ask_map_server(map: u32) -> Vec<u8> {
+    [&[0x00, 0x32], &map.to_be_bytes()[..]].concat()
+}
+
+/// [`S_MAP_SERVER`]: its `host:port`; None if it is not running (`0x875cf0`).
+pub fn parse_map_server(packet: &[u8]) -> Result<Option<String>, DecodeError> {
+    let mut b = Body::new(packet)?;
+    let id = b.uint(1)? as i8;
+    let host = b.text(0x20)?;
+    let port = b.uint(4)?;
+    Ok((id >= 0).then(|| format!("{host}:{port}")))
+}
+
+/// 0x002A to the login server, once the map server has accepted the account (`0x8785e0`).
+pub fn char_status(slot: u8) -> Vec<u8> {
+    vec![0x00, 0x2A, 0, 0, 0, slot]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_character() {
+        let mut c = Character {
+            name: "Ai".into(),
+            race: 1,
+            gender: 1,
+            hair_style: 14,
+            hair_color: 62,
+            face: 104,
+            ..Default::default()
+        };
+        let packet = b"\0\xA0\0\x03Ai\0\x01\x01\0\x0E\x3E\0\x68";
+        assert_eq!(create_character(&c).unwrap(), packet);
+        c.name = "a".repeat(32);
+        assert_eq!(create_character(&c), None);
+        assert_eq!(parse_create_ack(&[0, 0xA1, 255, 255, 255, 0x9E]), Ok(-98));
+        assert!(parse_create_ack(&[0, 0xA1, 0]).is_err());
+    }
+
+    #[test]
+    fn on_to_the_map() {
+        assert_eq!(parse_map_id(&[0, 0xA8, 0, 1, 0, 0]), Ok(Some(65536)));
+        assert_eq!(parse_map_id(&[0, 0xA8, 255, 255, 255, 255]), Ok(None));
+        assert_eq!(ask_map_server(258), [0, 0x32, 0, 0, 1, 2]);
+        let mut p = b"\0\x33\x01\x0A127.0.0.1\0\0\0\x32\xCA".to_vec();
+        assert_eq!(parse_map_server(&p), Ok(Some("127.0.0.1:13002".into())));
+        p[2] = 0xFF;
+        assert_eq!(parse_map_server(&p), Ok(None));
+        assert!(parse_map_server(&p[..15]).is_err());
+    }
 
     #[test]
     fn deleting() {

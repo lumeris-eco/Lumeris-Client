@@ -4,7 +4,8 @@
 //! `sNN`) and `0x52fd00` (their transform), animation names of parts `0x8ff680`, starting a clip `0x50a000`, looping
 //! and the end of a fade `0x50a420`.
 
-use crate::look::{self, Motions, Tables};
+use crate::loading::random;
+use crate::look::{self, Motions, Parts, Tables};
 use crate::net::invalid;
 use eco_assets::anim::{Clip, parse_clip};
 use eco_assets::archive::Archive;
@@ -12,27 +13,48 @@ use eco_assets::attr::{Material, parse_attr};
 use eco_assets::mrb::{HitBox, Mesh, Model, Name, Skeleton, parse_model};
 use eco_assets::tex::{Texture, parse_texture};
 use eco_protocol::login;
+use eco_protocol::map::Outfit;
 use eco_render::material::{Context, parse_context};
 use eco_render::pose::Pose;
-use eco_render::{Drawable, Renderer};
+use eco_render::{Cover, Drawable, Renderer};
 use glam::{Mat4, Quat, Vec3};
 use std::io::Result;
 use std::path::Path;
+use std::rc::Rc;
 
-struct Piece {
+pub struct Piece {
     /// See [`Renderer::upload`]: the base of its part plus its place in the model file (`0x938230`).
     order: u32,
-    mesh: Mesh,
+    pub mesh: Mesh,
     texture: Texture,
-    material: Material,
+    /// For a material that mixes two.
+    second: Option<Texture>,
+    /// How the picture moves over the mesh, empty if it does not.
+    pub movement: Name,
+    pub material: Material,
     context: Context,
 }
 
+impl Piece {
+    /// `room`: how many copies there can be.
+    pub fn upload(&self, renderer: &Renderer, room: usize) -> Drawable {
+        let cover = Cover {
+            texture: &self.texture,
+            second: self.second.as_ref(),
+            material: &self.material,
+            context: &self.context,
+        };
+        renderer.upload(self.order, &self.mesh, &cover, room)
+    }
+}
+
 /// What an attr entry names: a model and its visible meshes.
-struct Loaded {
-    skeleton: Skeleton,
-    boxes: Vec<HitBox>,
-    pieces: Vec<Piece>,
+pub struct Loaded {
+    pub skeleton: Skeleton,
+    pub boxes: Vec<HitBox>,
+    pub pieces: Vec<Piece>,
+    /// The file of the model, which may also hold a clip.
+    pub file: Vec<u8>,
 }
 
 /// A model with its own skeleton and animation.
@@ -61,12 +83,11 @@ pub struct Character {
     motion: &'static str,
     /// Stops at the end of the motion instead of starting over.
     once: bool,
-    keeps_weapon: bool,
+    /// Hands without a weapon, by motion.
+    hidden: Vec<(&'static str, &'static [&'static str])>,
+    /// Those of the current motion, or of the last one that this figure was loaded with.
+    bare: &'static [&'static str],
 }
-
-/// Motions without a weapon in the hands, and the sockets it hangs on (`0x905590`).
-const EMPTY_HANDED: [&str; 4] = ["113", "134", "135", "137"];
-const WEAPON_SOCKETS: [&str; 4] = ["s12", "s13", "s22", "s24"];
 
 /// Draw order of the parts by slot, `0xb7d970`. The body has 100, the pieces added to it 0.
 const PART_ORDER: [u32; 27] = [
@@ -76,7 +97,7 @@ const PART_ORDER: [u32; 27] = [
 const BODY_ORDER: u32 = 100;
 
 /// The archives that hold models.
-struct Archives {
+pub struct Archives {
     attr: Vec<Archive>,
     mrb: Vec<Archive>,
     tex: Vec<Archive>,
@@ -86,7 +107,7 @@ struct Archives {
 
 /// Folders with characters, their equipment, or what rooms are made of. The client puts the files of all of them in one map (`0x936d80`), where a
 /// later folder replaces a name of an earlier one.
-const FOLDERS: [&str; 21] = [
+const FOLDERS: [&str; 22] = [
     "map",
     "mapobj",
     "chara",
@@ -108,10 +129,11 @@ const FOLDERS: [&str; 21] = [
     "npc",
     "marionette",
     "other",
+    "furniture",
 ];
 
 impl Archives {
-    fn open(data: &Path) -> Result<Self> {
+    pub fn open(data: &Path) -> Result<Self> {
         let open = |kind| {
             // The first hit counts in `find`, so the last folder comes first.
             let paths = FOLDERS.iter().rev().map(|f| data.join(f).join(kind));
@@ -128,7 +150,7 @@ impl Archives {
         })
     }
 
-    fn load(&mut self, attr: &str, order: u32) -> Result<Loaded> {
+    pub fn load(&mut self, attr: &str, order: u32) -> Result<Loaded> {
         let materials = need(&mut self.attr, attr.as_bytes())?;
         let attr = parse_attr(&materials).ok_or_else(|| invalid(format!("{attr}: rusak")))?;
         let model = need(&mut self.mrb, &attr.model)?;
@@ -138,16 +160,21 @@ impl Archives {
             boxes,
         } = parse_model(&model).ok_or_else(|| invalid("model rusak"))?;
         let mut materials = attr.materials;
+        if attr.effect == 0 {
+            materials.iter_mut().for_each(|m| m.movement.clear());
+        }
         let mut pieces = Vec::new();
         for (order, mesh) in (order..).zip(meshes) {
             let Some(i) = materials.iter().position(|m| m.node == mesh.name) else {
                 continue;
             };
-            let material = materials.swap_remove(i);
+            // Several meshes can have the same one.
+            let material = materials[i].clone();
             if !material.visible {
                 continue;
             }
-            match self.piece(order, mesh, material) {
+            let before = pieces.last().map(|p: &Piece| &p.texture);
+            match self.piece(order, mesh, material, before) {
                 Ok(piece) => pieces.push(piece),
                 Err(e) => eprintln!("Sebagian model tidak digambar: {e}"),
             }
@@ -156,12 +183,27 @@ impl Archives {
             skeleton,
             boxes,
             pieces,
+            file: model,
         })
     }
 
-    fn piece(&mut self, order: u32, mesh: Mesh, material: Material) -> Result<Piece> {
-        let texture = need(&mut self.tex, &material.textures[0])?;
-        let texture = parse_texture(&texture).ok_or_else(|| invalid("tekstur rusak"))?;
+    /// `before`: the picture of the mesh before this one. The client leaves the last one in place if there is none
+    /// (`0x51d570`); it is not always of the same model there.
+    fn piece(
+        &mut self,
+        order: u32,
+        mesh: Mesh,
+        mut material: Material,
+        before: Option<&Texture>,
+    ) -> Result<Piece> {
+        let texture = match find(&mut self.tex, &material.textures[0])? {
+            Some(bytes) => parse_texture(&bytes).ok_or_else(|| invalid("tekstur rusak"))?,
+            None => before.cloned().unwrap_or_else(|| Texture {
+                width: 1,
+                height: 1,
+                bgra: vec![255; 4],
+            }),
+        };
         let context = match material.context.as_slice() {
             b"" if mesh.palette.is_empty() => b"RIGID_TOON.CT",
             b"" => b"BLEND_TOON.CT",
@@ -171,10 +213,16 @@ impl Archives {
         let name = String::from_utf8_lossy(context);
         let context = parse_context(&bytes)
             .ok_or_else(|| invalid(format!("material {name} belum didukung")))?;
+        let second = context.mixes().then(|| {
+            let second = need(&mut self.tex, &material.textures[1])?;
+            parse_texture(&second).ok_or_else(|| invalid("tekstur kedua rusak"))
+        });
         Ok(Piece {
             order,
             mesh,
             texture,
+            second: second.transpose()?,
+            movement: std::mem::take(&mut material.movement),
             material,
             context,
         })
@@ -314,9 +362,30 @@ impl Part {
     }
 }
 
+/// Whether the line from `eye` along `direction` enters one of the boxes of a model at `root`.
+pub fn crosses(boxes: &[HitBox], root: Mat4, eye: Vec3, direction: Vec3) -> bool {
+    let inside = root.inverse();
+    let (eye, direction) = (
+        inside.transform_point3(eye),
+        inside.transform_vector3(direction),
+    );
+    boxes.iter().any(|b| {
+        let along = |v: Vec3| Vec3::from(b.axes.map(|axis| v.dot(axis.into())));
+        let (from, way) = (along(eye - Vec3::from(b.center)), along(direction));
+        let half = Vec3::from(b.size) / 2.0;
+        let (a, b) = ((-half - from) / way, (half - from) / way);
+        let (enter, leave) = (a.min(b).max_element(), a.max(b).min_element());
+        enter >= 0.0 && enter <= leave
+    })
+}
+
 /// Time after `dt` seconds in a looping clip that ends at `end`.
 fn advance(time: f32, dt: f32, end: f32) -> f32 {
-    let time = time + dt * 1000.0;
+    wrap(time + dt * 1000.0, end)
+}
+
+/// Starts over at `end`.
+pub fn wrap(time: f32, end: f32) -> f32 {
     if time > end && end > 0.0 {
         time - (time / end).trunc() * end
     } else {
@@ -327,14 +396,14 @@ fn advance(time: f32, dt: f32, end: f32) -> f32 {
 /// Everything from the game's data folder that characters are made of.
 pub struct Wardrobe {
     archives: Archives,
-    tables: Tables,
+    pub tables: Rc<Tables>,
 }
 
 impl Wardrobe {
     pub fn open(data: &Path) -> Result<Self> {
         Ok(Self {
             archives: Archives::open(data)?,
-            tables: Tables::open(data)?,
+            tables: Rc::new(Tables::open(data)?),
         })
     }
 
@@ -359,31 +428,95 @@ impl Wardrobe {
     /// `worn` are item ids in the order of packet 0x0029. Fails only without a body: other parts that cannot be loaded
     /// are left out, as in the client. Also gives the motions of the select screen, the only ones that are loaded.
     pub fn dress(&mut self, look: &login::Character, worn: &[u32]) -> Result<(Character, Motions)> {
-        let Self { archives, tables } = self;
-        let names = tables.parts(look, worn);
-        let motions = tables.select_motions(look, worn, &names);
+        let names = self.tables.parts(look, worn);
+        let motions = self.tables.select_motions(look, worn, &names);
         let Motions {
             idle,
             walk,
             confirm,
             delete,
-            keeps_weapon,
+            weapon,
         } = motions;
-        let loaded = [idle, walk, confirm, delete];
+        // The last one is for a race that is chosen for a new character.
+        let loaded = [idle, walk, confirm, delete, "113"];
+        let mut character = self.assemble(Some(look), &names, &loaded)?;
+        character.hide(self.tables.hands(&loaded, weapon));
+        Ok((character, motions))
+    }
+
+    /// The same for someone in a map, who can do `motions`.
+    pub fn person(
+        &mut self,
+        look: &login::Character,
+        outfit: &Outfit,
+        motions: &[&'static str],
+    ) -> Result<Character> {
+        let names = self.tables.wear(look, &outfit.pictures);
+        let mut character = self.assemble(Some(look), &names, motions)?;
+        character.hide(self.tables.hands(motions, look::weapon_kind(outfit)));
+        character.stand_in_box(look.race == 1);
+        Ok(character)
+    }
+
+    /// A monster, a partner or an NPC.
+    pub fn creature(&mut self, pict: u32, motions: &[&'static str]) -> Result<Character> {
+        let names = self.tables.creature(pict);
+        let names = names.ok_or_else(|| invalid(format!("tampilan {pict} tidak dikenal")))?;
+        let mut character = self.assemble(None, &names, motions)?;
+        character.stand_in_box(false);
+        Ok(character)
+    }
+
+    /// One of the partners, whichever comes, and its size.
+    pub fn partner(&mut self, motion: &'static str) -> Result<(Character, f32)> {
+        let mut result = Err(invalid("tidak ada partner"));
+        for _ in 0..20 {
+            let i = random(self.tables.partners.len());
+            let Some(&(pict, scale)) = self.tables.partners.get(i) else {
+                break;
+            };
+            result = self.creature(pict, &[motion]).map(|c| (c, scale));
+            let complete = |c: &Character| c.parts[0].pieces.len() * c.parts[0].clips.len() > 0;
+            if result.as_ref().is_ok_and(|(c, _)| complete(c)) {
+                break;
+            }
+        }
+        result
+    }
+
+    /// `look`: None for a creature.
+    fn assemble(
+        &mut self,
+        look: Option<&login::Character>,
+        names: &Parts,
+        loaded: &[&'static str],
+    ) -> Result<Character> {
+        let Self { archives, tables } = self;
+        // Whose prefix a part has, and its name without that.
+        let own = |name: &str| match look {
+            Some(look) => (look.clone(), name.to_owned()),
+            None => look::borrowed(name).unwrap_or_else(|| (Default::default(), name.to_owned())),
+        };
         let (upper, others) = names.body.split_first().expect("fixed size");
+        let (body, upper) = own(upper);
         let Loaded {
             skeleton,
             boxes,
             mut pieces,
-        } = archives.first(&look::body_files(look, upper), BODY_ORDER)?;
+            ..
+        } = archives.first(&look::body_files(&body, &upper), BODY_ORDER)?;
         for name in others.iter().filter(|n| !n.is_empty()) {
-            match archives.body_piece(&look::body_files(look, name), &skeleton) {
+            let (look, name) = own(name);
+            match archives.body_piece(&look::body_files(&look, &name), &skeleton) {
                 Ok(more) => pieces.extend(more),
                 Err(e) => eprintln!("Bagian badan {name} dilewati: {e}"),
             }
         }
-        let mut parts = vec![Part::new(skeleton, pieces, &loaded, |motion| {
-            archives.clip(&tables.body_clips(look, &names, motion))
+        let mut names = names.clone();
+        names.body[0] = upper;
+        let names = &names;
+        let mut parts = vec![Part::new(skeleton, pieces, loaded, |motion| {
+            archives.clip(&tables.body_clips(&body, names, motion))
         })];
         for (slot, (name, order)) in names.slots.iter().zip(PART_ORDER).enumerate() {
             let socket = format!("s{slot:02}");
@@ -392,28 +525,33 @@ impl Wardrobe {
             if name.is_empty() || !there {
                 continue;
             }
-            match archives.first(&look::slot_files(look, name), order) {
+            let (own, short) = own(name);
+            let mut files = look::slot_files(&own, &short);
+            if look.is_none() {
+                files.insert(0, format!("{name}.TXT"));
+            }
+            match archives.first(&files, order) {
                 Ok(model) => {
-                    let part = Part::new(model.skeleton, model.pieces, &loaded, |motion| {
-                        archives.clip(&tables.slot_clips(look, &names, name, motion))
+                    let part = Part::new(model.skeleton, model.pieces, loaded, |motion| {
+                        archives.clip(&tables.slot_clips(&own, names, &short, motion))
                     });
                     parts.push(Part {
                         socket: Some(socket),
-                        scale: scale(look, slot),
+                        scale: scale(&own, slot),
                         ..part
                     });
                 }
                 Err(e) => eprintln!("Bagian {name} dilewati: {e}"),
             }
         }
-        let character = Character {
+        Ok(Character {
             parts,
             boxes,
             motion: "",
             once: false,
-            keeps_weapon,
-        };
-        Ok((character, motions))
+            hidden: Vec::new(),
+            bare: &[],
+        })
     }
 
     /// A room, which has no motions.
@@ -443,7 +581,8 @@ impl Wardrobe {
             boxes: model.boxes,
             motion: "",
             once: false,
-            keeps_weapon: false,
+            hidden: Vec::new(),
+            bare: &[],
         })
     }
 }
@@ -468,18 +607,45 @@ impl Character {
     /// One drawable per mesh, in the order [`Self::place`] expects.
     pub fn upload(&self, renderer: &Renderer) -> Vec<Drawable> {
         let pieces = self.parts.iter().flat_map(|p| &p.pieces);
-        pieces
-            .map(|p| renderer.upload(p.order, &p.mesh, &p.texture, &p.material, &p.context))
-            .collect()
+        pieces.map(|p| p.upload(renderer, 1)).collect()
     }
 
     /// Starts `motion` unless it is playing already. `fade` is in milliseconds.
     pub fn play(&mut self, motion: &'static str, fade: f32) {
         if self.motion != motion {
             self.motion = motion;
-            self.once = false;
+            self.empty_hands();
             self.parts.iter_mut().for_each(|p| p.play(motion, fade));
         }
+        self.once = false;
+    }
+
+    /// Goes on where `before` is in the same motion, after a change of looks (`0x9318e0`).
+    pub fn keep_time(&mut self, before: &Character) {
+        for part in &mut self.parts {
+            let mut others = before.parts.iter();
+            let same = others.find(|p| p.socket == part.socket);
+            // The earlier figure may not have had the clip.
+            let clip = |p: &Part| p.playing.map(|i| p.clips[i].0);
+            let same = same.filter(|p| clip(p) == clip(part));
+            part.time = same.filter(|p| p.fade.is_none()).map_or(0.0, |p| p.time);
+        }
+    }
+
+    /// Lets the next motion start even if it is the one that plays.
+    pub fn start_over(&mut self) {
+        self.motion = "";
+    }
+
+    /// Goes on with the motion of an earlier figure of the same person.
+    pub fn take_over(&mut self, before: &Character) {
+        self.play(before.motion, 0.0);
+        self.once = before.once;
+        self.keep_time(before);
+    }
+
+    pub fn plays(&self, motion: &str) -> bool {
+        self.motion == motion
     }
 
     /// Milliseconds for the change to `motion` where the client does not give a time itself, `0x8f5400`.
@@ -488,6 +654,17 @@ impl Character {
         match common(self.motion) && common(motion) {
             true => 300.0,
             false => 150.0,
+        }
+    }
+
+    fn hide(&mut self, hidden: Vec<(&'static str, &'static [&'static str])>) {
+        self.hidden = hidden;
+        self.empty_hands();
+    }
+
+    fn empty_hands(&mut self) {
+        if let Some((_, sockets)) = self.hidden.iter().find(|(m, _)| *m == self.motion) {
+            self.bare = sockets;
         }
     }
 
@@ -520,6 +697,22 @@ impl Character {
         sounds.collect()
     }
 
+    /// The usual box to click on for a character without its own (`0x8fb1b0`). Titania float.
+    pub fn stand_in_box(&mut self, titania: bool) {
+        if self.boxes.is_empty() {
+            self.boxes.push(HitBox {
+                center: [0.0, if titania { 90.0 } else { 70.0 }, 0.0],
+                size: [70.0, 140.0, 70.0],
+                axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            });
+        }
+    }
+
+    /// Whether the line from `eye` along `direction` meets one of the boxes of the character at `root`.
+    pub fn hit(&self, root: Mat4, eye: Vec3, direction: Vec3) -> bool {
+        crosses(&self.boxes, root, eye, direction)
+    }
+
     /// Position and rotation of a named point of a model that stands at the origin.
     pub fn point(&self, name: &str) -> Option<(Vec3, Quat)> {
         let mut bones = self.parts[0].skeleton.bones.iter();
@@ -527,16 +720,15 @@ impl Character {
         Some((bone.position.into(), Quat::from_array(bone.rotation)))
     }
 
-    /// Puts the character at `root` in its current pose.
-    pub fn place(&self, renderer: &Renderer, drawables: &[Drawable], root: Mat4) {
+    /// Puts the character at `root` in its current pose. `alpha`: how solid it is.
+    pub fn place(&self, renderer: &Renderer, drawables: &[Drawable], root: Mat4, alpha: f32) {
         let body = &self.parts[0];
         let pose = |p: &Part, root| Pose::new(&p.skeleton, p.clip(), root);
         let body_pose = pose(body, root);
         let mut drawables = drawables.iter();
         for part in &self.parts {
             let at = part.socket.as_ref().and_then(|name| {
-                let bare = EMPTY_HANDED.contains(&self.motion) && !self.keeps_weapon;
-                if bare && WEAPON_SOCKETS.contains(&name.as_str()) {
+                if self.bare.contains(&name.as_str()) {
                     return Some(Mat4::ZERO);
                 }
                 let at = body_pose.socket(&body.skeleton, name.as_bytes())?;
@@ -544,7 +736,7 @@ impl Character {
             });
             let pose = pose(part, at.unwrap_or(root));
             for (piece, drawable) in part.pieces.iter().zip(&mut drawables) {
-                renderer.set_bones(drawable, &pose.palette(&part.skeleton, &piece.mesh));
+                renderer.set_bones(drawable, &pose.palette(&part.skeleton, &piece.mesh), alpha);
             }
         }
     }
@@ -554,6 +746,24 @@ impl Character {
 mod tests {
     use super::*;
     use crate::look::tests::look;
+
+    #[test]
+    fn hands_stay_empty_until_the_next_motion_is_loaded() {
+        let mut wardrobe = Wardrobe::open(Path::new("../../data")).unwrap();
+        let sword = Outfit {
+            hands: [vec![0, 0, 2], vec![0; 3]],
+            ..Default::default()
+        };
+        let mut c = wardrobe
+            .person(&look(0, 1), &sword, &["111", "135"])
+            .unwrap();
+        c.play("111", 0.0);
+        assert!(c.bare.is_empty());
+        for motion in ["135", "113"] {
+            c.play(motion, 0.0);
+            assert_eq!(c.bare.len(), 4);
+        }
+    }
 
     #[test]
     fn piece_keeps_the_meshes_that_fit() {
