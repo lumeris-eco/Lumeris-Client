@@ -20,7 +20,8 @@ jobs:
           name: windows
           path: Lumeris-Client-windows-x64.exe
   mac:
-    runs-on: macos-latest
+    # Makes programs for both kinds of Mac; machines with an Apple processor are often all taken.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
