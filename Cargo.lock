@@ -517,6 +517,7 @@ dependencies = [
 name = "eco-protocol"
 version = "0.1.0"
 dependencies = [
+ "getrandom",
  "md-5",
  "num-bigint",
  "sha1",

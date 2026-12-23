@@ -1,4 +1,8 @@
 //! ECO client: `eco-client [folder]`, where the folder is that of the original client, with `data` and `server.lst`.
+//! Without one the client looks for it, see [`system::game_folder`].
+
+// No console window beside that of the game.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod actor;
 mod adverts;
@@ -109,6 +113,7 @@ mod status_ui;
 mod stock;
 mod storage;
 mod synthesis;
+mod system;
 mod talk_show;
 mod talk_ui;
 mod text;
@@ -133,17 +138,24 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1);
-    let game = args
-        .next()
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
-    if args.next().is_some() || !game.join("data").is_dir() {
-        eprintln!("Pemakaian: eco-client [folder client asli, yang berisi data/ dan server.lst]");
-        return ExitCode::FAILURE;
-    }
     let home = std::env::home_dir().unwrap_or_default();
+    let mut args = std::env::args_os().skip(1);
+    let game = match args.next().map(PathBuf::from) {
+        Some(game) if args.next().is_none() && system::is_game(&game) => game,
+        Some(_) => {
+            eprintln!(
+                "Pemakaian: eco-client [folder client asli, yang berisi data/ dan server.lst]"
+            );
+            return ExitCode::FAILURE;
+        }
+        None => match system::game_folder(&home.join(".eco-client.folder")) {
+            Some(game) => game,
+            None => return ExitCode::SUCCESS,
+        },
+    };
     if let Err(e) = viewer::run(&game, home.join(".eco-client.ini")) {
         eprintln!("Gagal: {e}");
+        system::tell(&format!("The client had to stop: {e}"));
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

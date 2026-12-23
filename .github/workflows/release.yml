@@ -1,0 +1,43 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      # Else players would need the Visual C++ runtime.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release --locked -p eco-client
+      - run: copy target\release\eco-client.exe Lumeris-Client-windows-x64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: Lumeris-Client-windows-x64.exe
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: package/mac.sh out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: out/*.dmg
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [windows, mac]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      # A draft: somebody looks at it before players do.
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --prerelease --title "Lumeris Client $GITHUB_REF_NAME" Lumeris-Client-*
+        env:
+          GH_TOKEN: ${{ github.token }}

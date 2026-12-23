@@ -2,8 +2,9 @@
 //!
 //! From eco.exe: the keys `0x553ff9`, copying `0x9a6220`, the windows' own `0x9204b0`.
 
+use crate::system;
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, PoisonError};
 use winit::keyboard::{Key, ModifiersState};
@@ -29,12 +30,12 @@ fn start(job: Job) {
     let _ = jobs.send(job);
 }
 
-/// TODO: with the programs that every Mac has for it, and on Windows only copying. Use a library for it when the client runs there.
+/// With the programs that every Mac and every Windows has for it.
 fn work(job: Job) {
     // Without this they take the text for another encoding when no terminal has started the client.
     let program = |name| {
-        let mut program = Command::new(name);
-        program.env("LC_CTYPE", "UTF-8").stderr(Stdio::null());
+        let mut program = system::program(name);
+        program.env("LC_CTYPE", "UTF-8");
         program
     };
     match job {
@@ -47,7 +48,16 @@ fn work(job: Job) {
         }
         Job::Paste(back) => {
             let mut text = Vec::new();
-            if let Ok(mut child) = program("pbpaste").stdout(Stdio::piped()).spawn() {
+            let mut paste = program(if cfg!(windows) {
+                "powershell"
+            } else {
+                "pbpaste"
+            });
+            if cfg!(windows) {
+                let script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;[Console]::Write((Get-Clipboard -Raw))";
+                paste.args(["-NoProfile", "-Command", script]);
+            }
+            if let Ok(mut child) = paste.stdout(Stdio::piped()).spawn() {
                 let _ = child
                     .stdout
                     .take()

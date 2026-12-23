@@ -162,16 +162,9 @@ pub fn derive_session_key(
 /// Random exponent as 128 hex chars (64 random bytes). The original uses a
 /// SHA-1-seeded generator (`FUN_00413516`); any random exponent works — the
 /// server only ever sees R1 = g^e mod p.
-///
-/// TODO: /dev/urandom is Unix-only; switch to the `getrandom` crate when
-/// building for Windows.
 pub fn random_exponent() -> String {
-    use std::io::Read;
     let mut buf = [0u8; 64];
-    std::fs::File::open("/dev/urandom")
-        .expect("open /dev/urandom")
-        .read_exact(&mut buf)
-        .expect("read /dev/urandom");
+    getrandom::fill(&mut buf).expect("the system gives random bytes");
     buf.iter().map(|b| format!("{:02X}", b)).collect()
 }
 
