@@ -6,6 +6,7 @@
 
 use crate::balloon::Shown;
 use crate::field::Ranges;
+use crate::hud::Chat;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -241,6 +242,8 @@ const SOUND: Place = (2, 0);
 pub const SOUND_VOLUME: Place = (2, 1);
 const MUSIC: Place = (2, 2);
 pub const MUSIC_VOLUME: Place = (2, 3);
+const VOICE: Place = (2, 4);
+pub const VOICE_VOLUME: Place = (2, 5);
 
 /// Rows of the first tab, and what Low, Medium and High put there.
 pub const PRESETS: [(usize, [i32; 3]); 13] = [
@@ -306,6 +309,8 @@ pub struct Options {
     /// Size of the picture in a window, and on the full screen. Whether the screen has them is checked at the start.
     pub window: (u32, u32),
     pub full: (u32, u32),
+    /// Changed in the chat itself.
+    pub chat: Chat,
 }
 
 impl Options {
@@ -317,6 +322,11 @@ impl Options {
         };
         let pixels =
             |section, key, default| get(section, key).map_or(default, |n| number(&n).max(0) as u32);
+        let small = |key, count| {
+            Some(pixels("Env", key, 0) as usize)
+                .filter(|n| *n < count)
+                .unwrap_or(0)
+        };
         Self {
             rows: TABS.map(|rows| rows.iter().map(read).collect()),
             window: (
@@ -327,6 +337,12 @@ impl Options {
                 pixels("FullScreen", "FullX", 1024),
                 pixels("FullScreen", "FullY", 768),
             ),
+            chat: Chat {
+                channels: pixels("Env", "LogWinType", 511),
+                mode: small("ChatMode", 8),
+                // The sixth is for those who may hear all (`0x755d10`).
+                job: small("JobChatMode", 5),
+            },
         }
     }
 
@@ -338,6 +354,9 @@ impl Options {
             ("FullScreen", "FullX", self.full.0.to_string()),
             ("FullScreen", "FullY", self.full.1.to_string()),
             ("FullScreen", "FullBPP", "32".to_owned()),
+            ("Env", "LogWinType", self.chat.channels.to_string()),
+            ("Env", "ChatMode", self.chat.mode.to_string()),
+            ("Env", "JobChatMode", self.chat.job.to_string()),
         ];
         let rows = TABS.iter().zip(&self.rows);
         let mut emblem = 0;
@@ -369,6 +388,11 @@ impl Options {
         let mut tabs = TABS.iter().zip(&self.rows);
         let found = tabs.find_map(|(rows, values)| values.get(rows.iter().position(named)?));
         found.copied().unwrap_or(0)
+    }
+
+    /// Whether Ctrl+C copies, and Ctrl+X cuts.
+    pub fn edits(&self) -> [bool; 2] {
+        ["EditCopy", "EditCut"].map(|name| self.named(name) == 0)
     }
 
     pub fn get(&self, (tab, row): Place) -> i32 {
@@ -467,6 +491,10 @@ impl Options {
         self.get(MUSIC) == 0
     }
 
+    pub fn voice(&self) -> bool {
+        self.get(VOICE) == 0
+    }
+
     /// Seconds that a frame takes at least (`0xab3e50`).
     pub fn frame_time(&self) -> f32 {
         [0.0, 1.0 / 30.0, 1.0 / 60.0][self.get(FPS_LIMIT).clamp(0, 2) as usize]
@@ -517,6 +545,11 @@ mod tests {
             }
         }
         options.window = (1280, 800);
+        options.chat = Chat {
+            channels: 64,
+            mode: 6,
+            job: 4,
+        };
         let written = options.write();
         let count = written.len();
         let file: HashMap<_, _> = written.into_iter().map(|(s, k, v)| ((s, k), v)).collect();
@@ -531,5 +564,6 @@ mod tests {
         let again = Options::read(find, false);
         assert_eq!(again.rows, options.rows);
         assert_eq!(again.window, (1280, 800));
+        assert_eq!(again.chat, options.chat);
     }
 }

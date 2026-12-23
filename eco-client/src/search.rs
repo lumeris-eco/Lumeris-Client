@@ -5,7 +5,7 @@
 use crate::event::link;
 use crate::info::Texts;
 use crate::look::Tables;
-use crate::ui::{CANCEL, CLOSE, Control, Desktop, Kind, List, OK, Sheet, Window};
+use crate::ui::{CANCEL, CLOSE, Control, Desktop, Kind, List, OK, Sheet, Window, caption};
 use eco_protocol::quest::{end_search, search};
 
 pub const WINDOW: u16 = 0x2648;
@@ -50,7 +50,7 @@ impl Search {
                 },
                 button(OK, 84, 0),
                 button(CANCEL, 180, 56),
-                Control::button(CLOSE, [SIZE.0 - 28, -13, 24, 24], Sheet::Title, (208, 28)),
+                caption(CLOSE, SIZE.0, 0, false),
             ],
             ..Default::default()
         };

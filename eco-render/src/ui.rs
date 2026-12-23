@@ -1,11 +1,12 @@
 //! Flat pictures over the finished scene: windows, text and fades. States as in `0x54eab0` and `0x516f30`: blended, no
 //! depth, nearest texel. The client shifts by half a pixel for Direct3D 8 (`0x518040`); wgpu needs none.
 
-use crate::{COLOR_FORMAT, Renderer, layout_entry, upload_texture};
+use crate::material::Blend;
+use crate::{COLOR_FORMAT, Renderer, blend_state, layout_entry, upload_texture};
 use eco_assets::tex::Texture;
 use wgpu::util::DeviceExt;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TextureId(usize);
 
 /// One white texel, for areas of a single colour.
@@ -21,13 +22,16 @@ struct Quad {
     color: u32,
     /// In radians, clockwise around its middle.
     turn: f32,
+    /// Added to what is below it.
+    glows: bool,
 }
 
 /// Collects quads until [`Self::draw`]; later ones are on top.
 pub struct Ui {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipeline: wgpu::RenderPipeline,
+    /// Over what is there, and added to it.
+    pipelines: [wgpu::RenderPipeline; 2],
     layout: wgpu::BindGroupLayout,
     /// Nearest texel, and smooth.
     samplers: [wgpu::Sampler; 2],
@@ -58,7 +62,7 @@ impl Ui {
             immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::include_wgsl!("ui.wgsl"));
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipelines = [Blend::Alpha, Blend::Add].map(|blend| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("ui"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
@@ -80,18 +84,18 @@ impl Ui {
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: COLOR_FORMAT,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    blend: blend_state(blend),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
             multiview_mask: None,
             cache: None,
-        });
+        }));
         let mut ui = Self {
             samplers: [true, false].map(|nearest| renderer.sampler(true, nearest)),
             queue: renderer.queue.clone(),
             device,
-            pipeline,
+            pipelines,
             layout,
             textures: Vec::new(),
             quads: Vec::new(),
@@ -201,6 +205,19 @@ impl Ui {
             from,
             color,
             turn,
+            glows: false,
+        });
+    }
+
+    /// Like [`Self::picture`], but added to what is below it.
+    pub fn glow(&mut self, texture: TextureId, to: Rect, from: Rect, color: u32) {
+        self.quads.push(Quad {
+            texture,
+            to,
+            from,
+            color,
+            turn: 0.0,
+            glows: true,
         });
     }
 
@@ -267,11 +284,11 @@ impl Ui {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&self.pipeline);
         pass.set_vertex_buffer(0, vertices.slice(..));
         let mut start = 0;
-        for run in quads.chunk_by(|a, b| a.texture == b.texture) {
+        for run in quads.chunk_by(|a, b| (a.texture, a.glows) == (b.texture, b.glows)) {
             let end = start + run.len() as u32 * 6;
+            pass.set_pipeline(&self.pipelines[usize::from(run[0].glows)]);
             pass.set_bind_group(0, &self.textures[run[0].texture.0].1, &[]);
             pass.draw(start..end, 0..1);
             start = end;

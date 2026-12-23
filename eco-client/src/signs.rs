@@ -179,14 +179,13 @@ pub fn icon(
 }
 
 /// Shows the window as long as there is something in it.
-/// TODO: always in the order of the words, add the settings for these icons with their window.
-pub fn prepare(words: &[u32; 12], desktop: &mut Desktop, texts: &Texts) {
+pub fn prepare(states: Vec<(usize, u32)>, desktop: &mut Desktop, texts: &Texts) {
     let mut art = vec![Art::Stretch(
         Sprite(Sheet::Frames, [32, 84, 16, 16]),
         [0, 0, 16, 34],
     )];
     let mut controls = Vec::new();
-    for state in seen(&words[..11]) {
+    for state in states {
         let n = controls.len();
         let (pictures, control) = icon(state, n as u16, (18 + 24 * n as i32, 5), texts);
         art.extend(pictures);
@@ -220,10 +219,10 @@ mod tests {
         let texts = Texts::open(std::path::Path::new("../../data")).unwrap();
         let mut desktop = Desktop::default();
         let mut words = [0; 12];
-        prepare(&words, &mut desktop, &texts);
+        prepare(seen(&words[..11]).collect(), &mut desktop, &texts);
         assert!(desktop.window(WINDOW).is_none());
         (words[0], words[2], words[4], words[11]) = (1 | 8 | 1 << 9, 1 << 15, 1, 1);
-        prepare(&words, &mut desktop, &texts);
+        prepare(seen(&words[..11]).collect(), &mut desktop, &texts);
         let window = desktop.window(WINDOW).unwrap();
         let tips = window.controls.iter().map(|c| match &c.kind {
             Kind::Slot(slot) => slot.tip.as_str(),

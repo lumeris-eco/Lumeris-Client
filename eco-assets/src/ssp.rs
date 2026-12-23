@@ -35,6 +35,8 @@ pub struct Skill {
     /// Kinds of weapons it needs, or 0.
     pub weapons: u32,
     pub flags: u32,
+    /// Who may not use it in a knights' war, as itself and transformed. 0 is no limit.
+    pub wars: [u32; 2],
     /// Which of the effects start where, see [`Skill::casting`] and [`Skill::results`].
     pub kind: u16,
     /// While casting: on the caster, on the target. Then: on the caster, from there to the target, on the target, and four
@@ -155,6 +157,7 @@ fn skill(r: &[u8]) -> Option<Skill> {
         area: (r[656], r[657]),
         weapons: u32_at(r, 658)?,
         flags: u32_at(r, 666)?,
+        wars: [u32_at(r, 670)?, u32_at(r, 674)?],
         kind: u16_at(r, 678)?,
         effects,
         motions: [signed(722)?, signed(724)?, signed(726)?],
@@ -188,6 +191,8 @@ mod tests {
         );
         assert_eq!((bolt.range, bolt.target, bolt.area.0), (6, ACTOR, 1));
         assert_eq!((bolt.flags, bolt.kind, bolt.active), (0x32, 7, true));
+        let limited = skills.values().filter(|s| s.wars[0] == 7).count();
+        assert_eq!((bolt.wars, limited), ([0, 0], 197));
         assert_eq!(bolt.effects[..5], [1001, 2008, 4038, 3047, 5059]);
         assert_eq!(skills[&(3054, 1)].motions[2], 206);
         assert!(!skills[&(100, 1)].active);

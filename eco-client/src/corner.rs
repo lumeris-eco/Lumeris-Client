@@ -3,7 +3,7 @@
 //! From eco.exe: drawing `0x54b750`, places `0x54c740`, who is hit `0x54ce60` and `0x54cc20`, what the buttons do `0x54cf40`.
 //! The client also loads lamps for the connections, but never draws them.
 
-use crate::ui::{Painter, Sheet, Sprite, inside};
+use crate::ui::{Painter, Sheet, Sprite, inside, plain};
 use eco_render::ui::Rect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,7 +113,7 @@ impl Corner {
         let bar = (self.fps as i32).min(29) & !1;
         let left = width - 91;
         if bar > 0 {
-            p.ui.fill([left, 6, left + bar, 12], 0xFF10_FF10);
+            p.ui.fill([left, 6, left + bar, 12], plain(0xFF10_FF10));
         }
     }
 }

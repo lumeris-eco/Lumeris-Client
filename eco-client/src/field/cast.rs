@@ -38,8 +38,14 @@ impl Field {
         hunt.told = false;
         // Three skills are for whoever carries too much (`0x915090`).
         if !fight::may_use(own, hunt, busy)
+            || self.waits()
             || !matches!(id, 0x95B | 0xD20 | 0xD21) && self.overloaded()
         {
+            return Vec::new();
+        }
+        let flags = self.skills.get(&(id, level.max(1))).map_or(0, |s| s.flags);
+        if let Some(key) = self.not_as_guest(flags) {
+            self.notice(self.texts.get(key).to_owned());
             return Vec::new();
         }
         let (Some(skill), Some(place)) = (self.skills.get(&(id, level.max(1))), &mut self.place)
@@ -159,7 +165,9 @@ impl Field {
             return Vec::new();
         }
         if !fight::within(own, goal, range) {
-            if let Some(cell) = fight::approach(map, own, goal, range) {
+            if self.own.seat.is_none()
+                && let Some(cell) = fight::approach(map, own, goal, range)
+            {
                 self.hunt.order = order;
                 (self.hunt.choosing, self.own.fight.state) = (None, Doing::Free);
                 place.player.go(map.centre(cell).into());
@@ -247,6 +255,12 @@ impl Field {
                     cell,
                     hits,
                 };
+                // The server only knows the pose from who takes it (`0x81ab30`).
+                if caster == self.id && fight::goes_on(skill) == Some(look::STAND) {
+                    let motion = self.skills.get(&work.skill).map_or(0, |s| s.motions[2]);
+                    let motion = u16::try_from(motion).ok().filter(|&m| m > 0);
+                    actions.extend(motion.map(|m| Action::Send(map::act(m, true))));
+                }
                 self.show_use(caster, work, tables);
             }
             Skill::UnitHits { unit, hits } => {
@@ -279,8 +293,8 @@ impl Field {
                 }
             }
             Skill::List { .. } | Skill::Learnt { .. } => {
-                let levels = &mut self.hud.own.levels;
-                match self.book.hear(news, levels, &self.skills, &self.texts) {
+                let levels = &mut self.me.levels;
+                match self.learnt.hear(news, levels, &self.skills, &self.texts) {
                     Some(skills::Deed::Line(line)) => self.notice(line),
                     Some(skills::Deed::Send(packet)) => actions.push(Action::Send(packet)),
                     None => {}
@@ -379,6 +393,7 @@ impl Field {
         if let Some(skill) = self.skills.get(&work.skill)
             && matches!(id, 10_000..30_000 | 110_000..120_000)
             && !matches!(&*skill.name, "" | " ")
+            && self.pets.heard(id, self.id)[0]
         {
             self.company.say(id, &skill.name, false);
         }
@@ -392,9 +407,10 @@ impl Field {
         }
         let skill = self.skills.get(&work.skill);
         let motion = skill.map_or(0, |s| s.motions[2]);
-        let Some((_, actor)) = someone!(self, id) else {
+        let Some((walker, actor)) = someone!(self, id) else {
             return;
         };
+        let walks = walker.gait.is_some();
         actor.fight.casting = None;
         // Different here: the original is busy until the next motion starts, though nothing shows. What was done
         // counts at once there too, as no clip says when (`0x8be930`).
@@ -402,9 +418,15 @@ impl Field {
             return self.work(id, work, tables);
         }
         let own = (motion > 0).then(|| look::motion(motion as u16));
-        // TODO: skills that go on with a looped clip (`0x8c1a80`) end like the others.
         let clip = own.unwrap_or(tables.act(actor.set, fight::USE));
         let loader = &mut self.loader;
+        // It is not busy with these, and what they did counts at once: none of their clips hits.
+        if let Some(code) = own.and_then(|_| fight::goes_on(work.skill.0)) {
+            actor.fight.state = Doing::Free;
+            actor.start(code, clip, true, true, tables, loader);
+            actor.fight.slides = work.skill.0 == fight::DECEPTION && walks;
+            return self.work(id, work, tables);
+        }
         // A use motion runs one and a half times as fast, which depends on the state.
         actor.fight.state = Doing::Asks;
         actor.start(fight::USE, clip, false, true, tables, loader);
@@ -513,6 +535,8 @@ impl Field {
                     });
                 }
             }
+            // `Field::hear_world` has all others.
+            _ => {}
         }
     }
 
@@ -541,10 +565,14 @@ impl Field {
             return Vec::new();
         }
         let shape = match wish {
-            Wish::Skill(id, level) => self.skills.get(&(id, level.max(1))).map(|s| s.area),
+            Wish::Skill(id, level) => self.skills.get(&(id, level.max(1))),
             Wish::Item(_) => None,
         };
-        fight::area(shape.unwrap_or((1, 0)), own, goal)
+        let from = match shape {
+            Some(s) if matches!(s.area.0, 3 | 11) => fight::origin(s.flags, own, goal),
+            _ => own,
+        };
+        fight::area(shape.map_or((1, 0), |s| s.area), from, goal)
     }
 
     /// Stops a fight on another map (`0x915370`). In the middle of a blow the client says nothing.

@@ -5,6 +5,8 @@
 //! `0x9aa3c0`, list `0x9a9140` and `0x9aa9b0`, check box `0x9abc50`, tabs `0x9a9b10` and `0x9aad10`, slider `0x9a9770`, `0x9aac00` and
 //! `0x9aaf40`, scroll bar `0x9a94d0`, `0x9aaa10` and `0x9aae50`, tips `0x9aa190` and `0x9a9c70`, message boxes `0x690bb0`, who gets the mouse and the keys `0x54d250` and `0x997db0`, dragging `0x999410`, fades `0x54e0e0`.
 
+mod edit;
+
 use crate::net::invalid;
 use crate::places::Places;
 use crate::sound;
@@ -29,6 +31,70 @@ pub const OK: u16 = 1;
 
 /// The cross in the title of a window.
 pub const CLOSE: u16 = 0x14;
+/// The lock there. The mouse goes through its window, see [`Window::locked`].
+pub const LOCK: u16 = 0x15;
+/// The button there that makes a window larger or smaller.
+pub const SIZE: u16 = 4;
+/// The one there for what belongs to the window: other settings, or a menu.
+pub const MORE: u16 = 5;
+
+/// How a plain colour comes out where the client draws it without a picture: each part, and the opacity, times itself.
+/// Both sides of its multiplication are the colour then (`0x99ac10`, `0x54eab0`).
+pub fn plain(color: u32) -> u32 {
+    let part = |n: u8| ((u32::from(n) * u32::from(n) + 127) / 255) as u8;
+    u32::from_be_bytes(color.to_be_bytes().map(part))
+}
+
+/// A button in the title of a window this wide, `place` counted from the right (`0x996160`, places `0x998ad0`). `small`:
+/// in the low title that lies inside the window. It shows whether the mouse is on it and holds it, nothing else.
+pub fn caption(id: u16, width: i32, place: i32, small: bool) -> Control {
+    let (sheet, from) = match (id, small) {
+        (CLOSE, false) => (Sheet::Title, (208, 28)),
+        (CLOSE, true) => (Sheet::Arrows, (124, 160)),
+        (LOCK, false) => (Sheet::Title, (232, 28)),
+        (LOCK, true) => (Sheet::Arrows, (180, 160)),
+        (MORE, false) => (Sheet::Title, (232, 124)),
+        (MORE, true) => (Sheet::Arrows, (152, 160)),
+        (_, false) => (Sheet::Title, (208, 124)),
+        (_, true) => (Sheet::Arrows, (166, 160)),
+    };
+    let at = match small {
+        false => [width - 28 - 25 * place, -13, 24, 24],
+        true => [width - 19 - 16 * place, 1, 14, 14],
+    };
+    Control::button(id, at, sheet, from).looks([0, 1, 0, 3, 0])
+}
+
+/// Where a text is in its rectangle, by the flags of its control: 0, 8, 0x20 and 0x80.
+#[derive(Clone, Copy)]
+pub enum At {
+    Left,
+    /// The same with a shadow.
+    Shade,
+    Middle,
+    Right,
+    RightShade,
+}
+
+/// A text of the original's windows in its rectangle, given by its corner and size (`0x9a5550`).
+pub fn text(
+    painter: &Painter,
+    [x, y, w, h]: [i32; 4],
+    font: Font,
+    text: impl Into<String>,
+    color: u32,
+    at: At,
+) -> Art {
+    let (text, letters): (String, &Text) = (text.into(), painter.font(font));
+    let (width, line) = (letters.width(&text), letters.line());
+    let place = match at {
+        At::Left | At::Shade => (x + 4, y + 4),
+        At::Middle => (x + (w - width) / 2, y + (h - line) / 2),
+        At::Right | At::RightShade => (x + w - 2 - width, y + (h - line) / 2 + 4),
+    };
+    let shadow = matches!(at, At::Shade | At::RightShade);
+    Art::Text(font, place, text, color, shadow)
+}
 
 /// Id of every message box.
 pub const MESSAGE: u16 = 1;
@@ -71,6 +137,7 @@ pub enum Sheet {
     Part06,
     Part20,
     Part22,
+    Part27,
     Part28,
     Part29,
     Part30,
@@ -84,9 +151,24 @@ pub enum Sheet {
     Back,
     MapButtons,
     Worlds,
+    Part23,
+    Part36,
+    World01,
+    Part53,
+    Part14,
+    Part24,
+    Part25,
+    Part43,
+    Part26,
+    World00,
+    World02,
+    World03,
+    World04,
+    World05,
+    Part49,
 }
 
-const SHEETS: [&str; 44] = [
+const SHEETS: [&str; 60] = [
     "winparts_00",
     "winparts_01",
     "winparts_02",
@@ -118,6 +200,7 @@ const SHEETS: [&str; 44] = [
     "winparts_06",
     "winparts_20",
     "winparts_22",
+    "winparts_27",
     "winparts_28",
     "winparts_29",
     "winparts_30",
@@ -131,6 +214,21 @@ const SHEETS: [&str; 44] = [
     "winparts_42",
     "winparts_17",
     "winparts_31",
+    "winparts_23",
+    "winparts_36",
+    "world01",
+    "winparts_53",
+    "winparts_14",
+    "winparts_24",
+    "winparts_25",
+    "winparts_43",
+    "winparts_26",
+    "world00",
+    "world02",
+    "world03",
+    "world04",
+    "world05",
+    "winparts_49",
 ];
 
 /// A part of a sheet: left, top, width, height.
@@ -154,46 +252,71 @@ pub enum Art {
     Dark(Rect),
     /// A light one, for something that cannot be typed.
     Light(Rect),
+    /// The field with the lines of a whisper, tinted like the frame of its window.
+    Log(Rect),
     /// Stretched to its place.
     Stretch(Sprite, Rect),
-    Tile(Sprite, Rect),
+    /// The same in another colour.
+    Faded(Sprite, Rect, u32),
     /// Turned clockwise by so many radians.
     Turned(Sprite, (i32, i32), f32),
     Fill(Rect, u32),
     /// The dark field that text is written in.
     Field(Rect),
     Picture(TextureId, Rect, Rect, u32),
+    /// The same, added to what is below it.
+    Glow(TextureId, Rect, Rect, u32),
     /// White, brown or other text, with a shadow or without.
     Text(Font, (i32, i32), String, u32, bool),
 }
 
-/// Nine pieces in [`Sheet::Frames`]: where they start, and the widths of the columns, which are also the heights of
+/// Nine pieces of a sheet: where they start, and the widths of the columns, which are also the heights of
 /// the rows.
 struct Frame {
+    sheet: Sheet,
     at: (i32, i32),
     cells: [i32; 3],
 }
 
 const WINDOW: Frame = Frame {
+    sheet: Sheet::Frames,
     at: (0, 36),
     cells: [12, 24, 12],
 };
 const FIELD: Frame = Frame {
+    sheet: Sheet::Frames,
     at: (96, 36),
     cells: [16; 3],
 };
 const INPUT: Frame = Frame {
+    sheet: Sheet::Frames,
     at: (48, 36),
+    cells: [16; 3],
+};
+
+/// Around the log of the chat (`0xd1d708`).
+const BROWN_WINDOW: Frame = Frame {
+    sheet: Sheet::Sort,
+    at: (208, 154),
+    cells: [16; 3],
+};
+
+/// Around the lines of a whisper (`0x812ce0`).
+const LOG: Frame = Frame {
+    sheet: Sheet::Sort,
+    at: (208, 70),
     cells: [16; 3],
 };
 
 /// Around tips.
 const TIP: Frame = Frame {
+    sheet: Sheet::Frames,
     at: (0, 100),
     cells: [16; 3],
 };
 /// Around the whole screen.
 const BORDER: Frame = Frame {
+    sheet: Sheet::Frames,
     at: (0, 0),
     cells: [4; 3],
 };
@@ -322,11 +445,15 @@ pub struct Slot {
     pub item: Option<u32>,
     /// Its picture, and how that is coloured.
     pub picture: Option<(TextureId, (i32, i32), u32)>,
+    /// Drawn over the picture, at the same place.
+    pub marks: Vec<TextureId>,
+    /// A white line around it (`0x99aa40`).
+    pub outlined: bool,
     pub count: u16,
     /// Of a skill, at the same place as the number of items.
     pub level: u8,
     pub tip: String,
-    /// A click on it does something at once, like a button. What it holds can still be taken.
+    /// It is clicked like a button. With an item it can also be taken.
     pub button: bool,
 }
 
@@ -411,14 +538,24 @@ fn grouped(digits: &[char]) -> String {
     text
 }
 
-/// One line of text. Selecting and the clipboard are not here.
+/// One line of text, or several.
 #[derive(Default)]
 pub struct Input {
     pub text: Vec<char>,
     max: usize,
     caret: usize,
-    /// The first letter in view.
+    /// The other end of what is selected.
+    anchor: usize,
+    /// The first letter in view, or the first line of several.
     first: usize,
+    /// How many lines are in view, 0 if it is only one, and where those are broken.
+    view: usize,
+    wide: i32,
+    /// The most lines, 0 for any number, and whether wide letters count twice (`0x9a7d40`).
+    pub most: usize,
+    pub bytes: bool,
+    /// It only shows its text.
+    pub off: bool,
     /// Seconds; the caret shows in the second half of each.
     phase: f32,
     /// Width of the asterisk that stands for every letter.
@@ -426,12 +563,16 @@ pub struct Input {
     /// Widths of the ASCII letters where the text itself shows.
     /// TODO: any other counts as a full-width one; measure them once more than those can be typed.
     plain: Vec<i32>,
+    /// In the small letters.
+    fine: bool,
     /// Takes only ASCII letters (`0x9a5960`).
     pub ascii: bool,
     /// Takes only digits.
     pub digits: bool,
     /// An amount: shows commas, which are not in the text (`0x688490`).
     pub money: bool,
+    /// White without one.
+    pub color: Option<u32>,
     /// Without a frame of its own.
     pub bare: bool,
 }
@@ -449,8 +590,17 @@ impl Input {
     pub fn plain(max: usize, text: &Text) -> Self {
         Self {
             plain: (0..128u8).map(|c| text.advance(c.into())).collect(),
+            fine: text.line() == SMALL,
             ascii: true,
             ..Self::new(max, text)
+        }
+    }
+
+    /// In the small letters from now on.
+    pub fn shrink(&mut self, small: &Text) {
+        if !self.fine {
+            let new = Self::plain(self.max, small);
+            (self.plain, self.star, self.fine) = (new.plain, new.star, true);
         }
     }
 
@@ -458,9 +608,15 @@ impl Input {
         self.text.iter().collect()
     }
 
+    /// How many letters can be typed.
+    pub fn limit(&mut self, max: usize) {
+        self.max = max;
+    }
+
     pub fn set(&mut self, text: &str) {
         self.text = text.chars().take(self.max).collect();
         self.caret = self.text.len();
+        self.anchor = self.caret;
         self.first = 0;
     }
 
@@ -483,48 +639,19 @@ impl Input {
 
     /// The gap between letters that is nearest to `x`.
     fn gap(&self, x: i32) -> usize {
-        let mut left = 0;
-        let passed = self.text[self.first..].iter().take_while(|&&c| {
-            let middle = left + self.width(c) / 2;
-            left += self.width(c);
-            middle <= x
-        });
-        self.first + passed.count()
-    }
-
-    fn typed(&mut self, c: char) {
-        let allowed = (c.is_ascii() || !self.ascii) && (c.is_ascii_digit() || !self.digits);
-        let allowed = allowed && !(self.money && c == '0' && self.caret == 0);
-        if !c.is_control() && allowed && self.text.len() < self.max {
-            self.text.insert(self.caret, c);
-            self.caret += 1;
-        }
-    }
-
-    fn key(&mut self, key: NamedKey) {
-        match key {
-            NamedKey::ArrowLeft => self.caret = self.caret.saturating_sub(1),
-            NamedKey::ArrowRight => self.caret = (self.caret + 1).min(self.text.len()),
-            NamedKey::Home => self.caret = 0,
-            NamedKey::End => self.caret = self.text.len(),
-            NamedKey::Delete if self.caret < self.text.len() => {
-                self.text.remove(self.caret);
-            }
-            NamedKey::Backspace if self.caret > 0 => {
-                self.caret -= 1;
-                self.text.remove(self.caret);
-            }
-            _ => {}
-        }
+        self.near(self.first..self.text.len(), x)
     }
 
     /// Brings the caret into view after a change, and shows it at once.
     fn follow(&mut self, width: i32) {
+        self.phase = 0.5;
+        if self.view > 0 {
+            return self.follow_lines();
+        }
         self.first = self.first.min(self.caret);
         while self.first + self.fit(width) < self.caret {
             self.first += 1;
         }
-        self.phase = 0.5;
     }
 }
 
@@ -585,7 +712,8 @@ impl Control {
     fn active(&self) -> bool {
         match self.kind {
             Kind::Button { enabled, .. } => enabled,
-            Kind::Tab { .. } | Kind::Scroll { .. } | Kind::Row { .. } | Kind::Slot(_) => true,
+            Kind::Scroll { rows, view, .. } => rows > view,
+            Kind::Tab { .. } | Kind::Row { .. } | Kind::Slot(_) => true,
             _ => self.stops(),
         }
     }
@@ -595,7 +723,8 @@ impl Control {
         match self.kind {
             Kind::Button { enabled, .. } => enabled && self.id != CLOSE,
             Kind::Tab { selected, .. } => selected,
-            Kind::Input(_) | Kind::Check(_) | Kind::List(_) | Kind::Slider { .. } => true,
+            Kind::Input(ref input) => !input.off,
+            Kind::Check(_) | Kind::List(_) | Kind::Slider { .. } => true,
             _ => false,
         }
     }
@@ -611,8 +740,10 @@ pub struct Window {
     pub icon: bool,
     /// Where another picture than the gear is in its sheet.
     pub badge: Option<(i32, i32)>,
-    /// The mascot in the corner.
-    pub mascot: bool,
+    /// Its title is in the small letters.
+    pub fine: bool,
+    /// Without the mascot in the corner. All have it (`0x536070`) but those that turn it off when they are made.
+    pub plain: bool,
     /// As solid as the active window, also when it is not.
     pub solid: bool,
     /// Out of sight because the player wants to see the scene. It still counts otherwise.
@@ -623,11 +754,19 @@ pub struct Window {
     /// Without a frame. Between its controls the mouse gets through, unless it is `whole`.
     pub bare: bool,
     pub whole: bool,
+    /// Its frame is drawn two times, which shows while it is clear.
+    pub twice: bool,
+    /// Where a window without a title is dragged, beside its controls.
+    pub handle: Option<Rect>,
+    /// Its scroll bars are those of the shops in the menu (sprites `0xe16`).
+    pub paper: bool,
     /// Shows above the fade.
     pub above: bool,
     /// The strip of the title is inside, at the top.
     pub inset: bool,
-    /// Cannot be moved or resized.
+    /// With the brown frame, and a low title at its top. Goes with `inset`.
+    pub brown: bool,
+    /// The mouse goes through it (`0x997db0`), but for its controls and the corner that resizes it.
     pub locked: bool,
     /// Least and greatest width, and height, if the corner at the bottom right can be pulled.
     pub limits: Option<[i32; 4]>,
@@ -679,6 +818,11 @@ impl Window {
         self.controls.get(self.focus).map(|c| c.id)
     }
 
+    /// Where the control is that the mouse or a key holds.
+    fn held(&self, id: u16) -> Option<usize> {
+        self.controls.iter().position(|c| c.id == id && c.active())
+    }
+
     /// The first row in view of a scroll bar.
     pub fn scrolled(&mut self, id: u16) -> usize {
         match self.control(id).map(|c| &c.kind) {
@@ -712,7 +856,7 @@ impl Window {
     fn used(&mut self, i: usize) -> Option<Command> {
         match &mut self.controls[i].kind {
             Kind::Check(on) => *on = !*on,
-            Kind::Button { .. } | Kind::Row { .. } => {}
+            Kind::Button { .. } | Kind::Row { .. } | Kind::Tab { .. } => {}
             Kind::Slot(slot) if slot.button => {}
             _ => return None,
         }
@@ -735,7 +879,7 @@ impl Window {
 
     /// The mouse goes down on a control.
     fn press(&mut self, i: usize, (x, y): (i32, i32)) -> Capture {
-        let id = self.id;
+        let (id, held) = (self.id, self.controls[i].id);
         let [left, top, _, bottom] = self.place(self.controls[i].rect);
         if let Kind::Tab { .. } = self.controls[i].kind {
             for (n, control) in self.controls.iter_mut().enumerate() {
@@ -751,9 +895,9 @@ impl Window {
                 // Beside the thumb a slider only gets the focus.
                 let on = inside([x0 - 5, top - 2, x0 + 17, bottom + 2], (x, y));
                 if on {
-                    Capture::Slide(id, i, x - x0)
+                    Capture::Slide(id, held, x - x0)
                 } else {
-                    Capture::Press(id, i)
+                    Capture::Press(id, held)
                 }
             }
             Kind::Scroll { rows, view, first } => {
@@ -762,23 +906,23 @@ impl Window {
                 let page = *view as isize - 1;
                 let mut press = |by| {
                     control.scroll(by);
-                    Capture::Press(id, i)
+                    Capture::Press(id, held)
                 };
                 match () {
                     _ if part < SCROLL_ARROW => {
                         press(-1);
-                        Capture::Arrow(id, i, -1)
+                        Capture::Arrow(id, held, -1)
                     }
                     _ if part >= bottom - top - SCROLL_ARROW => {
                         press(1);
-                        Capture::Arrow(id, i, 1)
+                        Capture::Arrow(id, held, 1)
                     }
                     _ if part < thumb => press(-page),
                     _ if part >= thumb + length => press(page),
-                    _ => Capture::Thumb(id, i, part - thumb),
+                    _ => Capture::Thumb(id, held, part - thumb),
                 }
             }
-            _ => Capture::Press(id, i),
+            _ => Capture::Press(id, held),
         };
         if self.controls[i].stops() {
             self.focus = i;
@@ -807,6 +951,7 @@ pub fn message_box(message: &str, text: &Text, (width, height): (i32, i32)) -> W
         at: ((width - w) / 2, (height - h) / 2),
         size: (w, h),
         modal: true,
+        plain: true,
         controls: vec![
             Control {
                 id: 0,
@@ -848,17 +993,17 @@ enum Capture {
     Drag(u16, (i32, i32)),
     /// The same for its corner: what the mouse lacks to the size.
     Size(u16, (i32, i32)),
-    /// Window id and index of the control.
-    Press(u16, usize),
+    /// Window id and that of the control, whose index changes when the window is filled anew.
+    Press(u16, u16),
     /// The same, for the second click on a list.
-    Double(u16, usize),
+    Double(u16, u16),
     /// The thumb of a slider or of a scroll bar, and where on it the mouse took it.
-    Slide(u16, usize, i32),
-    Thumb(u16, usize, i32),
+    Slide(u16, u16, i32),
+    Thumb(u16, u16, i32),
     /// An arrow of a scroll bar, and which way it goes.
-    Arrow(u16, usize, isize),
+    Arrow(u16, u16, isize),
     /// An item out of its place.
-    Carry(u16, usize, u32),
+    Carry(u16, u16, u32),
 }
 
 impl Capture {
@@ -894,11 +1039,16 @@ pub struct Desktop {
     pub body: Option<u16>,
     /// The button that went down on a window is still down.
     pub down: bool,
+    /// Keys that are down with the mouse or another key.
+    pub shift: bool,
+    pub control: bool,
     /// The button held down with a key.
-    key: Option<(u16, usize)>,
+    key: Option<Command>,
     /// An item that was just let go of, and one that was clicked twice, with its window.
     pub dropped: Option<Drop>,
     pub twice: Option<(u16, u32)>,
+    /// The same for one click. It stays until it is taken: the button may be up again within a frame.
+    pub once: Option<(u16, u32)>,
     /// The last click on a list or an item: when, where, and on which.
     clicked: Option<(Instant, (i32, i32), u16)>,
     /// How long an arrow of a scroll bar has been held.
@@ -952,6 +1102,28 @@ impl Desktop {
         self.windows.insert(0, window);
     }
 
+    /// Where windows were at the last start, also those that are here already.
+    pub fn remember(&mut self, places: Places) {
+        for window in &mut self.windows {
+            places.apply(window);
+        }
+        self.places = places;
+    }
+
+    /// Moves the windows up that are over the top of this one (`0x995ec0`).
+    pub fn lift(&mut self, id: u16) {
+        let Some([left, top, right, bottom]) = self.window(id).map(|w| w.rect()) else {
+            return;
+        };
+        let others = self.windows.iter_mut();
+        for window in others.filter(|w| w.id != id && !w.hidden && !w.disabled) {
+            let [l, t, r, b] = window.rect();
+            if l.max(left) < r.min(right) && t.max(top) < b.min(bottom) {
+                window.at.1 -= b.min(bottom) - t.max(top);
+            }
+        }
+    }
+
     /// Takes all windows out of sight, or shows them again. A message box still wants its answer meanwhile.
     pub fn shelve(&mut self, away: bool) {
         for window in &mut self.windows {
@@ -992,6 +1164,15 @@ impl Desktop {
         Some((window.id, control.map(|i| window.controls[i].id)))
     }
 
+    /// The item under the mouse. By the place, for the rows of some lists all have the number 0.
+    pub fn item_under(&self) -> Option<u32> {
+        let (window, control) = self.hit()?;
+        match window.controls[control?].kind {
+            Kind::Slot(Slot { item, .. }) => item,
+            _ => None,
+        }
+    }
+
     /// Whether something of a window follows the mouse (`0x99a9a0`).
     pub fn dragging(&self) -> bool {
         self.capture.is_some()
@@ -1029,6 +1210,18 @@ impl Desktop {
     /// Whether no window gets the keys.
     pub fn idle(&self) -> bool {
         self.active.is_none()
+    }
+
+    /// Whether a control is for these letters: a field, as `0x5536b0` asks, or a box to tick. A message box keeps them too.
+    pub fn takes(&mut self, letters: &str) -> bool {
+        self.modal()
+            || self
+                .focused()
+                .is_some_and(|w| match w.controls[w.focus].kind {
+                    Kind::Input(_) => true,
+                    Kind::Check(_) => letters == " ",
+                    _ => false,
+                })
     }
 
     pub fn window(&mut self, id: u16) -> Option<&mut Window> {
@@ -1075,7 +1268,7 @@ impl Desktop {
         self.key = self.key.filter(|(w, _)| *w != id);
     }
 
-    fn activate(&mut self, id: u16) {
+    pub fn activate(&mut self, id: u16) {
         self.active = Some(id);
         if let Some(i) = self.windows.iter().position(|w| w.id == id) {
             let window = self.windows.remove(i);
@@ -1102,7 +1295,10 @@ impl Desktop {
             .filter(|w| !w.hidden && !w.shelved && !w.disabled);
         let mut hits = windows.filter(|w| {
             let area = [w.rect()[0], w.top(), w.rect()[2], w.rect()[3]];
-            inside(area, self.cursor) && (!w.bare || w.whole || self.on(w).is_some())
+            let handle = w.handle.is_some_and(|r| inside(w.place(r), self.cursor));
+            let held = self.on(w).is_some() || w.grip().is_some_and(|r| inside(r, self.cursor));
+            let body = !w.locked && (!w.bare || w.whole || handle);
+            inside(area, self.cursor) && (body || held)
         });
         let w = hits.next()?;
         Some((w, self.on(w)))
@@ -1130,15 +1326,27 @@ impl Desktop {
             let window = self.windows.last_mut().expect("just activated");
             self.capture = Some(window.press(i, (x, y)));
             self.held = 0.0;
-            let left = window.place(window.controls[i].rect)[0] + 4;
+            let held = window.controls[i].id;
+            let [left, top, right, _] = window.place(window.controls[i].rect);
             if let Kind::Input(input) = &mut window.controls[i].kind {
-                input.caret = input.gap(x - left);
-                input.phase = 0.5;
+                let near = |(x0, y0): (i32, i32)| (x - x0).abs() <= 2 && (y - y0).abs() <= 2;
+                let again = self.clicked.take().is_some_and(|(when, place, window)| {
+                    window == id && near(place) && when.elapsed() < DOUBLE_CLICK
+                });
+                if again {
+                    input.select_all();
+                    // Holding on does not select less.
+                    self.capture = None;
+                } else {
+                    input.point((x - left - 4, y - top), self.shift);
+                    self.clicked = Some((Instant::now(), (x, y), id));
+                }
+                input.follow(right - left - 8);
             }
             if let Kind::Slot(Slot { item, button, .. }) = window.controls[i].kind
-                && (item.is_some() || !button)
+                && (!button || item.is_some())
             {
-                self.capture = item.map(|item| Capture::Carry(id, i, item));
+                self.capture = item.map(|item| Capture::Carry(id, held, item));
                 if button {
                     return true;
                 }
@@ -1148,7 +1356,10 @@ impl Desktop {
                 });
                 match item.filter(|_| again) {
                     Some(item) => (self.capture, self.twice) = (None, Some((id, item))),
-                    None => self.clicked = Some((Instant::now(), (x, y), id)),
+                    None => {
+                        self.clicked = Some((Instant::now(), (x, y), id));
+                        self.once = item.map(|item| (id, item));
+                    }
                 }
                 return true;
             }
@@ -1163,16 +1374,20 @@ impl Desktop {
                     window == id && near(place) && when.elapsed() < DOUBLE_CLICK
                 });
                 if again {
-                    self.capture = Some(Capture::Double(id, i));
+                    self.capture = Some(Capture::Double(id, held));
                 } else {
                     self.clicked = Some((Instant::now(), (x, y), id));
                 }
             }
-        } else if let Some(window) = self.windows.last().filter(|w| !w.locked) {
+        } else if let Some(window) = self.windows.last() {
             let (w, h) = window.size;
             if window.grip().is_some_and(|grip| inside(grip, (x, y))) {
                 self.capture = Some(Capture::Size(id, (at.0 + w - x, at.1 + h - y)));
-            } else if window.title.is_some() && y < at.1 + 16 {
+            } else if window.title.is_some() && y < at.1 + 16
+                || window
+                    .handle
+                    .is_some_and(|r| inside(window.place(r), (x, y)))
+            {
                 self.capture = Some(Capture::Drag(id, (at.0 - x, at.1 - y)));
             }
         }
@@ -1182,6 +1397,7 @@ impl Desktop {
     pub fn mouse_move(&mut self, x: i32, y: i32) {
         self.cursor = (x, y);
         let (width, height) = self.size;
+        let typing = self.typing();
         let (id, (dx, dy)) = match self.capture {
             Some(Capture::Drag(id, at)) => (id, at),
             Some(Capture::Size(id, (dx, dy))) => {
@@ -1194,8 +1410,12 @@ impl Desktop {
                 }
                 return;
             }
-            Some(Capture::Slide(id, i, by) | Capture::Thumb(id, i, by)) => {
-                return self.pull(id, i, by);
+            // What is selected in a field goes on as far as the mouse.
+            Some(Capture::Press(id, held)) if typing == Some((id, held)) => {
+                return self.pull(id, held, 0);
+            }
+            Some(Capture::Slide(id, held, by) | Capture::Thumb(id, held, by)) => {
+                return self.pull(id, held, by);
             }
             _ => return,
         };
@@ -1211,16 +1431,20 @@ impl Desktop {
     }
 
     /// The mouse moves the thumb that it took `by` pixels from its corner.
-    fn pull(&mut self, id: u16, i: usize, by: i32) {
+    fn pull(&mut self, id: u16, held: u16, by: i32) {
         let (x, y) = self.cursor;
         let Some(window) = self.window(id) else {
             return;
         };
-        let Some(rect) = window.controls.get(i).map(|c| window.place(c.rect)) else {
+        let Some(i) = window.held(held) else {
             return;
         };
-        let [left, top, _, bottom] = rect;
+        let [left, top, right, bottom] = window.place(window.controls[i].rect);
         match &mut window.controls[i].kind {
+            Kind::Input(input) => {
+                input.point((x - left - 4, y - top), true);
+                input.follow(right - left - 8);
+            }
             Kind::Slider { value, max } => {
                 let at = (x - by - left).clamp(0, 100) as f32;
                 *value = ((*max - 1) as f32 / 100.0 * at + 1.5) as i32;
@@ -1237,66 +1461,81 @@ impl Desktop {
 
     /// What a click or a key on a control comes to, and its sound: `0x9a5080`, and `0x9998c0` for the cross.
     fn use_control(&mut self, id: u16, i: usize) -> Option<Command> {
-        let command = self.window(id)?.used(i)?;
-        self.sound = Some(match command.1 {
-            CLOSE => sound::CLOSE,
-            _ => sound::CLICK,
-        });
-        Some(command)
+        let window = self.window(id)?;
+        let command = window.used(i)?;
+        let lock = command.1 == LOCK && matches!(window.controls[i].kind, Kind::Button { .. });
+        window.locked ^= lock;
+        self.sound = match (&window.controls[i].kind, command.1) {
+            // `0x9aad10`: only buttons are heard.
+            (Kind::Tab { .. }, _) => None,
+            (_, CLOSE) => Some(sound::CLOSE),
+            _ => Some(sound::CLICK),
+        };
+        (!lock).then_some(command)
     }
 
     /// The button that is held down, with the mouse or a key.
     pub fn pressed(&self) -> Option<Command> {
-        let mouse = match self.capture {
-            Some(Capture::Press(id, i)) => Some((id, i)),
-            _ => None,
-        };
-        let (id, i) = mouse.or(self.key)?;
-        let window = self.windows.iter().find(|w| w.id == id)?;
-        Some((id, window.controls.get(i)?.id))
+        match self.capture {
+            Some(Capture::Press(id, held)) => Some((id, held)),
+            _ => self.key,
+        }
     }
 
     /// A button counts when it is released with the mouse still on it.
     pub fn mouse_up(&mut self) -> Option<Command> {
         self.down = false;
-        let (id, i) = match self.capture.take()? {
+        let held = match self.capture.take()? {
             // Two clicks on a list are the same as Enter.
             Capture::Double(id, _) => {
                 let window = self.window(id)?;
                 return (!window.hidden && !window.disabled).then_some((id, OK));
             }
-            Capture::Press(id, i) => (id, i),
-            Capture::Carry(from, i, item) => {
-                let to = self.hit();
-                if !to.is_some_and(|(w, control)| w.id == from && control == Some(i)) {
-                    let to = to.map(|(w, control)| (w.id, control.map(|n| w.controls[n].id)));
+            Capture::Press(id, held) => (id, held),
+            Capture::Carry(from, held, item) => {
+                let to = self.under();
+                if to != Some((from, Some(held))) {
                     self.dropped = Some(Drop { item, from, to });
                     return None;
                 }
-                (from, i)
+                // Only a button is of use then.
+                (from, held)
             }
             _ => return None,
         };
         let (window, control) = self.hit()?;
-        control.filter(|&c| window.id == id && c == i)?;
-        self.use_control(id, i)
+        let i = control.filter(|&i| (window.id, window.controls[i].id) == held)?;
+        self.use_control(held.0, i)
     }
 
     /// The wheel moves a list only while it has the keys, and selects nothing. A scroll bar moves with the mouse beside it.
     pub fn wheel(&mut self, rows: isize) {
-        let (x, y) = self.cursor;
-        let active = self.active;
+        let (cursor, active) = (self.cursor, self.active);
         let windows = self.windows.iter_mut();
         let mut windows = windows.filter(|w| Some(w.id) == active && !w.hidden && !w.shelved);
         if let Some(window) = windows.next() {
             let [left, _, right, _] = window.rect();
             let above = window.at.1;
-            let mut controls = window.controls.iter_mut();
-            if let Some(bar) = controls.find(|c| matches!(c.kind, Kind::Scroll { .. })) {
-                if inside(
-                    [left, above + bar.rect[1], right, above + bar.rect[3]],
-                    (x, y),
-                ) {
+            let (x, y) = (cursor.0 - left, cursor.1 - above);
+            let under = |c: &&mut Control| inside(c.rect, (x, y));
+            if let Some(Kind::Input(input)) =
+                window.controls.iter_mut().find(under).map(|c| &mut c.kind)
+                && input.view > 0
+            {
+                input.wheel(rows);
+                return;
+            }
+            let bars = window.controls.iter_mut();
+            let bars = bars.filter(|c| matches!(c.kind, Kind::Scroll { .. }));
+            // Of several it is the next one to the right that does not begin below the mouse, by which the sides of a
+            // window have their own (`0x641730`, `0x7e5860`, `0x73d200`).
+            let bar = bars.min_by_key(|c| {
+                let [bar, top, end, _] = c.rect;
+                (y < top, x >= end, bar, -top)
+            });
+            if let Some(bar) = bar {
+                let place = [left, above + bar.rect[1], right, above + bar.rect[3]];
+                if inside(place, cursor) {
                     bar.scroll(rows);
                 }
                 return;
@@ -1317,7 +1556,45 @@ impl Desktop {
         stops.then_some(window)
     }
 
+    /// The field that is being typed in.
+    pub fn input(&mut self) -> Option<&mut Input> {
+        let window = self.focused()?;
+        match &mut window.controls[window.focus].kind {
+            Kind::Input(input) => Some(input),
+            _ => None,
+        }
+    }
+
+    /// Its window, and its own number.
+    pub fn typing(&mut self) -> Option<Command> {
+        self.input()?;
+        let window = self.focused()?;
+        Some((window.id, window.focused_id()?))
+    }
+
+    /// Puts text into that field. `forbids`: whether it has a word that may not be said, which does not matter in a password.
+    pub fn paste(&mut self, text: &str, forbids: impl Fn(&str) -> bool) {
+        let Some(input) = self.input() else {
+            return;
+        };
+        if input.plain.is_empty() || !forbids(text) {
+            input.paste(text);
+            self.follow();
+        }
+    }
+
+    /// The caret of the field comes into view.
+    pub fn follow(&mut self) {
+        if let Some(window) = self.focused()
+            && let control = &mut window.controls[window.focus]
+            && let Kind::Input(input) = &mut control.kind
+        {
+            input.follow(control.rect[2] - control.rect[0] - 8);
+        }
+    }
+
     pub fn key_down(&mut self, key: NamedKey, shift: bool) -> Option<Command> {
+        let ctrl = self.control;
         let window = self.focused()?;
         let (id, focus) = (window.id, window.focus);
         if key == NamedKey::Tab {
@@ -1333,10 +1610,14 @@ impl Desktop {
         let control = &mut window.controls[focus];
         let width = control.rect[2] - control.rect[0] - 8;
         match &mut control.kind {
+            Kind::Input(input) if input.view > 0 && key == NamedKey::Enter => {
+                input.typed('\n');
+                input.follow(width);
+            }
             Kind::Input(_) | Kind::List(_) if key == NamedKey::Enter => return Some((id, OK)),
             Kind::List(list) => list.key(key, control.rect[3] - control.rect[1]),
             Kind::Input(input) => {
-                input.key(key);
+                input.key(key, shift, ctrl);
                 input.follow(width);
             }
             Kind::Slider { value, max } => {
@@ -1350,7 +1631,7 @@ impl Desktop {
                 .clamp(1, *max);
             }
             _ if key == NamedKey::Enter || key == NamedKey::Escape && control.id == CANCEL => {
-                self.key = Some((id, focus));
+                self.key = Some((id, control.id));
             }
             _ => {}
         }
@@ -1359,8 +1640,10 @@ impl Desktop {
 
     /// A button held with a key counts when the key is released.
     pub fn key_up(&mut self, key: NamedKey) -> Option<Command> {
-        let (id, i) = self.key?;
-        let kind = &self.window(id)?.controls.get(i)?.kind;
+        let (id, held) = self.key?;
+        let window = self.window(id)?;
+        let i = window.held(held)?;
+        let kind = &window.controls[i].kind;
         match key {
             NamedKey::Enter | NamedKey::Escape => {}
             NamedKey::Space if matches!(kind, Kind::Check(_)) => {}
@@ -1375,16 +1658,18 @@ impl Desktop {
         let Some(window) = self.focused() else {
             return;
         };
-        let held = (window.id, window.focus);
+        let id = window.id;
         let control = &mut window.controls[window.focus];
         let width = control.rect[2] - control.rect[0] - 8;
         if let Kind::Input(input) = &mut control.kind {
-            text.chars().for_each(|c| input.typed(c));
+            text.chars().for_each(|c| {
+                input.typed(c);
+            });
             input.follow(width);
         }
         // Counts when the key is released, however long it is down (`0x9aa360`).
         if matches!(control.kind, Kind::Check(_)) && text == " " {
-            self.key = Some(held);
+            self.key = Some((id, control.id));
         }
     }
 
@@ -1398,14 +1683,14 @@ impl Desktop {
             }
         }
         // A held arrow goes on once a second: the client counts whole ones (`0x9a9fb0`).
-        if let Some(Capture::Arrow(id, i, by)) = self.capture {
+        if let Some(Capture::Arrow(id, held, by)) = self.capture {
             self.held += dt;
             let (cursor, again) = (self.cursor, self.held >= 1.0);
             if again
                 && let Some(window) = self.window(id)
-                && let Some(rect) = window.controls.get(i).map(|c| window.place(c.rect))
+                && let Some(i) = window.held(held)
             {
-                let [left, top, right, bottom] = rect;
+                let [left, top, right, bottom] = window.place(window.controls[i].rect);
                 let arrow = match by {
                     ..0 => [left, top, right, top + SCROLL_ARROW],
                     _ => [left, bottom - SCROLL_ARROW, right, bottom],
@@ -1431,15 +1716,30 @@ impl Desktop {
         for w in shown(true) {
             self.draw_window(painter, w);
         }
-        if let Some(Capture::Carry(id, i, _)) = self.capture
-            && let Some(w) = self.windows.iter().find(|w| w.id == id)
-            && let Some(Kind::Slot(slot)) = w.controls.get(i).map(|c| &c.kind)
+        if let Some(slot) = self.lifted()
             && let Some((picture, (w, h), _)) = slot.picture
         {
             let (x, y) = (self.cursor.0 - w / 2, self.cursor.1 - h / 2);
             let to = [x, y, x + w, y + h];
             painter.ui.picture(picture, to, [0, 0, w, h], WHITE);
+            for &mark in &slot.marks {
+                painter.ui.picture(mark, to, [0, 0, w, h], WHITE);
+            }
         }
+    }
+
+    /// The place that the item at the mouse came from.
+    fn lifted(&self) -> Option<&Slot> {
+        let Some(Capture::Carry(id, held, item)) = self.capture else {
+            return None;
+        };
+        let window = self.windows.iter().find(|w| w.id == id)?;
+        let own = window.controls.iter().filter(|c| c.id == held);
+        let mut slots = own.filter_map(|c| match &c.kind {
+            Kind::Slot(slot) => Some(slot),
+            _ => None,
+        });
+        slots.find(|s| s.item == Some(item))
     }
 
     fn draw_window(&self, p: &mut Painter, w: &Window) {
@@ -1448,25 +1748,45 @@ impl Desktop {
         let solid = w.solid || self.active == Some(w.id);
         let tint = u32::from(p.alphas[usize::from(!solid)]) * 0x0101_0101;
         if !w.bare {
-            p.frame(&WINDOW, w.rect(), tint);
+            let frame = if w.brown { &BROWN_WINDOW } else { &WINDOW };
+            for _ in 0..=u8::from(w.twice) {
+                p.frame(frame, w.rect(), tint);
+            }
         }
-        if let Some([left, top, ..]) = w.grip() {
-            p.sprite(Sprite(Sheet::Frames, [0, 84, 16, 16]), left, top);
+        if let Some([left, top, right, bottom]) = w.grip() {
+            let grip = Sprite(Sheet::Frames, [0, 84, 16, 16]);
+            p.stretch(grip, [left, top, right, bottom], tint);
         }
         if let Some(title) = &w.title {
             let room = if w.icon { 30 } else { 0 };
-            p.title([left, right], w.top(), title, room);
+            if w.brown {
+                p.low_title([left, right], top, title);
+            } else {
+                p.title([left, right], w.top(), title, room, w.fine);
+            }
         }
         if w.icon {
             let (u, v) = w.badge.unwrap_or((0, 200));
             let icon = Sprite(Sheet::Icons, [u, v, 40, 40]);
             p.sprite(icon, left - 5, top - 24);
         }
-        if w.mascot {
-            let mascot = Sprite(Sheet::Mascot, [0, 0, 128, 128]);
-            p.stretch(mascot, [right - 128, bottom - 128, right, bottom], tint);
+        if !w.bare && !w.plain {
+            // Cut off on the left and above, where it does not reach into the title (`0x5361c0`).
+            let title = if w.title.is_some() { 16 } else { 0 };
+            let (width, height) = (w.size.0.min(128), (w.size.1 - title).clamp(0, 128));
+            let mascot = Sprite(Sheet::Mascot, [128 - width, 128 - height, width, height]);
+            p.stretch(
+                mascot,
+                [right - width, bottom - height, right, bottom],
+                tint,
+            );
         }
-        w.art.iter().for_each(|art| p.art(art, w.at));
+        for art in &w.art {
+            match art {
+                Art::Log(to) => p.frame(&LOG, w.place(*to), tint),
+                art => p.art(art, w.at),
+            }
+        }
         for c in &w.controls {
             if let Kind::Label { .. } | Kind::Value(..) = c.kind {
                 p.frame(&FIELD, w.place(c.rect), tint);
@@ -1495,31 +1815,47 @@ impl Desktop {
                 Kind::Slider { value, max } => {
                     let line = Sprite(Sheet::Frames, [108, 84, 6, 12]);
                     p.stretch(line, [left, top, right - 6, bottom], WHITE);
-                    let held = matches!(self.capture, Some(Capture::Slide(id, n, _)) if (id, n) == (w.id, i));
+                    let held = matches!(self.capture, Some(Capture::Slide(id, n, _)) if (id, n) == (w.id, c.id));
                     let u = if held { 96 } else { 84 };
                     let x = left + knob(*value, *max);
                     p.sprite(Sprite(Sheet::Frames, [u, 84, 12, 12]), x, top);
                 }
+                // Hidden while everything is in view (`0x9ad3d0`).
+                Kind::Scroll { rows, view, .. } if rows <= view => {}
                 Kind::Scroll { rows, view, first } => {
-                    let part = |v, h| Sprite(Sheet::Frames, [144, v, 16, h]);
+                    let part = |v, h| match w.paper {
+                        true => Sprite(Sheet::World01, [68, v - 24, 16, h]),
+                        false => Sprite(Sheet::Frames, [144, v, 16, h]),
+                    };
                     let (length, y, free) = thumb(bottom - top, *rows, *view, *first);
                     // The mouse has it between two rows until it lets go.
                     let y = match self.capture {
-                        Some(Capture::Thumb(id, n, by)) if (id, n) == (w.id, i) => {
+                        Some(Capture::Thumb(id, n, by)) if (id, n) == (w.id, c.id) => {
                             SCROLL_ARROW + (self.cursor.1 - by - top - SCROLL_ARROW).clamp(0, free)
                         }
                         _ => y,
                     };
                     let (y, end) = (top + y, top + y + length);
                     let track = [left, top + SCROLL_ARROW, right, bottom - SCROLL_ARROW];
-                    p.stretch(Sprite(Sheet::Frames, [160, 72, 16, 9]), track, WHITE);
+                    let line = match w.paper {
+                        true => Sprite(Sheet::World01, [84, 48, 16, 9]),
+                        false => Sprite(Sheet::Frames, [160, 72, 16, 9]),
+                    };
+                    p.stretch(line, track, WHITE);
                     p.sprite(part(72, 3), left, y);
                     p.stretch(part(75, 3), [left, y + 3, right, end - 3], WHITE);
                     p.sprite(part(78, 3), left, end - 3);
                     for (by, u, y) in [(-1, 224, top), (1, 240, bottom - SCROLL_ARROW)] {
-                        let held = self.capture == Some(Capture::Arrow(w.id, i, by));
+                        let held = self.capture == Some(Capture::Arrow(w.id, c.id, by));
                         let v = if held { 91 } else { 76 };
-                        p.sprite(Sprite(Sheet::Buttons, [u, v, 16, SCROLL_ARROW]), left, y);
+                        let arrow = match w.paper {
+                            true => Sprite(
+                                Sheet::World01,
+                                [u - 188, (v - 76) / 15 * 16 + 48, 16, SCROLL_ARROW],
+                            ),
+                            false => Sprite(Sheet::Buttons, [u, v, 16, SCROLL_ARROW]),
+                        };
+                        p.sprite(arrow, left, y);
                     }
                 }
                 Kind::Label { text, color } => {
@@ -1542,7 +1878,7 @@ impl Desktop {
                 Kind::Row { icon, text, more } => {
                     let row @ [left, top, right, _] = w.place(c.rect);
                     if self.under() == Some((w.id, Some(c.id))) {
-                        p.ui.fill(row, 0xE0CB_C9CA);
+                        p.ui.fill(row, plain(0xE0CB_C9CA));
                     }
                     let mut x = left + 4;
                     if let Some(icon) = icon {
@@ -1562,8 +1898,8 @@ impl Desktop {
                     looks,
                     across,
                 } => {
-                    let held = self.capture == Some(Capture::Press(w.id, i))
-                        || self.key == Some((w.id, i));
+                    let held = self.capture == Some(Capture::Press(w.id, c.id))
+                        || self.key == Some((w.id, c.id));
                     let look = match () {
                         _ if !enabled || w.disabled => 4,
                         _ if held => 3,
@@ -1572,6 +1908,11 @@ impl Desktop {
                         _ => 0,
                     };
                     let Sprite(sheet, [u, v, width, height]) = *sprite;
+                    let (u, v) = match sheet {
+                        Sheet::Title if c.id == LOCK && w.locked => (184, 124),
+                        Sheet::Arrows if c.id == LOCK && w.locked => (240, 24),
+                        _ => (u, v),
+                    };
                     let (u, v) = match across {
                         true => (u + looks[look] * width, v),
                         false => {
@@ -1585,27 +1926,8 @@ impl Desktop {
                     if !input.bare {
                         p.frame(&INPUT, w.place(c.rect), WHITE);
                     }
-                    let (x, y) = (left + 4, top + 3);
-                    let shown = &input.text[input.first..][..input.fit(right - left - 8)];
-                    let line = if input.money {
-                        grouped(shown)
-                    } else if input.plain.is_empty() {
-                        "*".repeat(shown.len())
-                    } else {
-                        shown.iter().collect()
-                    };
-                    p.text.draw(&mut p.ui, (x, y), &line, WHITE, true);
                     let focused = self.active == Some(w.id) && w.focus == i && !w.disabled;
-                    if focused && input.phase >= 0.5 {
-                        let before = &input.text[input.first..input.caret];
-                        let mut caret: i32 = before.iter().map(|&c| input.width(c)).sum();
-                        if input.money {
-                            let after = grouped(&input.text[input.caret..]).len();
-                            caret = p.text.width(&line[..line.len() - after]);
-                        }
-                        let x = x + caret - (p.text.advance('|') >> 1);
-                        p.text.draw(&mut p.ui, (x, y), "|", WHITE, false);
-                    }
+                    input.draw(p, (left, top), right - left - 8, focused);
                 }
                 Kind::Check(on) => {
                     let focused = self.active == Some(w.id) && w.focus == i;
@@ -1620,18 +1942,26 @@ impl Desktop {
                         let (x, y) = ((left + right - w) / 2, (top + bottom - h) / 2);
                         let to = [x, y, x + w, y + h];
                         p.ui.picture(picture, to, [0, 0, w, h], tint);
+                        // They are never darker than half of it (`0x6899f0`).
+                        let tint = if tint == WHITE { WHITE } else { 0x80FF_FFFF };
+                        for &mark in &slot.marks {
+                            p.ui.picture(mark, to, [0, 0, w, h], tint);
+                        }
+                    }
+                    let mut over = Vec::new();
+                    if slot.outlined {
+                        outline(&mut over, [left, top, right, bottom], WHITE);
                     }
                     if slot.count > 1 || slot.level > 0 {
-                        let mut count = Vec::new();
                         digits(
-                            &mut count,
+                            &mut over,
                             slot.count.max(slot.level.into()).into(),
                             4,
                             (left, bottom - 12),
                             white_digit,
                         );
-                        count.iter().for_each(|art| p.art(art, (0, 0)));
                     }
+                    over.iter().for_each(|art| p.art(art, (0, 0)));
                 }
                 Kind::Tip(_) => {}
                 Kind::List(list) => {
@@ -1646,7 +1976,7 @@ impl Desktop {
                             let focused = self.active == Some(w.id) && w.focus == i;
                             // `0x9a9140`, and `0x54b201` for the second.
                             let back = if focused { 0xE065_9CE1 } else { 0xB065_9CE1 };
-                            p.ui.fill([left, y, right, y + ROW], back);
+                            p.ui.fill([left, y, right, y + ROW], plain(back));
                         }
                         let row = p.text.cut(row, right - left - 2).to_owned();
                         let color = list.colors.get(n).copied().unwrap_or(color);
@@ -1657,6 +1987,17 @@ impl Desktop {
             }
         }
         w.over.iter().for_each(|art| p.art(art, w.at));
+    }
+}
+
+pub fn outline(art: &mut Vec<Art>, [l, t, r, b]: Rect, color: u32) {
+    for side in [
+        [l, t, r, t + 1],
+        [l, b - 1, r, b],
+        [l, t, l + 1, b],
+        [r - 1, t, r, b],
+    ] {
+        art.push(Art::Fill(side, color));
     }
 }
 
@@ -1722,10 +2063,11 @@ impl Painter {
                 let ([_, _, w, h], x, y) = (sprite.1, x + dx, y + dy);
                 self.stretch(*sprite, [x, y, x + w, y + h], *tint);
             }
+            Art::Log(to) => self.frame(&LOG, at(*to), WHITE),
             Art::Dark(to) => self.frame(&INPUT, at(*to), WHITE),
             Art::Light(to) => self.frame(&FIELD, at(*to), WHITE),
             Art::Stretch(sprite, to) => self.stretch(*sprite, at(*to), WHITE),
-            Art::Tile(sprite, to) => self.tile(*sprite, at(*to), WHITE),
+            Art::Faded(sprite, to, tint) => self.stretch(*sprite, at(*to), *tint),
             Art::Turned(Sprite(sheet, [u, v, w, h]), (x, y), turn) => {
                 let (sheet, to) = (self.sheets[*sheet as usize], at([*x, *y, x + w, y + h]));
                 self.ui
@@ -1735,6 +2077,9 @@ impl Painter {
             Art::Field(to) => self.frame(&INPUT, at(*to), WHITE),
             Art::Picture(picture, to, from, tint) => {
                 self.ui.picture(*picture, at(*to), *from, *tint);
+            }
+            Art::Glow(picture, to, from, tint) => {
+                self.ui.glow(*picture, at(*to), *from, *tint);
             }
             Art::Text(font, (x, y), text, color, shadow) => {
                 let Self {
@@ -1787,9 +2132,9 @@ impl Painter {
             for (i, ((u, w), (x0, x1))) in columns.into_iter().zip(xs).enumerate() {
                 let to = [x0, y0, x1, y1];
                 if (i, j) != (1, 1) {
-                    self.tile(Sprite(Sheet::Frames, [u, v, w, h]), to, tint);
+                    self.tile(Sprite(frame.sheet, [u, v, w, h]), to, tint);
                 } else if x0 < x1 && y0 < y1 {
-                    self.stretch(Sprite(Sheet::Frames, [u, v, w, h]), to, tint);
+                    self.stretch(Sprite(frame.sheet, [u, v, w, h]), to, tint);
                 }
             }
         }
@@ -1800,8 +2145,19 @@ impl Painter {
         self.frame(&TIP, rect, tint);
     }
 
+    /// That of a window with small buttons in its title (`0x996c60`).
+    fn low_title(&mut self, [left, right]: [i32; 2], top: i32, title: &str) {
+        let piece = |u, w| Sprite(Sheet::Frames, [u, 20, w, 16]);
+        self.tile(piece(14, 18), [left + 16, top, right - 16, top + 16], WHITE);
+        self.sprite(piece(0, 16), left, top);
+        self.sprite(piece(80, 16), right - 16, top);
+        let y = top + (16 - SMALL) / 2;
+        self.small
+            .draw(&mut self.ui, (left + 7, y), title, WHITE, true);
+    }
+
     /// `room` is what the text leaves free for an icon.
-    fn title(&mut self, [left, right]: [i32; 2], top: i32, title: &str, room: i32) {
+    fn title(&mut self, [left, right]: [i32; 2], top: i32, title: &str, room: i32, fine: bool) {
         let piece = |u, w| Sprite(Sheet::Title, [u, 0, w, TITLE_HEIGHT]);
         self.sprite(piece(0, 30), left, top);
         self.tile(
@@ -1810,9 +2166,16 @@ impl Painter {
             WHITE,
         );
         self.sprite(piece(36, 26), right - 26, top);
-        let y = top + (TITLE_HEIGHT - LINE) / 2;
-        self.text
-            .draw(&mut self.ui, (left + 7 + room, y), title, WHITE, true);
+        let font = if fine {
+            &mut self.small
+        } else {
+            &mut self.text
+        };
+        let y = top + (TITLE_HEIGHT - font.line()) / 2;
+        // What does not fit would be a second line, for which there is no room (`0x9934b0`).
+        let x = left + 7 + room;
+        let title = font.cut(title, right - 7 - x);
+        font.draw(&mut self.ui, (x, y), title, WHITE, true);
     }
 }
 
@@ -1941,7 +2304,9 @@ impl Fade {
                     .picture(painter.wipe, to, from, 0xFF00_0000 | color);
             }
             let shade = (self.alpha * 255.0) as u32;
-            painter.ui.fill([0, 0, width, height], shade << 24 | color);
+            painter
+                .ui
+                .fill([0, 0, width, height], plain(shade << 24 | color));
         }
     }
 
@@ -2004,6 +2369,87 @@ mod tests {
         d.mouse_move(30, 722);
         assert!(d.mouse_down());
         assert_eq!(d.mouse_up(), None);
+    }
+
+    #[test]
+    fn a_tab_is_chosen_and_told() {
+        let mut d = desktop();
+        let tab = |id, x, selected| Control {
+            id,
+            rect: [x, 0, x + 50, 20],
+            kind: Kind::Tab {
+                sprite: Sprite(Sheet::Buttons, [0; 4]),
+                selected,
+            },
+        };
+        d.open(Window {
+            title: None,
+            at: (0, 0),
+            size: (200, 200),
+            controls: vec![tab(1, 0, true), tab(2, 60, false)],
+            ..window(8)
+        });
+        d.mouse_move(70, 5);
+        d.mouse_down();
+        assert_eq!((d.mouse_up(), d.sound), (Some((8, 2)), None));
+        let tab = d.window(8).unwrap().control(2).unwrap();
+        assert!(matches!(tab.kind, Kind::Tab { selected: true, .. }));
+    }
+
+    /// Only a field goes on with what the mouse began beside a thumb.
+    #[test]
+    fn a_slider_moves_by_its_thumb() {
+        let mut d = desktop();
+        let kind = Kind::Slider { value: 1, max: 100 };
+        let rect = [0, 0, 118, 12];
+        d.open(Window {
+            title: None,
+            at: (0, 0),
+            size: (200, 200),
+            controls: vec![Control { id: 1, rect, kind }],
+            ..window(8)
+        });
+        let mut value = |from| {
+            d.mouse_move(from, 5);
+            d.mouse_down();
+            d.mouse_move(from + 30, 5);
+            d.mouse_up();
+            match d.window(8).unwrap().control(1).unwrap().kind {
+                Kind::Slider { value, .. } => value,
+                _ => 0,
+            }
+        };
+        assert_eq!(value(60), 1);
+        assert!(value(5) > 20);
+    }
+
+    #[test]
+    fn the_lock_holds_a_window() {
+        let mut d = desktop();
+        let lock = caption(LOCK, 261, 1, false);
+        assert_eq!(lock.rect, [208, -13, 232, 11]);
+        d.window(7).unwrap().controls.push(lock);
+        for on in [true, false] {
+            d.mouse_move(20 + 215, 416);
+            assert!(d.mouse_down());
+            // Nobody else hears of it.
+            assert_eq!(d.mouse_up(), None);
+            assert_eq!(d.window(7).unwrap().locked, on);
+        }
+        // While it is locked, only its controls and its corner catch the mouse, and the corner still resizes it.
+        let window = d.window(7).unwrap();
+        (window.locked, window.limits) = (true, Some([200, 400, 200, 400]));
+        for (at, caught) in [((100, 410), false), ((200, 500), false), ((30, 722), true)] {
+            d.mouse_move(at.0, at.1);
+            assert_eq!((d.covered(), d.mouse_down()), (caught, caught), "{at:?}");
+            d.mouse_up();
+        }
+        d.mouse_move(20 + 261 - 5, 416 + 332 - 5);
+        assert!(d.mouse_down());
+        d.mouse_move(20 + 261 + 5, 416 + 332 + 5);
+        assert_eq!(d.window(7).unwrap().size, (271, 342));
+        // Measured in a picture of the client: the bar in the corner.
+        assert_eq!(plain(0xFF10_FF10), 0xFF01_FF01);
     }
 
     #[test]
@@ -2126,12 +2572,12 @@ mod tests {
             input.follow(30);
         }
         assert_eq!((input.text.len(), input.caret, input.first), (5, 5, 2));
-        input.key(NamedKey::Home);
+        input.key(NamedKey::Home, false, false);
         input.follow(30);
         assert_eq!(input.first, 0);
-        input.key(NamedKey::Delete);
-        input.key(NamedKey::End);
-        input.key(NamedKey::Backspace);
+        input.key(NamedKey::Delete, false, false);
+        input.key(NamedKey::End, false, false);
+        input.key(NamedKey::Backspace, false, false);
         assert_eq!(input.text, ['2', '3', '4']);
     }
 
@@ -2150,7 +2596,7 @@ mod tests {
             input.follow(20);
         }
         assert_eq!((input.text().as_str(), input.first), ("iiiiab", 4));
-        input.key(NamedKey::Home);
+        input.key(NamedKey::Home, false, false);
         input.follow(20);
         assert_eq!((input.first, input.fit(20)), (0, 5));
         assert_eq!(
@@ -2254,6 +2700,137 @@ mod tests {
         assert_eq!(d.key_down(NamedKey::Enter, false), None);
     }
 
+    /// The rows of a window come and go while the mouse holds something behind them.
+    #[test]
+    fn the_mouse_keeps_what_it_holds() {
+        let mut d = Desktop {
+            size: (1024, 768),
+            ..Default::default()
+        };
+        d.open(Window {
+            id: 9,
+            size: (200, 200),
+            ..Default::default()
+        });
+        let fill = |d: &mut Desktop, rows: u16| {
+            let window = d.window(9).unwrap();
+            let first = window.scrolled(5);
+            let button = |id, y| Control::button(id, [0, y, 20, 10], Sheet::Buttons, (0, 0));
+            let mut all: Vec<_> = (0..rows)
+                .map(|n| button(20 + n, 10 * i32::from(n)))
+                .collect();
+            let kind = Kind::Scroll {
+                rows: 50,
+                view: 5,
+                first,
+            };
+            let rect = [100, 0, 116, 100];
+            all.extend([Control { id: 5, rect, kind }, button(OK, 150)]);
+            window.refill(all);
+        };
+        fill(&mut d, 3);
+        d.mouse_move(105, 18);
+        d.mouse_down();
+        for y in 18..=95 {
+            d.mouse_move(105, y);
+            fill(&mut d, y as u16 % 3);
+        }
+        assert_eq!(d.window(9).unwrap().scrolled(5), 45);
+        d.mouse_up();
+        d.mouse_move(5, 155);
+        d.mouse_down();
+        fill(&mut d, 1);
+        assert_eq!((d.pressed(), d.mouse_up()), (Some((9, OK)), Some((9, OK))));
+        assert_eq!(d.key_down(NamedKey::Enter, false), None);
+        fill(&mut d, 2);
+        assert_eq!(d.key_up(NamedKey::Enter), Some((9, OK)));
+    }
+
+    #[test]
+    fn the_wheel_knows_the_sides() {
+        let mut d = Desktop {
+            size: (1024, 768),
+            ..Default::default()
+        };
+        // Lines, cubes and the description of the custom AI.
+        let bars = [
+            [685, 116, 701, 336],
+            [912, 78, 928, 412],
+            [255, 390, 271, 434],
+        ];
+        let bar = |(id, rect)| Control {
+            id,
+            rect,
+            kind: Kind::Scroll {
+                rows: 50,
+                view: 5,
+                first: 0,
+            },
+        };
+        d.open(Window {
+            id: 9,
+            size: (933, 446),
+            controls: (1..).zip(bars).map(bar).collect(),
+            ..Default::default()
+        });
+        for at in [(100, 200), (800, 100), (100, 400), (931, 100), (400, 380)] {
+            d.mouse_move(at.0, at.1);
+            d.wheel(1);
+        }
+        let window = d.window(9).unwrap();
+        assert_eq!([1, 2, 3].map(|id| window.scrolled(id)), [1, 2, 1]);
+    }
+
+    #[test]
+    fn the_wheel_moves_the_bar_beside_the_mouse() {
+        let mut d = desktop();
+        let bar = |id, x| Control {
+            id,
+            rect: [x, 0, x + 16, 100],
+            kind: Kind::Scroll {
+                rows: 50,
+                view: 5,
+                first: 0,
+            },
+        };
+        d.open(Window {
+            at: (0, 0),
+            controls: vec![bar(1, 84), bar(2, 184)],
+            ..window(8)
+        });
+        let mut moved = |x| {
+            d.mouse_move(x, 50);
+            d.wheel(1);
+            [1, 2].map(|id| d.window(8).unwrap().scrolled(id))
+        };
+        assert_eq!(moved(20), [1, 0]);
+        assert_eq!(moved(120), [1, 1]);
+    }
+
+    /// The rows of a list may all have the number 0.
+    #[test]
+    fn a_row_is_the_one_under_the_mouse() {
+        let mut d = desktop();
+        let row = |n: u32| Control {
+            id: 0,
+            rect: [0, 40 * n as i32, 100, 40 * n as i32 + 40],
+            kind: Kind::Slot(Slot {
+                item: Some(n),
+                ..Default::default()
+            }),
+        };
+        d.open(Window {
+            at: (0, 0),
+            controls: vec![row(0), row(1), row(2)],
+            ..window(8)
+        });
+        d.mouse_move(20, 90);
+        assert_eq!(d.item_under(), Some(2));
+        d.mouse_down();
+        assert_eq!(d.once, Some((8, 2)));
+        assert_eq!(d.lifted().and_then(|s| s.item), Some(2));
+    }
+
     #[test]
     fn amounts_have_commas() {
         let shown = |text: &str| grouped(&text.chars().collect::<Vec<_>>());
@@ -2279,5 +2856,24 @@ mod tests {
         f.start(true);
         f.update(0.0);
         assert!((f.alpha - 0.4).abs() < 1e-6);
+    }
+
+    /// `0x9a5550`
+    #[test]
+    fn texts_stand_in_their_rectangles() {
+        let data = std::path::Path::new("../../data");
+        let mut wardrobe = crate::character::Wardrobe::open(data).unwrap();
+        let renderer = crate::viewer::tests::renderer(&mut wardrobe);
+        let painter = Painter::open(&renderer, data).unwrap();
+        let (width, line) = (painter.small.width("12"), painter.small.line());
+        let place = |at| match text(&painter, [10, 20, 50, 30], Font::Small, "12", WHITE, at) {
+            Art::Text(_, place, _, _, shadow) => (place, shadow),
+            _ => panic!("no text"),
+        };
+        assert_eq!(place(At::Left), ((14, 24), false));
+        assert_eq!(place(At::Shade), ((14, 24), true));
+        let middle = (10 + (50 - width) / 2, 20 + (30 - line) / 2);
+        assert_eq!(place(At::Middle), (middle, false));
+        assert_eq!(place(At::Right), ((58 - width, middle.1 + 4), false));
     }
 }

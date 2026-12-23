@@ -7,6 +7,8 @@
 use crate::loading::random;
 use crate::look::{self, Motions, Parts, Tables};
 use crate::net::invalid;
+use crate::online::Dressed;
+use crate::select::EMPTY_MOTIONS;
 use eco_assets::anim::{Clip, parse_clip};
 use eco_assets::archive::Archive;
 use eco_assets::attr::{Material, parse_attr};
@@ -35,6 +37,8 @@ pub struct Piece {
     context: Context,
     /// Of the model it belongs to (`0x940390`), 0 for none.
     pub effect: u16,
+    /// Its picture may have smaller copies for afar.
+    pub mips: bool,
 }
 
 impl Piece {
@@ -45,6 +49,7 @@ impl Piece {
             second: self.second.as_ref(),
             material: &self.material,
             context: &self.context,
+            mips: self.mips && renderer.mips,
         };
         renderer.upload(self.order, &self.mesh, &cover, room)
     }
@@ -93,6 +98,8 @@ pub struct Character {
     pub shown: Vec<Option<u32>>,
     /// The clip came to where it hits, in the last step.
     pub struck: bool,
+    /// And how often it came to a mark for what a weapon shows.
+    pub flung: usize,
 }
 
 /// Draw order of the parts by slot, `0xb7d970`. The body has 100, the pieces added to it 0.
@@ -235,6 +242,7 @@ impl Archives {
             material,
             context,
             effect: 0,
+            mips: false,
         })
     }
 
@@ -391,8 +399,12 @@ pub fn crosses(boxes: &[HitBox], root: Mat4, eye: Vec3, direction: Vec3) -> bool
 
 /// Whether an event of a clip is a hit; one text can hold several (`0x900210`).
 fn hits(event: &[u8]) -> bool {
-    let mut commands = event.split(|&c| c == b',');
-    commands.any(|c| c.trim_ascii() == b"HIT")
+    count(event, b"HIT") > 0
+}
+
+fn count(event: &[u8], command: &[u8]) -> usize {
+    let commands = event.split(|&c| c == b',');
+    commands.filter(|c| c.trim_ascii() == command).count()
 }
 
 /// Time after `dt` seconds in a looping clip that ends at `end`.
@@ -426,6 +438,12 @@ pub fn wrap(time: f32, end: f32) -> f32 {
     } else {
         time
     }
+}
+
+/// What a screen before the map is made of. Who has no motions is the figure of an empty slot.
+pub struct Cast {
+    pub room: Option<Character>,
+    pub figures: Vec<Result<(Character, Option<Motions>)>>,
 }
 
 /// Everything from the game's data folder that characters are made of.
@@ -477,6 +495,24 @@ impl Wardrobe {
         let mut character = self.assemble(Some(look), &names, &loaded)?;
         character.hide(self.tables.hands(&loaded, weapon));
         Ok((character, motions))
+    }
+
+    pub fn cast(&mut self, room: Option<&str>, looks: &[Option<Dressed>]) -> Result<Cast> {
+        let room = room.map(|name| self.room(name)).transpose()?;
+        let figures = looks.iter().map(|look| match look {
+            Some((look, worn)) => {
+                let (mut character, motions) = self.dress(look, worn)?;
+                character.stand_in_box(look.race == 1);
+                Ok((character, Some(motions)))
+            }
+            None => {
+                let mut character = self.empty_slot(&EMPTY_MOTIONS)?;
+                character.stand_in_box(false);
+                Ok((character, None))
+            }
+        });
+        let figures = figures.collect();
+        Ok(Cast { room, figures })
     }
 
     /// The same for someone in a map, who can do `motions`.
@@ -588,6 +624,7 @@ impl Wardrobe {
             bare: &[],
             shown: Vec::new(),
             struck: false,
+            flung: 0,
         })
     }
 
@@ -601,8 +638,8 @@ impl Wardrobe {
         self.model("2018_00_00_00.TXT", BODY_ORDER, motions, "2018_00_")
     }
 
-    /// A model of its own; its clips are called `clips` and the motion.
-    fn model(
+    /// A model of its own; its clips are called `clips` and the motion. No `clips`: it moves as its own file says.
+    pub fn model(
         &mut self,
         attr: &str,
         order: u32,
@@ -611,6 +648,9 @@ impl Wardrobe {
     ) -> Result<Character> {
         let model = self.archives.load(attr, order)?;
         let part = Part::new(model.skeleton, model.pieces, motions, |motion| {
+            if clips.is_empty() {
+                return parse_clip(&model.file);
+            }
             self.archives.clip(&[format!("{clips}{motion}")])
         });
         Ok(Character {
@@ -622,6 +662,7 @@ impl Wardrobe {
             bare: &[],
             shown: Vec::new(),
             struck: false,
+            flung: 0,
         })
     }
 }
@@ -643,10 +684,26 @@ fn scale(look: &login::Character, slot: usize) -> f32 {
 }
 
 impl Character {
+    /// Every picture of it becomes "test.tga", which is black (`0x938230`). To be called before it is uploaded.
+    pub fn blacken(&mut self) {
+        let black = || Texture {
+            width: 1,
+            height: 1,
+            bgra: vec![0, 0, 0, 255],
+        };
+        for piece in self.parts.iter_mut().flat_map(|p| &mut p.pieces) {
+            piece.texture = black();
+            piece.second = piece.second.as_ref().map(|_| black());
+        }
+    }
+
     /// One drawable per mesh, in the order [`Self::place`] expects.
     pub fn upload(&self, renderer: &Renderer) -> Vec<Drawable> {
-        let pieces = self.parts.iter().flat_map(|p| &p.pieces);
-        pieces.map(|p| p.upload(renderer, 1)).collect()
+        self.pieces().map(|p| p.upload(renderer, 1)).collect()
+    }
+
+    pub fn pieces(&self) -> impl Iterator<Item = &Piece> {
+        self.parts.iter().flat_map(|p| &p.pieces)
     }
 
     /// Starts `motion` unless it is playing already. `fade` is in milliseconds.
@@ -739,6 +796,7 @@ impl Character {
             .flat_map(|e| shown(&String::from_utf8_lossy(e)));
         self.shown = deeds.collect();
         self.struck = events.iter().any(|e| hits(e));
+        self.flung = events.iter().map(|e| count(e, b"REF")).sum();
         let events = events.iter().map(|e| String::from_utf8_lossy(e));
         let sounds = events.flat_map(|e| {
             let commands = e.split(',').filter_map(|c| c.trim().strip_prefix("SE "));
@@ -834,6 +892,7 @@ mod tests {
         assert_eq!(shown("SE 12,EFF 6034, DELEFF"), [Some(6034), None]);
         assert_eq!(shown("EFF 4901 4902"), [Some(4901), Some(4902)]);
         assert!(shown("HIT,EFF").is_empty());
+        assert_eq!((count(b"HIT, REF,REF", b"REF"), hits(b"REF")), (2, false));
     }
 
     #[test]

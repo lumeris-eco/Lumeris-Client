@@ -4,10 +4,26 @@
 //! gold `0x85e240`, the answers to dropping `0x847bc0`, picking up `0x8654e0` and using `0x85b3f0`, the order `0x8c4520`,
 //! `0x8c45d0` and `0x8c47e0`.
 
+use crate::look::Tables;
 use eco_protocol::item::{BODY, Carried, EXCHANGEABLE, Item, TRANSFORMED, WORN};
 
 /// No place at all.
 const NOWHERE: u8 = 0xFF;
+/// The places of the parts of a DEM are so much higher, see [`crate::machine::apart`].
+pub const PARTS: u8 = 200;
+
+/// What a window wants of the bag.
+pub enum Change {
+    /// So many more of an item on the table of a trade, or fewer.
+    Offer(u32, u16),
+    TakeBack(u32, u16),
+    NothingOffered,
+    Sort,
+    /// An item goes to the place of another, or to the end.
+    Reorder(u32, Option<u32>),
+    /// These items are like this now.
+    Items(Vec<Item>),
+}
 
 #[derive(Default)]
 pub struct Bag {
@@ -21,10 +37,14 @@ pub struct Bag {
     pub range: u32,
     /// The next sort by type starts with the last one.
     backwards: bool,
-    /// The server does not know the order yet.
-    pub unsorted: bool,
+    /// How often the player has changed the order.
+    pub sorted: u32,
+    /// Since the last whole second.
+    second: f32,
     /// What is on the table in a trade, and how many of it, in the order of the numbers (`0x7fc2e0`).
     pub offered: Vec<(u32, u16)>,
+    /// The items of the own partners that possess the player, by place, 0 for none.
+    pub possessing: [u32; 4],
 }
 
 /// Name of a text and the number that goes in it.
@@ -37,6 +57,32 @@ fn line(name: &str, code: i32) -> Vec<Line> {
 impl Bag {
     pub fn get(&self, id: u32) -> Option<&Item> {
         self.items.iter().find(|i| i.id == id)
+    }
+
+    /// Nothing can be done with it: one of these flags, or its partner possesses the player (`0x53c5d0`).
+    pub fn locks(&self, item: &Item, flags: u32) -> bool {
+        item.flags & flags != 0 || item.id > 0 && self.possessing.contains(&item.id)
+    }
+
+    /// Whether an own partner is in this place of the player.
+    pub fn sits(&self, place: u8) -> bool {
+        let slot = self.possessing.get(usize::from(place));
+        slot.is_some_and(|s| *s != 0)
+    }
+
+    pub fn apply(&mut self, change: Change, tables: &Tables) {
+        match change {
+            Change::Offer(id, n) => self.offer(id, n),
+            Change::TakeBack(id, n) => self.take_back(id, n),
+            Change::NothingOffered => self.offered.clear(),
+            Change::Sort => self.sort(|kind| tables.items.get(&kind).map_or(0, |r| r.class.into())),
+            Change::Reorder(id, target) => self.reorder(id, target),
+            Change::Items(items) => {
+                for item in items {
+                    self.change(item.id, |known| *known = item);
+                }
+            }
+        }
     }
 
     fn change(&mut self, id: u32, change: impl FnOnce(&mut Item)) {
@@ -68,7 +114,7 @@ impl Bag {
     }
 
     /// Puts so many more on the table, up to what there is.
-    pub fn offer(&mut self, id: u32, count: u16) {
+    fn offer(&mut self, id: u32, count: u16) {
         let Some(all) = self.get(id).map(|i| i.count) else {
             return;
         };
@@ -79,7 +125,7 @@ impl Bag {
         }
     }
 
-    pub fn take_back(&mut self, id: u32, count: u16) {
+    fn take_back(&mut self, id: u32, count: u16) {
         self.offered.retain_mut(|offer| {
             if offer.0 == id {
                 offer.1 = offer.1.saturating_sub(count);
@@ -102,7 +148,7 @@ impl Bag {
     }
 
     /// By number, then by type: `types` gives the index of an item's type. The direction changes every time.
-    pub fn sort(&mut self, types: impl Fn(u32) -> usize) {
+    fn sort(&mut self, types: impl Fn(u32) -> usize) {
         self.items.sort_by_key(|i| i.kind);
         if self.backwards {
             self.items.sort_by_key(|i| types(i.kind));
@@ -112,12 +158,12 @@ impl Bag {
             self.items.sort_by_key(|i| std::cmp::Reverse(types(i.kind)));
         }
         self.backwards = !self.backwards;
-        self.unsorted = true;
+        self.sorted += 1;
     }
 
     /// Gives an item of the bag the place of another, or the last one (`0x8cafa0`). The one that was there comes after
     /// it when it moves up, and before it when it moves down.
-    pub fn reorder(&mut self, id: u32, target: Option<u32>) {
+    fn reorder(&mut self, id: u32, target: Option<u32>) {
         let place = |id| {
             self.items
                 .iter()
@@ -129,12 +175,15 @@ impl Bag {
         {
             let item = self.items.remove(at);
             self.items.insert(to.min(self.items.len()), item);
-            self.unsorted = true;
+            self.sorted += 1;
         }
     }
 
     /// The time that is left of rented items passes, in whole seconds.
-    pub fn pass(&mut self, seconds: i32) {
+    pub fn pass(&mut self, dt: f32) {
+        self.second += dt;
+        let seconds = self.second as i32;
+        self.second %= 1.0;
         for item in self.items.iter_mut().filter(|i| i.running) {
             item.left = item.left.saturating_sub(seconds).max(0);
         }
@@ -230,7 +279,15 @@ impl Bag {
                     _ => Vec::new(),
                 };
             }
-            Carried::Ordered(0) => {}
+            Carried::Ordered(0) | Carried::Changed { result: 0, .. } => {}
+            Carried::Changed { back, result } => {
+                let why = match (result, back) {
+                    (-14, _) => "_EVENT",
+                    (-2, false) => "_FLAG",
+                    _ => "",
+                };
+                return vec![(format!("GAME_ITEMTRANS_ERROR{why}"), None)];
+            }
             Carried::Ordered(code) => {
                 return vec![(format!("GAME_SMSG_ITEM_CHG_ORDERID_R_RESULT{code}"), None)];
             }
@@ -328,6 +385,6 @@ mod tests {
         bag.sort(types);
         assert_eq!(ids(&bag), [1, 4, 3, 2]);
         bag.sort(types);
-        assert_eq!((ids(&bag), bag.unsorted), (vec![2, 3, 4, 1], true));
+        assert_eq!((ids(&bag), bag.sorted), (vec![2, 3, 4, 1], 2));
     }
 }

@@ -12,7 +12,7 @@ const WHITE: u32 = 0xFFFF_FFFF;
 /// Of what a member of the party says to the party.
 pub const PARTY: u32 = 0xFF4F_D1FF;
 const BANNER: u32 = 0xFFFF_659B;
-const SHOP: u32 = 0xFFFF_EE60;
+pub const SHOP: u32 = 0xFFFF_EE60;
 const TINT: u32 = 0x80FF_FFFF;
 
 const SECONDS: f32 = 3.0;
@@ -22,6 +22,7 @@ const WIDTH: i32 = 252;
 const PIECE: i32 = 16;
 const SPEECH: (i32, i32) = (48, 100);
 const SIGN: (i32, i32) = (96, 100);
+const GUEST: (i32, i32) = (144, 100);
 
 struct Balloon {
     text: String,
@@ -62,6 +63,8 @@ pub struct Head {
     pub away: f32,
     pub name: Option<(i32, i32)>,
     pub sign: Option<(i32, i32)>,
+    /// The place it sits in, for which its balloon looks different.
+    pub seat: Option<u8>,
 }
 
 #[derive(Default)]
@@ -171,6 +174,12 @@ impl Balloons {
         self.signs.get(&actor).is_some_and(|s| !s.text.is_empty())
     }
 
+    /// The title of an open shop (`0x91c540`).
+    pub fn shop_of(&self, actor: u32) -> Option<&str> {
+        let sign = self.signs.get(&actor)?;
+        (sign.button == 1).then_some(&sign.title)
+    }
+
     pub fn forget(&mut self, actor: u32) {
         self.speech.remove(&actor);
         self.signs.remove(&actor);
@@ -216,14 +225,16 @@ impl Balloons {
         }
         for head in heads.iter().filter(|_| shown.speech) {
             let balloon = self.speech.get(&head.actor);
-            let Some((balloon, (x, y))) = balloon.zip(head.name) else {
+            let Some((balloon, at)) = balloon.zip(head.name) else {
                 continue;
             };
-            let (lines, (w, h)) = measure(p, &balloon.text, balloon.width);
-            let (left, top) = (x - w / 2 - PIECE, y - h - 2 * PIECE);
-            let place = [left, top, left + w + 2 * PIECE, top + h + 3 * PIECE];
-            frame(p, place, SPEECH, Some((192, 116)));
-            write(p, &lines, place, PIECE, balloon.color);
+            let (skin, tail) = match head.seat {
+                Some(0 | 3) => (GUEST, (208, 100)),
+                Some(_) => (GUEST, (208, 116)),
+                None => (SPEECH, (192, 116)),
+            };
+            let look = (balloon.width, balloon.color);
+            speech(p, at, &balloon.text, look, skin, tail);
         }
     }
 
@@ -239,6 +250,35 @@ impl Balloons {
             top = place[3];
         }
     }
+}
+
+/// What somebody says who is in a window, over the point of the head (`0x5ce9c0`).
+pub fn draw_speech(p: &mut Painter, at: (i32, i32), text: &str) {
+    speech(p, at, &broken(text), (WIDTH, WHITE), SPEECH, (192, 116));
+}
+
+fn speech(
+    p: &mut Painter,
+    (x, y): (i32, i32),
+    text: &str,
+    (most, color): (i32, u32),
+    skin: (i32, i32),
+    tail: (i32, i32),
+) {
+    let (lines, (w, h)) = measure(p, text, most);
+    let (left, top) = (x - w / 2 - PIECE, y - h - 2 * PIECE);
+    let place = [left, top, left + w + 2 * PIECE, top + h + 3 * PIECE];
+    frame(p, place, skin, Some(tail));
+    write(p, &lines, place, PIECE, color);
+}
+
+/// What is written over a golem (`0x8dfe30`): a little to the right of its middle.
+pub fn draw_title(p: &mut Painter, (x, y): (i32, i32), title: &str, color: u32) {
+    let (lines, (w, h)) = measure(p, title, 210);
+    let place = [x - w / 2, y - h - 16, x - w / 2 + w + 16, y];
+    let [l, t, r, b] = place;
+    frame(p, [l - 10, t - 16, r + 10, b + 16], SIGN, Some((192, 132)));
+    write(p, &lines, place, 8, color);
 }
 
 impl Sign {

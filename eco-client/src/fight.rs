@@ -4,13 +4,16 @@
 //! `0x912f20` and `0x91c5f0`, when one may attack `0x914010` or use a skill `0x915090`, giving up `0x915520`, lines and cells
 //! `0x8f5610`, `0x8f5260` and `0x8f8400`, motions that give way to others `0x8d15d0`.
 
+use crate::arena::Stands;
 use crate::look::STAND;
+use crate::tints::Tints;
 use eco_assets::map::Map;
 use eco_assets::ssp;
 use eco_protocol::fight::Hit;
 use std::collections::VecDeque;
 
 /// Columns of [`crate::look::Tables::act`].
+const SIT: usize = 3;
 pub const READY: usize = 4;
 pub const CAST: usize = 29;
 pub const USE: usize = 30;
@@ -50,6 +53,10 @@ pub const ENDS: u32 = 0x8000;
 
 /// Bits in the words of a state.
 pub const IS_DEAD: u32 = 0x200;
+/// It has left its body and wants back to it: no trade, shop, talk, pet or item for it.
+pub const OUT_OF_BODY: u32 = 0x20_0000;
+/// It cannot pick anything up (`0x914c90`).
+pub const NO_HANDS: u32 = OUT_OF_BODY | 0x40;
 /// In word 5: something catches the blows for it.
 pub const GUARDED: u32 = 0x2_0000;
 /// In word 5: it plays dead, and nobody sees how much life it has.
@@ -63,6 +70,21 @@ fn helpless(words: &[u32; 12]) -> bool {
 /// Bows, guns and what is thrown.
 pub fn ranged(weapon: u32) -> bool {
     matches!(weapon, 10..=13 | 20 | 21 | 27 | 31)
+}
+
+/// A skill that moves behind its target.
+pub const DECEPTION: u16 = 2133;
+
+/// What someone does after a skill that goes on with a looped clip (`0x8c1a80`).
+pub fn goes_on(skill: u16) -> Option<usize> {
+    match skill {
+        // They rest there.
+        713 | 715 | 2221 | 3402 => Some(SIT),
+        // They play dead, or read a scroll.
+        2391 | 9056 | 9229 => Some(STAND),
+        DECEPTION => Some(USE),
+        _ => None,
+    }
 }
 
 /// `motion_info.csv`: a motion only gives way to one with the same number or a lower one.
@@ -142,6 +164,7 @@ pub struct Casting {
 pub struct Fighter {
     pub ready: bool,
     pub words: [u32; 12],
+    pub tints: Tints,
     /// HP, MP, SP and EP, and how much there can be.
     pub points: [u64; 4],
     pub most: [u64; 4],
@@ -152,6 +175,12 @@ pub struct Fighter {
     pub casting: Option<Casting>,
     /// The clip came to where it hits, since the last frame.
     pub struck: bool,
+    /// How often it came to where something is flung.
+    pub flings: usize,
+    /// What it does goes on until it has come to where a skill moves it (`+0x12454`).
+    pub slides: bool,
+    /// Whom the last blow is for.
+    pub victim: Option<u32>,
     /// The clips of a fight are wanted.
     pub engaged: bool,
     /// It fades away after it has fallen.
@@ -174,6 +203,11 @@ impl Fighter {
     /// Nothing else can be done until the clip ends.
     pub fn holds(&self) -> bool {
         self.swing != Swing::None || self.state == State::Uses
+    }
+
+    /// Whoever hides is not drawn at all, not even for itself (`0x8f8fb0`, `0x508dc0`).
+    pub fn unseen(&self) -> bool {
+        self.words[1] & 0x20 != 0
     }
 
     /// How somebody stands who does nothing else (`0x903190`).
@@ -238,6 +272,8 @@ pub enum Order {
     Talk(u32),
     /// An item on the ground.
     Take(u32),
+    /// To a golem.
+    Golem(u32),
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -317,19 +353,20 @@ pub fn may_use(own: &Fighter, hunt: &Hunt, busy: bool) -> bool {
 }
 
 /// Whether a skill with these flags, or an item, can be for somebody (`0x8e4270`, `0x8e5020`).
-/// TODO: other characters are all friends, tell them apart with fights between players.
-pub fn suits(flags: Option<u32>, me: bool, monster: bool, somebody: &Fighter) -> bool {
+/// `ours`: the player, or one of the party.
+pub fn suits(flags: Option<u32>, ours: bool, stands: Stands, somebody: &Fighter) -> bool {
     // An item is for friend and foe.
     let flags = flags.unwrap_or(0x50);
     let wants = |bit: u32| flags & bit != 0;
     let undead = somebody.undead || somebody.words[1] & 0x40 != 0;
-    let whose = match (monster, somebody.dead()) {
-        (true, true) => return false,
-        (true, false) => wants(0x10),
-        (false, true) => wants(0x200),
-        (false, false) => wants(0x40),
+    let whose = match (stands, somebody.dead()) {
+        (Stands::Enemy, true) => return false,
+        (Stands::Enemy, false) => wants(0x10),
+        (Stands::Friend, true) => wants(0x200),
+        (Stands::Friend, false) => wants(0x40),
+        (Stands::Neither, _) => false,
     };
-    whose || me && wants(8) || undead && wants(0x80)
+    whose || ours && wants(8) || undead && wants(0x80)
 }
 
 /// Whether both differ by no more than `range`.
@@ -386,6 +423,23 @@ pub fn reach(skill: &ssp::Skill, weapon: u8, ground: bool) -> i32 {
         true => range.max(weapon.into()),
         false => range,
     }
+}
+
+/// From where a skill with these flags goes to `target`: some always have the same direction (`0x8b0b80`, `0x8b1d00`).
+/// TODO: corners of slanting fences are filled on the usual side; the client has four ways, for its one such skill.
+pub fn origin(flags: u32, from: (i32, i32), target: (i32, i32)) -> (i32, i32) {
+    const WAYS: [(i32, i32); 8] = [
+        (0, 1),
+        (-1, 1),
+        (-1, 0),
+        (-1, -1),
+        (0, -1),
+        (1, -1),
+        (1, 0),
+        (1, 1),
+    ];
+    let way = WAYS.get((flags >> 16).trailing_zeros() as usize);
+    way.map_or(from, |(x, y)| (target.0 - x, target.1 - y))
 }
 
 /// The cells that a skill hits around `target`, for a caster at `from` (`0x8b0420`).
@@ -459,7 +513,26 @@ pub fn area((shape, size): (u8, u8), from: (i32, i32), target: (i32, i32)) -> Ve
             });
             beam.collect()
         }
-        // TODO: 11 is only for one skill, and shows its middle.
+        // `0x8b0b80`: a strip that begins behind the target.
+        11 if (dx, dy) == (0, 0) => Vec::new(),
+        11 if along_x || along_y => (-1..=s)
+            .flat_map(|i| (-1..=1).map(move |j| (i, j)))
+            .map(|(i, j)| match along_x {
+                true => (tx + i * sx, ty + j),
+                false => (tx + j, ty + i * sy),
+            })
+            .collect(),
+        11 => (0..=s)
+            .flat_map(|i| {
+                let (x, y) = (tx + i * sx, ty + i * sy);
+                let cells = [(x, y), (x - sx, y), (x, y - sy)];
+                let more = match i {
+                    0 => [(x - sx, y - sy); 2],
+                    _ => [(x - 2 * sx, y), (x, y - 2 * sy)],
+                };
+                cells.into_iter().chain(more)
+            })
+            .collect(),
         _ => vec![target],
     }
 }
@@ -469,6 +542,12 @@ mod tests {
     use super::*;
     use crate::scenery::Land;
     use std::path::Path;
+
+    #[test]
+    fn some_skills_go_on() {
+        let codes = [713, 2391, DECEPTION, 2184].map(goes_on);
+        assert_eq!(codes, [Some(SIT), Some(STAND), Some(USE), None]);
+    }
 
     #[test]
     fn walls_stand_in_the_way() {
@@ -517,13 +596,29 @@ mod tests {
         dead.words[0] = IS_DEAD;
         undead.words[1] = 0x40;
         // Energy Bolt is for monsters that live, and not for oneself.
-        assert!(suits(bolt, false, true, &alive) && !suits(bolt, false, true, &dead));
-        assert!(!suits(bolt, true, false, &alive) && !suits(bolt, false, false, &alive));
+        assert!(
+            suits(bolt, false, Stands::Enemy, &alive) && !suits(bolt, false, Stands::Enemy, &dead)
+        );
+        assert!(
+            !suits(bolt, true, Stands::Friend, &alive)
+                && !suits(bolt, false, Stands::Friend, &alive)
+        );
         // Heal is for characters, and hurts the undead.
-        assert!(suits(heal, true, false, &alive) && suits(heal, false, false, &alive));
-        assert!(suits(heal, false, true, &undead) && !suits(heal, false, true, &alive));
-        assert!(suits(raise, false, false, &dead) && !suits(raise, false, false, &alive));
-        assert!(suits(None, true, false, &alive) && suits(None, false, true, &alive));
+        assert!(
+            suits(heal, true, Stands::Friend, &alive) && suits(heal, false, Stands::Friend, &alive)
+        );
+        assert!(
+            suits(heal, false, Stands::Enemy, &undead)
+                && !suits(heal, false, Stands::Enemy, &alive)
+        );
+        assert!(
+            suits(raise, false, Stands::Friend, &dead)
+                && !suits(raise, false, Stands::Friend, &alive)
+        );
+        assert!(!suits(bolt, false, Stands::Neither, &alive));
+        assert!(
+            suits(None, true, Stands::Friend, &alive) && suits(None, false, Stands::Enemy, &alive)
+        );
     }
 
     #[test]
@@ -556,5 +651,23 @@ mod tests {
         assert_eq!(at(8, 2, (20, 20)).len(), 5);
         assert_eq!(at(9, 1, (13, 10)), [(10, 9), (10, 10), (10, 11)]);
         assert_eq!(at(10, 1, (13, 10)), [(11, 9), (11, 10), (11, 11)]);
+        // As the drawings of the trace: rows from the top.
+        let wave = |to: (i32, i32)| {
+            let cells = at(11, 3, to);
+            let row = |y| {
+                (-3..=3)
+                    .map(|x| cells.contains(&(to.0 + x, to.1 + y)))
+                    .collect::<Vec<_>>()
+            };
+            let rows = (-3..=3)
+                .map(row)
+                .map(|r| r.iter().filter(|&&on| on).count());
+            (cells.len(), rows.collect::<Vec<_>>())
+        };
+        assert_eq!(wave((10, 15)), (15, vec![0, 0, 3, 3, 3, 3, 3]));
+        assert_eq!(wave((15, 5)), (19, vec![3, 4, 5, 4, 3, 0, 0]));
+        assert!(at(11, 3, (10, 10)).is_empty());
+        assert_eq!(origin(1 << 22, (0, 0), (5, 5)), (4, 5));
+        assert_eq!(origin(0xFFFF, (0, 0), (5, 5)), (0, 0));
     }
 }

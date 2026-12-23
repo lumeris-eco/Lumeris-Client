@@ -6,6 +6,7 @@
 //! under the mouse `0x8aeea0`, targets of the held button and the arrow keys `0x91f230` and `0x91aa50`.
 
 use crate::select::{facing, rotation};
+use crate::solid::{Solid, slide};
 use eco_assets::map::Map;
 use eco_protocol::map;
 use glam::{Quat, Vec2, Vec3};
@@ -27,6 +28,7 @@ pub enum Gait {
 }
 
 /// x and z of someone, and where to.
+#[derive(Clone)]
 pub struct Walker {
     at: Vec2,
     target: Vec2,
@@ -38,9 +40,13 @@ pub struct Walker {
     pub speed: f32,
     /// Others hurry when they are far behind.
     hurry: f32,
+    /// How much faster some moves go (`+0x12410`).
+    pub rush: f32,
     degrees: i32,
     /// Follows `degrees`.
     turned: Quat,
+    /// Furniture is where it was put, whatever the ground is like.
+    fixed: Option<(Vec3, Quat)>,
 }
 
 fn flat(v: Vec2) -> Vec3 {
@@ -74,8 +80,10 @@ impl Walker {
             gait: None,
             speed: RUN_SPEED,
             hurry: 1.0,
+            rush: 1.0,
             degrees: 0,
             turned: Quat::IDENTITY,
+            fixed: None,
         };
         let (x, y) = spot.cell;
         walker.put(map, centre(map, (x.into(), y.into())));
@@ -84,6 +92,9 @@ impl Walker {
     }
 
     pub fn position(&self, map: &Map) -> Vec3 {
+        if let Some((at, _)) = self.fixed {
+            return at;
+        }
         Vec3::new(self.at.x, map.ground(self.at.x, self.at.y), self.at.y)
     }
 
@@ -93,7 +104,7 @@ impl Walker {
     }
 
     pub fn rotation(&self) -> Quat {
-        self.turned
+        self.fixed.map_or(self.turned, |(_, turned)| turned)
     }
 
     pub fn cell(&self) -> (i32, i32) {
@@ -109,6 +120,18 @@ impl Walker {
     pub fn put(&mut self, map: &Map, at: Vec2) {
         self.at = at;
         self.cell = cell(map, at);
+        self.stop();
+    }
+
+    pub fn fix(&mut self, map: &Map, at: Vec3, turned: Quat) {
+        self.put(map, Vec2::new(at.x, at.z));
+        self.fixed = Some((at, turned));
+    }
+
+    /// Is where somebody else is, who carries this one (`0x905ab0`).
+    pub fn ride(&mut self, host: &Self) {
+        (self.at, self.cell) = (host.at, host.cell);
+        (self.degrees, self.turned) = (host.degrees, host.turned);
         self.stop();
     }
 
@@ -136,6 +159,7 @@ impl Walker {
     pub fn go(&mut self, to: Vec2, gait: Option<Gait>, degrees: Option<i32>) {
         self.target = to;
         self.way = (to - self.at).normalize_or_zero();
+        self.rush = 1.0;
         self.gait = gait.or(self.gait);
         self.degrees = degrees.unwrap_or_else(|| facing(flat(self.at), flat(to)));
     }
@@ -151,10 +175,11 @@ impl Walker {
     }
 
     fn pace(&self) -> Option<f32> {
-        Some(match self.gait? {
+        let speed = match self.gait? {
             Gait::Walk => WALK_SPEED,
             Gait::Run => self.speed,
-        })
+        };
+        Some(speed * self.rush)
     }
 
     /// Clips and turning go faster on the way (`0x901c2d`).
@@ -191,6 +216,22 @@ impl Walker {
             }
             w.way = (w.target - w.at).normalize_or_zero();
         });
+    }
+
+    /// On a flying garden only boxes are in the way, not cells (`0x53b2a0`).
+    fn step_among(&mut self, dt: f32, solids: &[Solid], map: &Map) {
+        let Some(speed) = self.pace() else { return };
+        let old = self.at;
+        self.at = slide(solids, old, self.way * speed * dt, map.ground(old.x, old.y));
+        let moved = (self.at - old).abs();
+        let stuck = dt > 0.0 && moved.x < 0.5 && moved.y < 0.5;
+        if stuck {
+            self.stop();
+        } else if self.target.distance(old) <= self.at.distance(old) {
+            self.at = self.target;
+            self.gait = None;
+        }
+        self.way = (self.target - self.at).normalize_or_zero();
     }
 
     fn step(&mut self, dt: f32, map: &Map) {
@@ -275,6 +316,10 @@ impl Walker {
 pub struct Player {
     pub walker: Walker,
     pub gait: Gait,
+    /// It possesses somebody or something: it does not go anywhere, and tells nothing (`0x819df0`).
+    pub carried: bool,
+    /// On a flying garden: what is in the way there.
+    pub solids: Option<Vec<Solid>>,
     /// Seconds since the last report on the way.
     unreported: f32,
     /// Cell and direction as last reported, on whatever map.
@@ -290,6 +335,8 @@ impl Player {
         let mut player = Self {
             walker: Walker::new(map, spot),
             gait: Gait::Run,
+            carried: false,
+            solids: None,
             unreported: REPORT_SECONDS,
             reported: ((0, 0), 0),
             checked: (0, 0),
@@ -308,7 +355,7 @@ impl Player {
     }
 
     /// Whatever is on this cell does not happen to one who arrives there.
-    fn settle(&mut self, map: &Map) {
+    pub fn settle(&mut self, map: &Map) {
         self.checked = self.walker.cell;
         self.event = map.cell(self.checked).map_or(0, |c| c.event);
     }
@@ -329,8 +376,15 @@ impl Player {
 
     /// Moves on, and gives the packets that tell the server.
     pub fn update(&mut self, dt: f32, map: &Map) -> Vec<Vec<u8>> {
+        if self.carried {
+            return Vec::new();
+        }
         let went = self.walker.gait.is_some();
-        self.walker.frame(dt, map, |w, dt| w.step(dt, map));
+        let solids = self.solids.as_deref();
+        self.walker.frame(dt, map, |w, dt| match solids {
+            Some(solids) => w.step_among(dt, solids, map),
+            None => w.step(dt, map),
+        });
         self.unreported += dt;
         let mut packets = Vec::new();
         let goes = self.walker.gait.is_some();
@@ -375,6 +429,9 @@ impl Player {
     }
 
     fn tell(&mut self, at: Vec2, kind: u16, map: &Map) -> Option<Vec<u8>> {
+        if self.carried {
+            return None;
+        }
         let (at, degrees) = (at.trunc(), self.walker.degrees);
         let now = (cell(map, at), ((degrees + 1) / 45) & 7);
         if std::mem::replace(&mut self.reported, now) == now {

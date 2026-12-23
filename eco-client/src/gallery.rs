@@ -6,8 +6,9 @@ use crate::actor::Loader;
 use crate::bottom;
 use crate::event::TALK;
 use crate::net::invalid;
-use crate::ui::{Art, Desktop, Painter, Window};
+use crate::ui::{Art, CLOSE, Desktop, Painter, Window, caption};
 use eco_assets::archive::Archive;
+use eco_assets::spr::parse_sprite;
 use eco_assets::tex::{Texture, parse_bmp, parse_png, parse_texture};
 use eco_render::ui::TextureId;
 use std::io::Result;
@@ -22,6 +23,14 @@ pub enum Picture {
     /// Below `data/sprite`.
     File(String),
     Face(String),
+    /// For the window with the stamps.
+    Stamp(String),
+    /// Who speaks in a capture or a field of the story.
+    Another(String),
+    /// The first one of an effect.
+    Effect(String),
+    /// Of a map or a piece of one: the first file that there is.
+    Map(Vec<String>),
 }
 
 impl Picture {
@@ -42,6 +51,29 @@ impl Picture {
                 let mut archive = Archive::open(&data.join("sprite/facepict/facepict"))?;
                 (archive.read(format!("{file}.png"))?, file)
             }
+            Self::Stamp(file) => {
+                let mut archive = Archive::open(&data.join("sprite/stamp/stamp"))?;
+                (archive.read(file)?, file)
+            }
+            Self::Another(file) => {
+                let mut archive = Archive::open(&data.join("sprite/another/facepict"))?;
+                (archive.read(file)?, file)
+            }
+            Self::Effect(file) => {
+                let mut archive = Archive::open(&data.join("effect/effect"))?;
+                let sprite = archive.read(file)?.and_then(|b| parse_sprite(&b));
+                let picture = sprite.and_then(|s| Some(s.pictures.into_iter().next()?.1));
+                return picture.ok_or_else(|| invalid(format!("{file}: tidak ada atau rusak")));
+            }
+            Self::Map(files) => {
+                let mut archive = Archive::open(&data.join("sprite/minimap/minimap"))?;
+                let mut found = files.iter().map(|file| archive.read(file));
+                let bytes = found.find_map(|r| r.transpose()).transpose()?;
+                (
+                    bytes,
+                    files.first().ok_or_else(|| invalid("peta tanpa gambar"))?,
+                )
+            }
         };
         let picture = bytes.and_then(|b| parse_bmp(&b).or(parse_png(&b)).or(parse_texture(&b)));
         picture.ok_or_else(|| invalid(format!("{file}: tidak ada atau rusak")))
@@ -50,20 +82,20 @@ impl Picture {
 
 /// One that is wanted, and then on the graphics card.
 #[derive(Default)]
-struct Shown {
-    wanted: Option<Picture>,
-    fresh: Option<Texture>,
+pub struct Shown {
+    pub wanted: Option<Picture>,
+    pub fresh: Option<Texture>,
     id: Option<TextureId>,
     size: Option<(i32, i32)>,
 }
 
 impl Shown {
-    fn ask(&mut self, picture: Option<Picture>, loader: &Loader) {
+    pub fn ask(&mut self, picture: Option<Picture>, loader: &Loader) {
         picture.iter().for_each(|p| loader.picture(p.clone()));
         (self.wanted, self.fresh, self.size) = (picture, None, None);
     }
 
-    fn get(&mut self, painter: &mut Painter) -> Option<(TextureId, (i32, i32))> {
+    pub fn get(&mut self, painter: &mut Painter) -> Option<(TextureId, (i32, i32))> {
         if let Some(picture) = self.fresh.take() {
             self.size = Some((picture.width as i32, picture.height as i32));
             match self.id {
@@ -144,6 +176,7 @@ impl Gallery {
                 size: (w, h + CAPTION),
                 title: Some(title),
                 above: true,
+                controls: vec![caption(CLOSE, w, 0, false)],
                 over: vec![Art::Picture(id, to, from, 0xFFFF_FFFF)],
                 ..Default::default()
             });

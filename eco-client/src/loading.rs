@@ -3,6 +3,7 @@
 //! From eco.exe: the screen `0x920f30` and `0x920e10`, its window `0x756e90`, choosing `0x757880`, placing and drawing
 //! `0x756fc0`, camera mode 0x17 of `0x8ba560`.
 
+use crate::actor::Loader;
 use crate::character::{Character, Wardrobe};
 use crate::net::invalid;
 use crate::ui::{Fade, Painter};
@@ -14,6 +15,7 @@ use glam::{Mat4, Quat, Vec3};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::Result;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 
 /// Everything but the words is drawn in this size and then stretched over the window.
 const CANVAS: (u32, u32) = (2400, 1800);
@@ -63,6 +65,46 @@ enum Phase {
     Hiding,
 }
 
+/// What the loading thread chooses the next loading screen from.
+pub struct Wanted {
+    folder: PathBuf,
+    count: usize,
+    /// The end of the names of pictures for this shape of the window.
+    shape: &'static str,
+}
+
+/// The next loading screen.
+#[derive(Default)]
+pub struct Curtain {
+    picture: Option<Texture>,
+    figure: Option<(Character, f32)>,
+}
+
+impl Wanted {
+    pub fn load(&self, wardrobe: Option<&mut Wardrobe>) -> Curtain {
+        let number = match random(self.count) {
+            0 => String::new(),
+            n => format!("{n:02}"),
+        };
+        let name = format!("nowload_bgbase{number}{}.bmp", self.shape);
+        let picture = read(&self.folder, &name);
+        // Trial: loading_model.csv has a figure for each picture, but all of them are 0, for none.
+        let motion = MOTIONS[random(MOTIONS.len())];
+        let figure = wardrobe.and_then(|w| {
+            let partner = w.partner(motion);
+            let (mut character, scale) = partner.inspect_err(|e| eprintln!("Partner: {e}")).ok()?;
+            character.play(motion, 0.0);
+            Some((character, scale))
+        });
+        Curtain {
+            picture: picture
+                .inspect_err(|e| eprintln!("Gambar loading: {e}"))
+                .ok(),
+            figure,
+        }
+    }
+}
+
 pub struct Loading {
     folder: PathBuf,
     /// How many pictures to choose from.
@@ -71,6 +113,8 @@ pub struct Loading {
     picture: (TextureId, (i32, i32)),
     logo: (TextureId, (i32, i32)),
     figure: Option<Figure>,
+    /// Loaded ahead, for this shape, as it has to be there at once.
+    next: Option<(&'static str, Receiver<Curtain>)>,
     phase: Phase,
     fade: Fade,
     /// A script wants it to end in white (`0x920e10`).
@@ -105,6 +149,7 @@ impl Loading {
             picture: (painter.ui.add_smooth(&nothing), (1, 1)),
             logo: (painter.ui.add(&logo), size(&logo)),
             figure: None,
+            next: None,
             phase: Phase::Showing,
             fade: Fade::default(),
             white: false,
@@ -112,40 +157,41 @@ impl Loading {
         })
     }
 
-    /// Chooses what to show and starts to show it. A window of this size; `figure`: the setting `LoadingModel`.
-    pub fn start(
-        &mut self,
-        (width, height): (i32, i32),
-        figure: bool,
-        wardrobe: &mut Wardrobe,
-        painter: &mut Painter,
-        renderer: &Renderer,
-    ) {
-        let number = match random(self.count) {
-            0 => String::new(),
-            n => format!("{n:02}"),
-        };
+    /// Has the next one loaded, for a window of this size.
+    pub fn prepare(&mut self, (width, height): (i32, i32), loader: &Loader) {
         let shape = match height <= (width as f32 * 0.5625) as i32 {
             true => "",
             false => "_1280_960",
         };
-        match read(&self.folder, &format!("nowload_bgbase{number}{shape}.bmp")) {
-            Ok(picture) => {
-                painter.ui.replace(self.picture.0, &picture);
-                self.picture.1 = size(&picture);
-            }
-            Err(e) => eprintln!("Gambar loading: {e}"),
+        if self.next.as_ref().is_none_or(|next| next.0 != shape) {
+            let wanted = Wanted {
+                folder: self.folder.clone(),
+                count: self.count,
+                shape,
+            };
+            self.next = Some((shape, loader.curtain(wanted)));
         }
-        // Trial: loading_model.csv has a figure for each picture, but all of them are 0, for none.
-        let motion = MOTIONS[random(MOTIONS.len())];
-        self.figure = figure.then(|| wardrobe.partner(motion)).and_then(|p| {
-            let (mut character, scale) = p.inspect_err(|e| eprintln!("Partner: {e}")).ok()?;
-            character.play(motion, 0.0);
-            Some(Figure {
-                drawables: character.upload(renderer),
-                character,
-                scale,
-            })
+    }
+
+    #[cfg(test)]
+    pub fn asked(&self) -> bool {
+        self.next.is_some()
+    }
+
+    /// Starts to show it. `figure`: the setting `LoadingModel`.
+    pub fn start(&mut self, figure: bool, painter: &mut Painter, renderer: &Renderer) {
+        // When it is not there yet, the last picture comes once more.
+        let next = self.next.take().and_then(|(_, next)| next.try_recv().ok());
+        let next = next.unwrap_or_default();
+        if let Some(picture) = next.picture {
+            painter.ui.replace(self.picture.0, &picture);
+            self.picture.1 = size(&picture);
+        }
+        let character = next.figure.filter(|_| figure);
+        self.figure = character.map(|(character, scale)| Figure {
+            drawables: character.upload(renderer),
+            character,
+            scale,
         });
         self.phase = Phase::Showing;
         self.fade.show_in(FADE_SECONDS);

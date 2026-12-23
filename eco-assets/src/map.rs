@@ -54,7 +54,7 @@ impl Map {
         self.cells.get(self.index(at)?)
     }
 
-    pub(crate) fn cell_mut(&mut self, at: (i32, i32)) -> Option<&mut Cell> {
+    pub fn cell_mut(&mut self, at: (i32, i32)) -> Option<&mut Cell> {
         let i = self.index(at)?;
         self.cells.get_mut(i)
     }

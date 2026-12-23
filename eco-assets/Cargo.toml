@@ -10,5 +10,6 @@ workspace = true
 [dependencies]
 encoding_rs = "0.8"
 oxideav-core = "0.1.44"
+oxideav-vorbis = "0.0.14"
 oxideav-wma = "0.0.6"
 png = "0.18"

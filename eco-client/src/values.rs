@@ -3,7 +3,41 @@
 //! From eco.exe: who can wear what `0x8c6040`, prices of points `0x7ecc80`, points by level `0x7edf60`.
 
 use crate::look::{self, LEVEL, NEEDS, REBIRTH};
+use crate::machine::is_part;
+use eco_protocol::map::Levels;
 use eco_protocol::stats::{Fighting, Stats};
+
+/// Who the own character is and how it does.
+#[derive(Default)]
+pub struct Own {
+    pub name: String,
+    pub levels: Levels,
+    pub job: u32,
+    pub joint: u32,
+    /// Series of the dual job, or 0.
+    pub dual: u32,
+    /// Of a DEM, which has no jobs.
+    pub cost_limit: Option<u32>,
+    /// HP, MP, SP and EP, and how much there can be.
+    pub points: [u64; 4],
+    pub most: [u64; 4],
+    /// Experience in the level and in that of the job, in thousandths.
+    pub shares: [u32; 2],
+}
+
+impl Own {
+    /// Of the joint job, or else of the dual one, or else of the job; or the cost limit (`0x7e9d40`, `0x53f980`).
+    pub fn job_level(&self) -> u32 {
+        match (self.joint, self.dual) {
+            _ if self.cost_limit.is_some() => self.cost_limit.unwrap_or(0),
+            (0, 1..) => self.levels.jobs[5],
+            _ => self.levels.job(self.job, self.joint),
+        }
+    }
+}
+
+/// The type of an item that gives a joint job.
+const JOINT: u8 = 0x51;
 
 #[derive(Default)]
 pub struct Values {
@@ -33,6 +67,8 @@ pub struct Wearer {
     pub race: u32,
     pub gender: u32,
     pub job: u32,
+    /// Series of the dual job, or 0.
+    pub dual: u32,
     pub level: i32,
     pub reborn: bool,
     pub base: [i32; 6],
@@ -84,14 +120,19 @@ pub fn earned(level: u32) -> u32 {
 }
 
 impl Wearer {
-    /// TODO: a joint or dual job does not count, add them with the windows for those jobs.
+    /// TODO: a joint job does not count, add its columns (`0x74b330`) once something that only it can wear is missed.
     pub fn can_wear(&self, item: &look::Item) -> bool {
         // The items ask in the order STR MAG VIT DEX AGI INT.
         let [str, dex, int, vit, agi, mag] = self.base;
         let have = [str, mag, vit, dex, agi, int];
         let level = self.level + if self.reborn { 10 } else { 0 };
         item.genders.get(self.gender as usize) == Some(&true)
-            && item.races() >> self.race.min(31) & 1 != 0
+            && match (self.race, item.class) {
+                // A DEM is not asked for its race by its parts, and has no joint job.
+                (3, class) if is_part(class) => true,
+                (3, JOINT) => false,
+                (race, _) => item.races() >> race.min(31) & 1 != 0,
+            }
             && match item.column(REBIRTH) {
                 1 => self.reborn,
                 2 => !self.reborn,
@@ -99,7 +140,11 @@ impl Wearer {
             }
             && item.column(LEVEL) <= level
             && (0..6).all(|i| item.column(NEEDS + i) <= have[i])
-            && item.fits_job(self.job)
+            // A DEM is not asked for its job.
+            && (self.race == 3
+                || item.fits_job(self.job)
+                // The third job of the series, as `dualjob_info.csv` has it.
+                || self.dual > 0 && item.fits_job(10 * self.dual - 3))
     }
 }
 
@@ -148,6 +193,16 @@ mod tests {
         someone.reborn = sword.column(REBIRTH) == 1;
         assert!(someone.can_wear(sword));
         assert!(!Wearer { job: 41, ..someone }.can_wear(sword));
+        let dual = Wearer {
+            job: 41,
+            dual: 1,
+            ..someone
+        };
+        assert!(dual.can_wear(sword) && !Wearer { dual: 5, ..dual }.can_wear(sword));
+        let of = |class| tables.items.values().filter(move |r| r.class == class);
+        let dem = Wearer { race: 3, ..someone };
+        assert!(of(0x7E).any(|r| dem.can_wear(r)) && !of(0x7E).any(|r| someone.can_wear(r)));
+        assert!(of(JOINT).any(|r| someone.can_wear(r)) && !of(JOINT).any(|r| dem.can_wear(r)));
         assert!(
             !Wearer {
                 level: 0,

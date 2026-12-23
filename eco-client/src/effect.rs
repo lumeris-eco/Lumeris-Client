@@ -13,7 +13,9 @@ use crate::net::invalid;
 use crate::scenery::{Model, movement};
 use crate::sound::Level;
 use crate::spark::{Air, Owner, Source, between};
+use crate::trains::Trains;
 use crate::walk::Walker;
+use eco_assets::anim::Clip;
 use eco_assets::archive::Archive;
 use eco_assets::effect::{Curve, FRAME, Node, Place, What};
 use eco_assets::map::Map;
@@ -84,8 +86,10 @@ impl Files {
                 let sprite = parse_sprite(&bytes).filter(|s| !s.pictures.is_empty());
                 return Ok(Shape::Sprite(sprite.ok_or_else(|| invalid("rusak"))?));
             }
-            let model = archives.load(&String::from_utf8_lossy(file), 0)?;
-            Ok::<_, std::io::Error>(Shape::Model(Box::new(model.into())))
+            let mut model: Model = archives.load(&String::from_utf8_lossy(file), 0)?.into();
+            // The file is always played (`0x9bdc80`), so its bones leave the bind pose even if nothing moves them.
+            model.clip.get_or_insert_with(Clip::empty);
+            Ok::<_, std::io::Error>(Shape::Model(Box::new(model)))
         };
         let shapes = nodes.iter().map(|node| {
             shape(&node.file).unwrap_or_else(|e| {
@@ -185,6 +189,7 @@ pub struct World<'a> {
     pub map: &'a Map,
     pub own: (u32, &'a Walker, &'a Actor),
     pub others: &'a BTreeMap<u32, (Walker, Actor)>,
+    pub trains: &'a Trains,
     /// What the camera looks at, which is where one hears from.
     pub ear: Vec3,
     /// To the right in the picture.
@@ -207,6 +212,13 @@ impl World<'_> {
     }
 
     fn stand(&self, id: u32, part: &[u8]) -> Option<Stand> {
+        if let Some((position, turned)) = self.trains.place(id) {
+            return Some(Stand {
+                position,
+                yaw: turned.to_euler(glam::EulerRot::YXZ).0,
+                scale: 1.0,
+            });
+        }
         let (walker, actor) = self.actor(id)?;
         let (mut position, mut rotation) = (walker.position(self.map), walker.rotation());
         if !part.is_empty() {
@@ -222,6 +234,11 @@ impl World<'_> {
 
     /// A place on someone, and how the bone there is turned.
     fn part(&self, id: u32, other: Option<u32>, place: &Place) -> Option<(Vec3, Option<Quat>)> {
+        if let Some((at, _)) = self.trains.place(id) {
+            let bone = self.trains.socket(id, &place.bone);
+            let bone = bone.map(|b| b.to_scale_rotation_translation());
+            return Some(bone.map_or((at, None), |(_, turned, at)| (at, Some(turned))));
+        }
         let (walker, actor) = self.actor(id)?;
         let feet = walker.position(self.map);
         let middle = |(centre, _): (f32, f32)| feet.y + centre;
@@ -348,7 +365,7 @@ fn turn(yaw: f32, pitch: f32, roll: f32) -> Quat {
 }
 
 /// `value`, or less by up to twice `by` (`0x9c2780`).
-fn shake(value: f32, by: f32) -> f32 {
+pub fn shake(value: f32, by: f32) -> f32 {
     let steps = (by * 1000.0) as i32;
     if steps == 0 {
         return value;
@@ -1301,6 +1318,7 @@ mod tests {
                 map: &self.land.map,
                 own: (ME, &self.own.0, &self.own.1),
                 others: &self.others,
+                trains: &Trains::default(),
                 ear: self.own.0.position(&self.land.map),
                 right: Vec3::X,
             };
@@ -1509,6 +1527,7 @@ mod tests {
             map: &scene.land.map,
             own: (ME, &scene.own.0, &scene.own.1),
             others: &scene.others,
+            trains: &Trains::default(),
             ear: Vec3::ZERO,
             right: Vec3::X,
         };
@@ -1571,5 +1590,30 @@ mod tests {
         );
         let front = facing(&node, &state, false, &seen) * Vec3::Z;
         assert!(front.abs_diff_eq(Vec3::Z, 1e-5), "{front}");
+    }
+
+    #[test]
+    fn the_arrow_points_where_it_is_turned() {
+        let mut scene = Scene::new();
+        let archives = &mut scene.wardrobe.archives;
+        let art = scene.files.load(archives, 1802).unwrap();
+        let Shape::Model(model) = &art.shapes[1] else {
+            panic!("arrow");
+        };
+        let clip = model.clip.as_ref().map(|c| (c, 0.0));
+        let seen = Seen::new(-Vec3::Z, Vec3::ZERO, Mat4::IDENTITY, (4, 3));
+        for time in [0.0, 0.3, 0.7] {
+            let mut state = State::new(&art.nodes[1], time);
+            let What::Rotation(curve) = &art.nodes[1].tracks[0].what else {
+                panic!("rotation");
+            };
+            let [x, y, z, ..] = read(curve, time);
+            (state.rotation, state.yaw) = (Vec3::new(x, y, z), FRAC_PI_2);
+            let root = Mat4::from_quat(facing(&art.nodes[1], &state, true, &seen));
+            let mesh = &model.pieces[0].mesh;
+            let bones = Pose::new(&model.skeleton, clip, root).palette(&model.skeleton, mesh);
+            let tip = bones[0].transform_point3(mesh.vertices[0].position.into());
+            assert!(tip.normalize().abs_diff_eq(Vec3::X, 1e-3), "{time}: {tip}");
+        }
     }
 }

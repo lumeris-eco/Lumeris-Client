@@ -121,6 +121,8 @@ pub enum Social {
     WornBy(String),
     /// 0x0265
     WornItem(Box<Item>),
+    /// 0x0266, of a DEM.
+    WornPart(Box<Item>),
     /// 0x0267
     WornEnd,
 
@@ -348,6 +350,7 @@ impl Social {
             0x0263 => Self::Worn(b.uint(1)? as i8),
             0x0264 => Self::WornBy(b.text(48)?),
             0x0265 => Self::WornItem(item(&mut b)?),
+            0x0266 => Self::WornPart(item(&mut b)?),
             0x0267 => Self::WornEnd,
             _ => return Ok(None),
         }))

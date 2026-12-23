@@ -3,16 +3,17 @@
 //! From eco.exe: the window `0x7e8660` and `0x7e8f20`, drawing `0x7e9d40` and `0x7e87e0`, opening and closing `0x7ed570`, points `0x7edf60`,
 //! `0x7ecdc0`, `0x7e9a10` and `0x7ec170`, the preview `0x7ebe90`, `0x7ecc80` and `0x7ec7a0`, automatic points `0x7ed190`, tips `0x7ec470`.
 //!
-//! Not here: joint and dual jobs, green values while a skill changes them, and the equipment window does not follow this one.
+//! Not here: green values while a skill changes them.
 
-use crate::hud::Own;
 use crate::info::Texts;
 use crate::stock::Deed;
 use crate::text::{BROWN, DARK_BROWN, Text};
 use crate::ui::{
-    Art, CANCEL, CLOSE, Command, Control, Desktop, Font, Kind, OK, Painter, Sheet, Sprite, Window,
-    blue_digit, brown_digit, digits, message_box, question, red_digit, white_digit,
+    Art, CANCEL, CLOSE, Command, Control, Desktop, Font, Kind, LOCK, OK, Painter, Sheet, Sprite,
+    Window, blue_digit, brown_digit, caption, digits, message_box, question, red_digit,
+    white_digit,
 };
+use crate::values::Own;
 use crate::values::{Values, earned};
 use eco_protocol::stats;
 
@@ -26,6 +27,10 @@ const PLUS: u16 = 0x83;
 const MINUS: u16 = 0x96;
 const AUTO: u16 = 0xA0;
 const FOLD: u16 = 0x8A;
+/// Opens the list of the dual jobs.
+pub const DUAL: u16 = 0x9F;
+/// How much lower everything is with a dual job, but for the first lines (`0xcb1dbc`).
+const LOWER: i32 = 35;
 
 const HEIGHTS: [i32; 2] = [556, 277];
 /// After the last change, before the server is asked what would be.
@@ -61,6 +66,8 @@ impl Status {
             id: STATUS,
             at: (5, 154),
             size: (200, HEIGHTS[usize::from(self.folded)]),
+            icon: true,
+            badge: Some((0, 0)),
             title: Some(texts.get("GAME_STATUS_TITLE").to_owned()),
             ..Default::default()
         });
@@ -82,7 +89,7 @@ impl Status {
         &mut self,
         dt: f32,
         own: &Own,
-        values: &mut Values,
+        values: &Values,
         desktop: &mut Desktop,
     ) -> Option<Deed> {
         self.points = values.left.unwrap_or(own.levels.points[0]) as i32;
@@ -144,7 +151,7 @@ impl Status {
         &mut self,
         (window, control): Command,
         own: &Own,
-        values: &mut Values,
+        values: &Values,
         desktop: &mut Desktop,
         (plan, texts, text): (&Plan, &Texts, &Text),
     ) -> Option<Deed> {
@@ -177,13 +184,11 @@ impl Status {
             (KEEP, _) | (STATUS, OK) => {
                 desktop.close(KEEP);
                 let added = std::mem::take(&mut self.added);
-                values.preview = None;
-                Some(Deed::Send(stats::spend(added)))
+                Some(Deed::Untried(Some(stats::spend(added))))
             }
             (STATUS, CANCEL) => {
                 self.added = [0; 6];
-                values.preview = None;
-                None
+                Some(Deed::Untried(None))
             }
             (STATUS, CLOSE) => {
                 desktop.close(STATUS);
@@ -223,6 +228,7 @@ impl Status {
         values: &Values,
         most: [u32; 2],
         (race, reborn): (u32, bool),
+        dual: &str,
         desktop: &mut Desktop,
         texts: &Texts,
         painter: &Painter,
@@ -249,9 +255,14 @@ impl Status {
                 brown_digit,
             );
         };
+        let level = if own.cost_limit.is_some() {
+            "CL"
+        } else {
+            "JOBLV"
+        };
         let mut art = vec![
-            small((9, 22), get("LV"), 0xFFC0_C0C0),
-            small((110, 22), get("JOBLV"), 0xFFC0_C0C0),
+            small((9, 22), get("LV"), DARK_BROWN),
+            small((110, 22), get(level), DARK_BROWN),
             Art::Sprite(label(48, 24, 48), (9, 42)),
             Art::Sprite(label(144, 24, 48), (9, 57)),
         ];
@@ -270,11 +281,14 @@ impl Status {
             joint => texts.get(&format!("GAME_JOINTJOB_{joint}")).to_owned(),
         };
         let job = if job.is_empty() { get("NOVIS") } else { job };
-        for (text, y) in [(race, 42), (job, 57)] {
+        if own.dual > 0 {
+            art.push(Art::Sprite(load(98, 132, 52), (9, 72)));
+        }
+        for (text, y) in [(race, 42), (job, 57), (dual.to_owned(), 72)] {
             art.push(small((171 - painter.small.width(&text), y), text, BROWN));
         }
         left_digits(&mut art, own.levels.level.into(), 5, (50, 23));
-        let job_level = own.levels.job(own.job, own.joint);
+        let job_level = own.job_level();
         left_digits(&mut art, job_level.into(), 5, (150, 23));
 
         let (left, costs) = values.after(self.points, self.added);
@@ -363,11 +377,23 @@ impl Status {
             wide(CANCEL, 107, 249, 73, reset, 212).looks([0, 1, 1, 0, 0]),
             Control::button(FOLD, [181, 231, 14, 14], Sheet::Part40, (186, fold))
                 .looks([0, 1, 3, 2, 0]),
-            Control::button(CLOSE, [172, -13, 24, 24], Sheet::Title, (208, 28)),
+            caption(CLOSE, 200, 0, false),
+            caption(LOCK, 200, 1, false),
         ]);
         if !self.folded {
             self.lower(&mut art, &mut controls, own, values, most, texts);
         }
+        let mut height = HEIGHTS[usize::from(self.folded)];
+        if own.dual > 0 {
+            lower(&mut art, &mut controls, LOWER);
+            height += LOWER;
+            controls.push(tip([54, 87, 147, 108], "DUAL_B"));
+            controls.push(wide(DUAL, 54, 87, 93, 0, 107).looks([0, 1, 3, 2, 0]));
+        }
+        if own.cost_limit.is_some() {
+            take_points_out(&mut art, &mut controls);
+        }
+        window.size.1 = height;
         window.art = art;
         window.refill(controls);
     }
@@ -506,6 +532,39 @@ fn compared(art: &mut Vec<Art>, (now, then): (i64, Option<i64>), places: i32, at
     };
     let value = then.unwrap_or(now).max(0) as u64;
     digits(art, value, places, at, digit);
+}
+
+/// A DEM has no job and no points to give out (`UI_STATUS BASEDEM` of the table of windows).
+fn take_points_out(art: &mut Vec<Art>, controls: &mut Vec<Control>) {
+    let gone = |x: i32, y: i32| match y {
+        57..=70 | 170..=230 | 232..=271 => true,
+        75..170 => x >= 120,
+        _ => false,
+    };
+    art.retain(|piece| match piece {
+        Art::Sprite(_, at) | Art::Tint(_, at, _) | Art::Text(_, at, ..) => !gone(at.0, at.1),
+        Art::Light([x, y, ..]) => !gone(*x, *y),
+        _ => true,
+    });
+    controls.retain(|c| !gone(c.rect[0], c.rect[1]));
+}
+
+/// Moves everything below the first lines down.
+fn lower(art: &mut [Art], controls: &mut [Control], by: i32) {
+    for piece in art {
+        let tops: [&mut i32; 2] = match piece {
+            Art::Sprite(_, at) | Art::Tint(_, at, _) | Art::Text(_, at, ..) => [&mut at.1, &mut 0],
+            Art::Light([_, top, _, bottom]) | Art::Stretch(_, [_, top, _, bottom]) => [top, bottom],
+            _ => continue,
+        };
+        if *tops[0] > 75 {
+            tops.into_iter().for_each(|y| *y += by);
+        }
+    }
+    for control in controls.iter_mut().filter(|c| c.rect[1] > 75) {
+        control.rect[1] += by;
+        control.rect[3] += by;
+    }
 }
 
 fn tint(art: &mut [Art], color: u32) {

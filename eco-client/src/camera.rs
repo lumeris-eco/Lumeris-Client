@@ -28,7 +28,14 @@ struct Lens {
 
 pub struct Camera {
     open_sky: bool,
+    /// Under an open sky: how much farther than the nearest it goes, and how low it looks.
+    reach: f32,
+    low: f32,
+    /// Eye and what it looks at, while a film has the camera.
+    pub watched: Option<(Vec3, Vec3)>,
     yaw: f32,
+    /// Where north is: another way where a dungeon turns its map.
+    north: f32,
     pitch: f32,
     /// 0 is near, 1 far.
     zoom: f32,
@@ -48,7 +55,11 @@ impl Camera {
     pub fn new() -> Self {
         Self {
             open_sky: false,
+            reach: 1100.0,
+            low: -0.349_065_87,
+            watched: None,
             yaw: 0.0,
+            north: 0.0,
             pitch: 20f32.to_radians(),
             zoom: 1.0,
             turn: None,
@@ -62,8 +73,19 @@ impl Camera {
     /// `open_sky` of the map. The direction stays from map to map.
     pub fn enter(&mut self, open_sky: bool) {
         self.open_sky = open_sky;
+        (self.reach, self.low, self.watched) = (1100.0, -0.349_065_87, None);
         self.drag = None;
         self.held = None;
+        self.tilt(0.0);
+    }
+
+    /// Modes 7 and 8, on the deck of a flying garden and in its house.
+    pub fn board(&mut self, deck: bool) {
+        self.enter(true);
+        match deck {
+            true => self.reach = 3200.0,
+            false => self.low = 1f32.to_radians(),
+        }
         self.tilt(0.0);
     }
 
@@ -77,7 +99,7 @@ impl Camera {
                 far: 10_600.0 * z + 15_000.0,
             },
             true => Lens {
-                distance: 1100.0 * z + 400.0,
+                distance: self.reach * z + 400.0,
                 angle: FRAC_PI_4,
                 near: 50.0,
                 far: 50_000.0,
@@ -113,7 +135,7 @@ impl Camera {
     fn tilt(&mut self, by: f32) {
         let (low, high) = match self.open_sky {
             false => (0.349_065_87, 1.293_157),
-            true => (-0.349_065_87, 1.553_343),
+            true => (self.low, 1.553_343),
         };
         self.pitch = (self.pitch + by).clamp(low, high);
     }
@@ -155,6 +177,16 @@ impl Camera {
         self.spin(around * 3.0 * dt);
         self.tilt(up * 2.0 * dt);
         self.zoom(away, dt);
+    }
+
+    pub fn north(&self) -> f32 {
+        self.north
+    }
+
+    /// Another map is turned this way, and the camera with it (`0x8ba290`).
+    pub fn set_north(&mut self, north: f32) {
+        self.spin(north - self.north);
+        self.north = north;
     }
 
     /// Looks north, or wherever `yaw` is.
@@ -204,6 +236,9 @@ impl Camera {
     }
 
     fn steady(&self) -> Mat4 {
+        if let Some((eye, target)) = self.watched {
+            return look_at_mat4(eye, target, Vec3::Y).inverse();
+        }
         if let Some((eye, pitch)) = self.held {
             return Mat4::from_translation(eye)
                 * Mat4::from_rotation_y(self.shown_yaw())
@@ -360,6 +395,25 @@ mod tests {
         camera.shake = Vec2::ZERO;
         camera.avoid(&[]);
         assert!((camera.eye().distance(camera.target) - 1500.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn on_board() {
+        let mut camera = camera(false, 0.0);
+        camera.board(true);
+        assert_eq!(camera.distance(), 3600.0);
+        camera.board(false);
+        camera.tilt(-1.0);
+        assert_eq!(
+            (camera.distance(), camera.pitch),
+            (1500.0, 1f32.to_radians())
+        );
+        let (eye, target) = (Vec3::new(3000.0, 1000.0, -5000.0), Vec3::Y * 140.0);
+        camera.watched = Some((eye, target));
+        let middle = camera.matrix(ASPECT, None).project_point3(target);
+        assert!(camera.eye().distance(eye) < 0.1 && middle.truncate().length() < 1e-3);
+        camera.enter(true);
+        assert!(camera.watched.is_none() && camera.distance() == 1500.0);
     }
 
     #[test]

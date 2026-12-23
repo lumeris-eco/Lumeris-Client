@@ -143,7 +143,6 @@ fn select_window(title: &str) -> Window {
         size: (261, 332),
         title: Some(title.to_owned()),
         solid: true,
-        mascot: true,
         controls,
         ..Default::default()
     };
@@ -157,6 +156,7 @@ fn delete_window(title: &str, text: &Text, (width, height): (i32, i32)) -> Windo
         id: DELETE_KEY,
         at: ((width - 468) / 2, (height - 71) / 2),
         size: (468, 71),
+        plain: true,
         title: Some(title.to_owned()),
         controls: vec![
             Control {

@@ -3,10 +3,11 @@
 //! From eco.exe: the window `0x552010`, slowing down `0x608cb0`, logos `0x75da20`, `0x75d8b0` and `0x75d730`, login pictures `0x75df60`, white behind both `0x54de00`.
 
 use crate::actor::Loader;
-use crate::character::{Wardrobe, need};
+use crate::character::{Cast, Wardrobe, need};
+use crate::clipboard::{self, Edit};
 use crate::corner::{Button, Corner, Hit};
-use crate::create::CreateScreen;
-use crate::create_ui::{self, CreateUi, Lists};
+use crate::create::{self, CreateScreen};
+use crate::create_ui::{self, CreateUi, Lists, Shown};
 use crate::field::{self, Field};
 use crate::info::Texts;
 use crate::loading::Loading;
@@ -15,18 +16,19 @@ use crate::look::Tables;
 use crate::menu::Rows;
 use crate::net::invalid;
 use crate::online::{self, Dressed, Event, Failure, Online, Order};
-use crate::options::{MUSIC_VOLUME, Options, SOUND_VOLUME};
+use crate::options::{MUSIC_VOLUME, Options, SOUND_VOLUME, VOICE_VOLUME};
 use crate::options_ui::{self, Modes, OptionsUi, Outcome};
 use crate::pointer::{self, Pointer};
-use crate::select::SelectScreen;
+use crate::select::{self, SelectScreen};
 use crate::select_ui::{Action, Pose, SelectUi};
 use crate::settings::{self, Settings};
 use crate::sound::{self, Owner, Sound};
 use crate::ui::{self, Command, Desktop, Fade, Painter, Tip};
 use eco_assets::archive::Archive;
-use eco_assets::tex::parse_texture;
+use eco_assets::tex::{Texture, parse_texture};
 use eco_protocol::login;
 use eco_protocol::map::{Me, News};
+use eco_protocol::world::World;
 use eco_render::ui::TextureId;
 use eco_render::{COLOR_FORMAT, DEPTH_FORMAT, Renderer, Shadows};
 use std::io::{Error, Result};
@@ -34,6 +36,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::slice::from_mut;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -47,7 +50,7 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Window, WindowId};
 
 /// Adapter, device and queue; `surface` must be able to show what they draw.
-fn gpu(
+pub fn gpu(
     instance: &wgpu::Instance,
     surface: Option<&wgpu::Surface>,
     wardrobe: &mut Wardrobe,
@@ -327,6 +330,8 @@ struct Create {
     wheel: f32,
     /// Where the mouse was when the figure was last turned with it.
     drag: Option<i32>,
+    /// How it will look once the figures are loaded.
+    wanted: Option<(Shown, Receiver<Result<Cast>>)>,
 }
 
 /// The windows that can be used now.
@@ -395,10 +400,17 @@ struct Stage {
     to_load: bool,
     /// Set once the account is in: whether the world runs on this computer.
     local: Option<bool>,
-    /// The characters, until the screen is dark.
+    /// The characters, until the screen is dark and their figures are loaded.
     arrived: Option<Vec<Dressed>>,
+    casting: Option<Receiver<Result<Cast>>>,
     /// What the map server says before it says who the player is, such as all items.
     early: Vec<News>,
+    /// Seconds of the server at login, and when that was.
+    clock: Option<(u32, Instant)>,
+    /// The picture of the mouse pointer and its size.
+    drawn_pointer: Option<(TextureId, (i32, i32))>,
+    /// The field that something is being pasted into.
+    pasted: Option<(Command, Receiver<String>)>,
 }
 
 impl Stage {
@@ -436,6 +448,8 @@ impl Stage {
             corner: Corner::default(),
             options: OptionsUi::new(texts.clone()),
             tip: Tip::default(),
+            drawn_pointer: None,
+            pasted: None,
             strip: painter.ui.add(&wardrobe.strip()?),
             pictures: painter.ui.count(),
             painter,
@@ -458,7 +472,9 @@ impl Stage {
             to_load: false,
             local: None,
             arrived: None,
+            casting: None,
             early: Vec::new(),
+            clock: None,
         })
     }
 
@@ -471,11 +487,19 @@ impl Stage {
         if let Some(field) = &mut self.field {
             field.desktop.resize((width, height));
         }
+        self.prepare_loading();
         if let Some(select) = &mut self.select {
             select.ui.resize(width, height);
             if let Some(create) = &mut select.create {
                 create.ui.resize(width, height);
             }
+        }
+    }
+
+    fn prepare_loading(&mut self) {
+        let loader = self.field.as_ref().map(Field::loader);
+        if let Some(loader) = loader.or(self.loader.as_ref()) {
+            self.loading.prepare(self.login.desktop.size, loader);
         }
     }
 
@@ -533,10 +557,16 @@ impl Stage {
     }
 
     /// Something from the servers.
-    fn event(&mut self, event: Event, wardrobe: &mut Wardrobe, renderer: &Renderer) -> Result<()> {
+    fn event(&mut self, event: Event) {
         match event {
             Event::Worlds(worlds) => self.login.worlds(worlds),
             Event::Map(News::Me(me)) if self.field.is_none() => self.enter_field(*me),
+            Event::Map(News::World(World::Clock(seconds))) => {
+                self.clock = Some((seconds, Instant::now()));
+                if let Some(field) = &mut self.field {
+                    field.clock = self.clock;
+                }
+            }
             Event::Map(news) => {
                 if let Some(field) = &mut self.field {
                     let actions = field.news(news, &self.tables);
@@ -548,25 +578,18 @@ impl Stage {
             Event::LoggedIn { local } => {
                 self.local = Some(local);
                 // Those of an earlier login may have come late.
-                self.arrived = None;
+                (self.arrived, self.casting) = (None, None);
                 self.early.clear();
                 // From a map it is dark already.
                 if self.field.is_none() {
                     self.login.logged_in();
                 }
             }
-            Event::Characters(characters) => match &mut self.select {
-                // TODO: the window stands still for about a quarter of a second, mostly while it is black; load on
-                // a thread once a screen has to go on meanwhile.
-                Some(select) => {
-                    let slot = select.ui.slot();
-                    select.scene = SelectScreen::load(wardrobe, &characters, slot, renderer)?;
-                    select.ui.refresh(&names(&characters));
-                }
-                None if self.local.is_some() => self.arrived = Some(characters),
-                // Nobody has asked for them.
-                None => {}
-            },
+            // Otherwise nobody has asked for them.
+            Event::Characters(characters) if self.select.is_some() || self.local.is_some() => {
+                (self.arrived, self.casting) = (Some(characters), None);
+            }
+            Event::Characters(_) => {}
             Event::Created(code) => {
                 if let Some(create) = self.select.as_mut().and_then(|s| s.create.as_mut()) {
                     create.ui.result(code, &self.painter.text);
@@ -578,7 +601,7 @@ impl Stage {
                 }
             }
             Event::Failed(failure) => {
-                (self.local, self.arrived) = (None, None);
+                (self.local, self.arrived, self.casting) = (None, None, None);
                 self.early.clear();
                 self.creating = None;
                 let mut fade = self.leave_field();
@@ -587,9 +610,9 @@ impl Stage {
                     fade = Some(select.create.map_or(select.ui.fade, |c| c.ui.fade));
                 }
                 self.login.failed(failure, fade, &self.painter.text);
+                self.prepare_loading();
             }
         }
-        Ok(())
     }
 
     /// The map instead of the characters. The screen is dark.
@@ -608,8 +631,21 @@ impl Stage {
             &self.tables,
             size,
         );
-        field.bar.open(self.login.settings.shortcuts());
+        let slot = self.select.as_ref().map_or(0, |s| s.ui.slot());
+        let settings = &self.login.settings;
+        let set = settings.macros.get(slot).map_or("", String::as_str);
+        let old = settings.old_bar(slot).map(|text| crate::bar::read(&text));
+        let old = old.unwrap_or_default();
+        field.open_macros(settings.macro_folder(), slot, set, old, &self.tables);
+        field.keep_memos(settings.memo_folder());
+        let icons = settings.icons.get(slot).copied().unwrap_or((-1, false));
+        field.wars.icons.open(settings.icon_folder(), slot, icons);
+        field.details.side.closed = settings.no_partner;
+        field.pets.talks.keep_in(settings.talks());
+        field.hud.chat = settings.options.chat;
+        field.bar.restore(settings.bar);
         field.remember(self.login.settings.places.clone());
+        field.clock = self.clock;
         // They wait there until the map is loaded.
         for news in self.early.drain(..) {
             field.news(news, &self.tables);
@@ -623,6 +659,7 @@ impl Stage {
             field.fade = std::mem::take(&mut select.ui.fade);
         }
         (self.select, self.field) = (None, Some(field));
+        (self.arrived, self.casting) = (None, None);
         self.to_load = true;
     }
 
@@ -647,6 +684,8 @@ impl Stage {
             ..
         } = &mut self.painter;
         ui.truncate(self.pictures);
+        // It was one of them, and is made again.
+        self.drawn_pointer = None;
         [text, small, tiny].into_iter().for_each(|t| t.forget());
         self.sound.silence();
         self.sound.play_music(sound::LOGIN_MUSIC);
@@ -657,9 +696,16 @@ impl Stage {
     fn keep_places(&mut self) {
         let Some(field) = &mut self.field else { return };
         self.login.settings.places = field.desktop.keep();
-        if let Err(e) = self.login.settings.save() {
-            eprintln!("Pengaturan tidak tersimpan: {e}");
+        self.login.settings.no_partner = field.details.side.closed;
+        if let Some(set) = self.login.settings.macros.get_mut(field.macros.slot) {
+            field.macros.name().clone_into(set);
         }
+        if let Some(icons) = self.login.settings.icons.get_mut(field.wars.icons.slot) {
+            *icons = field.wars.icons.kept;
+        }
+        self.login.settings.options.chat = field.hud.chat;
+        self.login.settings.bar = field.bar.kept();
+        self.login.settings.save();
     }
 
     fn obey(&mut self, actions: impl IntoIterator<Item = field::Action>) {
@@ -683,6 +729,7 @@ impl Stage {
                     let on = self.login.settings.options.sound();
                     self.sound.obey(&script, on);
                 }
+                field::Action::Voice(voice) => self.sound.speak(voice, false),
                 field::Action::Options => {
                     let desktop = front(&mut self.field, &mut self.select, &mut self.login.desktop);
                     let options = &self.login.settings.options;
@@ -718,14 +765,9 @@ impl Stage {
         Some(&mut select.ui)
     }
 
-    fn enter_create(
-        &mut self,
-        slot: usize,
-        wardrobe: &mut Wardrobe,
-        renderer: &Renderer,
-    ) -> Result<()> {
+    fn enter_create(&mut self, slot: usize) {
         let Some(select) = &mut self.select else {
-            return Ok(());
+            return;
         };
         let size = self.login.desktop.size;
         let (texts, lists) = (self.texts.clone(), self.lists.clone());
@@ -735,22 +777,42 @@ impl Stage {
             ui.desktop.put_behind(window);
         }
         select.create = Some(Create {
-            scene: CreateScreen::open(wardrobe, renderer)?,
+            scene: CreateScreen::new(),
             ui,
             wheel: 0.0,
             drag: None,
+            wanted: None,
         });
+    }
+
+    /// The figures of a new character change once the new ones are loaded.
+    fn dress_create(&mut self, renderer: &Renderer) -> Result<()> {
+        let create = self.select.as_mut().and_then(|s| s.create.as_mut());
+        let (Some(create), Some(loader)) = (create, &self.loader) else {
+            return Ok(());
+        };
+        if let Some(mut shown) = create.ui.changed() {
+            // What was not shown yet still counts.
+            shown.fresh |= create.wanted.take().is_some_and(|(before, _)| before.fresh);
+            let room = create.scene.empty().then_some(create::ROOM);
+            let looks = shown.looks.iter().cloned().map(Some).collect();
+            create.wanted = Some((shown, loader.screen(room, looks)));
+        }
+        if let Some((shown, cast)) = &create.wanted
+            && let Ok(cast) = cast.try_recv()
+        {
+            let (fresh, chosen) = (shown.fresh, create.ui.figure());
+            create.scene.show(cast?, fresh, chosen, renderer);
+            create.wanted = None;
+        }
         Ok(())
     }
 
     /// The next screen, once the last one is dark and what it needs is there.
-    fn enter(&mut self, wardrobe: &mut Wardrobe, renderer: &Renderer) -> Result<()> {
+    fn enter(&mut self, renderer: &Renderer) -> Result<()> {
         if std::mem::take(&mut self.to_load) {
             let figure = self.login.settings.options.loading_model();
-            let size = self.login.desktop.size;
-            let painter = &mut self.painter;
-            self.loading
-                .start(size, figure, wardrobe, painter, renderer);
+            self.loading.start(figure, &mut self.painter, renderer);
             self.is_loading = true;
         }
         if let Some(field) = self.field.as_mut().filter(|_| self.arrived.is_none()) {
@@ -760,24 +822,36 @@ impl Stage {
             if let Err(e) = received {
                 eprintln!("Map tidak bisa dibuka: {e}");
                 self.orders = vec![Order::Leave];
-                return self.event(Event::Failed(Failure::NoMapServer), wardrobe, renderer);
+                self.event(Event::Failed(Failure::NoMapServer));
+                return Ok(());
             }
         }
         if let Some(slot) = self.creating.take() {
-            self.enter_create(slot, wardrobe, renderer)?;
+            self.enter_create(slot);
         }
-        // TODO: the window stands still while a figure is dressed again; keep what was loaded if that is felt.
-        if let Some(Create { scene, ui, .. }) = self.create()
-            && let Some(shown) = ui.changed()
-        {
-            scene.show(wardrobe, &shown.looks, shown.fresh, ui.figure(), renderer);
-        }
-        if self.local.is_none() || self.field.is_none() && self.login.fade.running() {
+        self.dress_create(renderer)?;
+        let first = self.select.is_none();
+        if first && (self.local.is_none() || self.field.is_none() && self.login.fade.running()) {
             return Ok(());
         }
-        let Some(characters) = self.arrived.take() else {
+        let loader = self.field.as_ref().map(Field::loader);
+        let (Some(characters), Some(loader)) = (&self.arrived, loader.or(self.loader.as_ref()))
+        else {
             return Ok(());
         };
+        let casting = self.casting.get_or_insert_with(|| {
+            loader.screen(Some(select::ROOM), SelectScreen::slots(characters))
+        });
+        let Ok(cast) = casting.try_recv() else {
+            return Ok(());
+        };
+        let (cast, characters) = (cast?, self.arrived.take().unwrap_or_default());
+        self.casting = None;
+        if let Some(select) = &mut self.select {
+            select.scene = SelectScreen::new(cast, select.ui.slot(), renderer)?;
+            select.ui.refresh(&names(&characters));
+            return Ok(());
+        }
         let can_delete = self.local.take() == Some(true);
         self.leave_field();
         let mut ui = SelectUi::new(self.texts.clone(), &names(&characters), can_delete);
@@ -788,7 +862,7 @@ impl Stage {
         if let Some(window) = self.login.desktop.take(options_ui::WINDOW) {
             ui.desktop.put_behind(window);
         }
-        let scene = SelectScreen::load(wardrobe, &characters, ui.slot(), renderer)?;
+        let scene = SelectScreen::new(cast, ui.slot(), renderer)?;
         self.select = Some(Select {
             scene,
             ui,
@@ -815,6 +889,7 @@ impl Stage {
 
     fn update(&mut self, dt: f32, held: bool) -> Option<Order> {
         self.update_tip(dt);
+        self.end_paste();
         let order = self.update_screen(dt, held);
         self.follow();
         // Moving a slider is heard at once, and undone without OK.
@@ -825,11 +900,51 @@ impl Stage {
             false => options.get(place),
         };
         let (effects, music) = (volume(SOUND_VOLUME), volume(MUSIC_VOLUME));
-        self.sound.update(dt, effects, options.music(), music);
+        // Without voices they still go on, and can be heard once they are switched on (`0x62f2b0`).
+        let voice = if options.voice() {
+            volume(VOICE_VOLUME)
+        } else {
+            0
+        };
+        self.sound
+            .update(dt, effects, options.music(), music, voice);
         let field = self.field.as_ref().filter(|_| options.sound());
         self.sound
             .hold(field.map_or(&[], |f| f.shows.effects.tones()));
         order
+    }
+
+    fn edit(&mut self, edit: Edit) {
+        let desktop = self.desktop();
+        let text = match edit {
+            Edit::Paste => {
+                self.pasted = desktop.typing().map(|field| (field, clipboard::paste()));
+                return;
+            }
+            Edit::Copy => desktop.input().and_then(|input| input.selected()),
+            Edit::Cut => desktop.input().and_then(|input| input.cut()),
+        };
+        desktop.follow();
+        if let Some(text) = text {
+            clipboard::copy(text);
+        }
+    }
+
+    /// The clipboard has answered. By then something else may be typed in.
+    fn end_paste(&mut self) {
+        let Some((field, text)) = &self.pasted else {
+            return;
+        };
+        let (field, text) = (*field, text.try_recv());
+        if text == Err(TryRecvError::Empty) {
+            return;
+        }
+        self.pasted = None;
+        let lists = self.lists.clone();
+        let desktop = self.desktop();
+        if let (Ok(text), true) = (text, desktop.typing() == Some(field)) {
+            desktop.paste(&text, |text| lists.forbids(text));
+        }
     }
 
     fn update_tip(&mut self, dt: f32) {
@@ -862,6 +977,7 @@ impl Stage {
                 // `0x911850`
                 self.corner.hiding = false;
                 self.field.iter_mut().for_each(Field::show);
+                self.prepare_loading();
             }
             return None;
         }
@@ -935,6 +1051,8 @@ impl Stage {
         let Create {
             scene, ui, wheel, ..
         } = create;
+        // It stays dark until the room is there.
+        let dt = if scene.empty() { 0.0 } else { dt };
         // `0x6621d0`: two radians in a second.
         scene.turn(ui.figure(), ui.turning() * 2.0 * dt);
         if *wheel != 0.0 {
@@ -963,10 +1081,8 @@ impl Stage {
             let outcome = self
                 .options
                 .command(command.1, desktop, &mut settings.options);
-            if outcome != Outcome::Nothing
-                && let Err(e) = settings.save()
-            {
-                eprintln!("Pengaturan tidak tersimpan: {e}");
+            if outcome != Outcome::Nothing {
+                settings.save();
             }
             return (outcome == Outcome::Screen).then_some(Act::Screen);
         }
@@ -1036,6 +1152,7 @@ impl Stage {
             }
             None => {}
         }
+        self.desktop().shift = self.shift;
         let taken = self.desktop().mouse_down();
         self.follow();
         if taken {
@@ -1045,8 +1162,12 @@ impl Stage {
             field.press(self.shift);
             return None;
         }
-        if let Some(Create { scene, ui, .. }) = self.create() {
+        if let Some(Create {
+            scene, ui, wanted, ..
+        }) = self.create()
+        {
             if ui.can_pick()
+                && wanted.is_none()
                 && let Some(race) = scene.pick(x, y, aspect)
                 && race != ui.figure()
             {
@@ -1069,9 +1190,7 @@ impl Stage {
         match button {
             Button::Minimise => Some(Act::Minimise),
             Button::Close => {
-                if let Err(e) = self.login.settings.save() {
-                    eprintln!("Pengaturan tidak tersimpan: {e}");
-                }
+                self.login.settings.save();
                 if let Some(field) = &mut self.field {
                     field.ask_to_leave();
                     return None;
@@ -1096,6 +1215,14 @@ impl Stage {
             }
             return None;
         }
+        if event.state.is_pressed()
+            && let key = event.key_without_modifiers()
+            && let Some(edit) = clipboard::edit(&key, held, self.login.settings.options.edits())
+        {
+            self.edit(edit);
+            return None;
+        }
+        self.desktop().control = held.control_key();
         if let Some(field) = &mut self.field
             && event.state.is_pressed()
             && !event.repeat
@@ -1128,7 +1255,7 @@ impl Stage {
                     {
                         field.pad();
                     }
-                    field.begin_line();
+                    field.begin_line(letters);
                 }
                 self.desktop().typed(event.text.as_deref().unwrap_or(""));
                 None
@@ -1201,7 +1328,31 @@ impl Stage {
         self.tip.draw(painter, (width, height));
         self.corner
             .draw(painter, (width, height), self.login.desktop.cursor);
+        // The system's own is hidden then (`0x8bc840`).
+        let (x, y) = self.login.desktop.cursor;
+        if let Some((id, (w, h))) = self.drawn_pointer
+            && self.login.settings.options.named("SoftWareCursor") == 0
+            && x >= 0
+        {
+            painter
+                .ui
+                .picture(id, [x, y, x + w, y + h], [0, 0, w, h], WHITE);
+        }
         painter.ui.draw(target, scale);
+    }
+
+    /// Keeps the picture of the mouse pointer for when the client draws it itself.
+    fn show_pointer(&mut self, picture: &Texture) {
+        let ui = &mut self.painter.ui;
+        let size = (picture.width as i32, picture.height as i32);
+        let id = match self.drawn_pointer {
+            Some((id, _)) => {
+                ui.replace(id, picture);
+                id
+            }
+            None => ui.add(picture),
+        };
+        self.drawn_pointer = Some((id, size));
     }
 }
 
@@ -1266,6 +1417,9 @@ impl Viewer {
         };
         let options = &stage.login.settings.options;
         screen.renderer.outlines = options.outlines();
+        screen.renderer.mips = options.named("mipmap") == 0;
+        let soft = options.named("SoftWareCursor") == 0;
+        screen.window.set_cursor_visible(!soft);
         screen.renderer.shadows = match options.shadow() {
             0 => Shadows::None,
             1 => Shadows::Round,
@@ -1283,14 +1437,20 @@ impl Viewer {
         let now = Instant::now();
         let dt = now.duration_since(self.last).as_secs_f32().min(0.25);
         for event in self.online.events.try_iter() {
-            stage.event(event, &mut self.wardrobe, &screen.renderer)?;
+            stage.event(event);
         }
-        stage.enter(&mut self.wardrobe, &screen.renderer)?;
+        stage.enter(&screen.renderer)?;
         // Loading does not count: the first frame after it would skip what is about to start.
         self.last = Instant::now();
         let order = stage.update(dt, self.held);
         let (row, kind) = stage.pointer();
-        if let Some(picture) = self.pointer.update(dt, row, kind) {
+        let other = self.pointer.update(dt, row, kind);
+        if let Some(picture) = self.pointer.picture()
+            && (other.is_some() || stage.drawn_pointer.is_none())
+        {
+            stage.show_pointer(picture);
+        }
+        if let Some(picture) = other {
             screen
                 .window
                 .set_cursor(events.create_custom_cursor(picture));
@@ -1356,6 +1516,7 @@ impl ApplicationHandler for Viewer {
         if let Some((_, stage)) = &mut self.screen {
             stage.keep_places();
         }
+        crate::files::settle();
     }
 
     fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
@@ -1458,6 +1619,7 @@ impl ApplicationHandler for Viewer {
                 stage.shift = self.modifiers.shift_key();
                 if let Some(field) = &mut stage.field {
                     field.modifiers(self.modifiers.control_key(), self.modifiers.alt_key());
+                    field.shift(self.modifiers.shift_key());
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -1564,8 +1726,7 @@ pub mod tests {
             addresses: vec![],
         };
         let worlds = vec![world("Lumeris"), world("Emil")];
-        let mut tell =
-            |stage: &mut Stage, event| stage.event(event, &mut wardrobe, &renderer).unwrap();
+        let tell = |stage: &mut Stage, event| stage.event(event);
         tell(&mut stage, Event::Worlds(worlds));
         picture(&mut stage);
         tell(&mut stage, Event::Failed(online::Failure::Refused(-3)));
@@ -1585,7 +1746,7 @@ pub mod tests {
         tell(&mut stage, Event::LoggedIn { local: true });
         tell(&mut stage, Event::Characters(characters.to_vec()));
         wait(&mut stage, 2);
-        stage.enter(&mut wardrobe, &renderer).unwrap();
+        enter(&mut stage, &renderer);
         let slot = |stage: &Stage| stage.select.as_ref().unwrap().ui.slot();
         let black = picture(&mut stage);
         wait(&mut stage, 2);
@@ -1623,9 +1784,7 @@ pub mod tests {
         stage.desktop().typed("1234");
         wait(&mut stage, 1);
         let asking = picture(&mut stage);
-        stage
-            .event(Event::Deleted(-100), &mut wardrobe, &renderer)
-            .unwrap();
+        stage.event(Event::Deleted(-100));
         picture(&mut stage);
         // Wrong key: the message is closed. A new character in the second slot, first the races and then one figure.
         stage.select.as_mut().unwrap().ui.back();
@@ -1634,7 +1793,7 @@ pub mod tests {
         stage.select.as_mut().unwrap().ui.select(1);
         click(&mut stage, 180, 730);
         wait(&mut stage, 1);
-        stage.enter(&mut wardrobe, &renderer).unwrap();
+        enter(&mut stage, &renderer);
         wait(&mut stage, 2);
         let races = picture(&mut stage);
         click(&mut stage, 750, 440);
@@ -1648,14 +1807,14 @@ pub mod tests {
         for _ in 0..2 {
             click(&mut stage, 266, 552);
         }
-        stage.enter(&mut wardrobe, &renderer).unwrap();
+        enter(&mut stage, &renderer);
         (0..5).for_each(|_| {
             stage.wheel(-3.0);
             wait(&mut stage, 1);
         });
         let detail = picture(&mut stage);
         click(&mut stage, 102, 690);
-        stage.enter(&mut wardrobe, &renderer).unwrap();
+        enter(&mut stage, &renderer);
         wait(&mut stage, 1);
         picture(&mut stage);
         click(&mut stage, 200, 725);
@@ -1663,13 +1822,12 @@ pub mod tests {
         stage.desktop().typed("Baru");
         let order = click(&mut stage, 80, 725).or_else(|| stage.update(0.1, false));
         assert!(matches!(order, Some(Order::Send(_))));
-        stage
-            .event(Event::Created(0), &mut wardrobe, &renderer)
-            .unwrap();
+        stage.event(Event::Created(0));
         // It plays at once.
         let order = (0..120).find_map(|_| stage.update(1.0 / 60.0, false));
         assert!(matches!(order, Some(Order::Play(1))));
         assert!(stage.create().is_none() && slot(&stage) == 1);
+        crate::files::settle();
         std::fs::remove_file(own).unwrap();
         // The other shadows, no rims, and smooth edges.
         renderer.set_samples(4);
@@ -1683,7 +1841,7 @@ pub mod tests {
             pictures.extend_from_slice(&round);
             let row = (WIDTH as usize * 8 + WIDTH as usize - 91) * 4;
             let pixel = |x: usize| &round[row + x * 4..row + x * 4 + 3];
-            assert!((0..end).all(|x| pixel(x) == [0x10, 0xFF, 0x10]));
+            assert!((0..end).all(|x| pixel(x) == [0x01, 0xFF, 0x01]));
             // Right of the slot is the wood.
             assert_eq!(pixel(28), [0x52, 0x8A, 0xC9]);
         }
@@ -1729,7 +1887,10 @@ pub mod tests {
             direction: 4,
         };
         let me = Me {
+            seat: None,
             range: 1,
+            daily: true,
+            special: true,
             actor: 1,
             person: 1,
             character: character.clone(),
@@ -1739,7 +1900,14 @@ pub mod tests {
                 pictures: vec![60_156_400, 50_240_500, 50_240_600],
                 ..Default::default()
             },
+            camp: Default::default(),
         };
+        // A map that fails while it loads: the next login has a new picture all the same.
+        stage.enter_field(me.clone());
+        stage.enter(&renderer).unwrap();
+        assert!(stage.is_loading && !stage.loading.asked());
+        stage.event(Event::Failed(Failure::NoMapServer));
+        assert!(stage.loading.asked());
         let mut pictures = Vec::new();
         let mut picture = |stage: &mut Stage| {
             stage.draw(&renderer, &target, 1);
@@ -1751,18 +1919,18 @@ pub mod tests {
         // The server sends all items and the gold before the character.
         let gold = News::Carried(eco_protocol::item::Carried::Gold(1000));
         let early = Event::Map(gold);
-        stage.event(early, &mut wardrobe, &renderer).unwrap();
+        stage.event(early);
         // Gives what the servers are told.
-        let mut run = |stage: &mut Stage, frames: usize| {
+        let run = |stage: &mut Stage, frames: usize| {
             let mut told = Vec::new();
             for _ in 0..frames {
-                stage.enter(&mut wardrobe, &renderer).unwrap();
+                stage.enter(&renderer).unwrap();
                 assert!(stage.update(1.0 / 60.0, false).is_none());
                 told.append(&mut stage.orders);
             }
             told
         };
-        let mut load = |stage: &mut Stage| {
+        let load = |stage: &mut Stage| {
             for _ in 0..5000 {
                 let told = run(stage, 1);
                 if !told.is_empty() {
@@ -1890,13 +2058,26 @@ pub mod tests {
             Event::LoggedIn { local: true },
             Event::Characters(vec![(character, EMIL.to_vec())]),
         ] {
-            stage.event(news, &mut wardrobe, &renderer).unwrap();
+            stage.event(news);
         }
-        stage.enter(&mut wardrobe, &renderer).unwrap();
+        enter(&mut stage, &renderer);
         assert!(stage.field.is_none() && stage.select.is_some() && stage.loader.is_some());
         if let Some(path) = std::env::var_os("ECO_SNAPSHOT") {
             std::fs::write(path, pictures).unwrap();
         }
+    }
+
+    /// Until all figures that are wanted are there.
+    fn enter(stage: &mut Stage, renderer: &Renderer) {
+        for _ in 0..5000 {
+            stage.enter(renderer).unwrap();
+            let dressed = stage.create().is_none_or(|c| c.wanted.is_none());
+            if dressed && stage.arrived.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the figures are not loaded");
     }
 
     pub fn renderer(wardrobe: &mut Wardrobe) -> Renderer {

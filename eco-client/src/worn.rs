@@ -1,9 +1,10 @@
 //! What another player wears.
 //!
-//! From eco.exe: `0x664ca0`, `0x666ee0` and `0x8175b0`.
+//! From eco.exe: `0x664ca0`, `0x666ee0`, `0x667190` and `0x8175b0`.
 
-use crate::bag::Bag;
+use crate::bag::{Bag, PARTS};
 use crate::info::Texts;
+use crate::machine;
 use crate::stock::Shelf;
 use crate::ui::{Desktop, Kind, Sprite, Window};
 use eco_protocol::item::Item;
@@ -17,6 +18,7 @@ pub const LOOK: u16 = 0x27A;
 pub struct Worn {
     pub whom: String,
     bag: Bag,
+    dem: bool,
 }
 
 /// The name of the text that says why there is nothing to see, or other news.
@@ -25,8 +27,7 @@ pub type Heard = Result<Option<&'static str>, Social>;
 impl Worn {
     pub fn hear(&mut self, news: Social, desktop: &mut Desktop, texts: &Texts) -> Heard {
         match news {
-            // TODO: a DEM (1) shows without the six places for its parts, add them with 0x0266.
-            Social::Worn(0 | 1) => self.bag = Bag::default(),
+            Social::Worn(result @ (0 | 1)) => (self.bag, self.dem) = (Bag::default(), result == 1),
             Social::Worn(result) => {
                 desktop.close(LOOK);
                 return Ok(Some(match result {
@@ -38,16 +39,23 @@ impl Worn {
                 let title = texts.get("GAME_CHARAEQUIPINFO_TITLE").replace("%s", &name);
                 self.whom = name;
                 let (width, height) = desktop.size;
+                let w = if self.dem { 259 } else { 198 };
                 desktop.open(Window {
                     id: LOOK,
-                    at: ((width - 198) / 2, (height - 298) / 2),
-                    size: (198, 298),
+                    at: ((width - w) / 2, (height - 298) / 2),
+                    size: (w, 298),
                     title: Some(title),
                     disabled: true,
                     ..Default::default()
                 });
             }
             Social::WornItem(item) => self.bag.items.push(*item),
+            Social::WornPart(mut item) => {
+                // Apart from the clothes, also by number (`0x8219f0`).
+                item.id = item.id.wrapping_add(800_000_000);
+                item.place = item.place.saturating_add(PARTS);
+                self.bag.items.push(*item);
+            }
             Social::WornEnd => {
                 if let Some(window) = desktop.window(LOOK) {
                     window.disabled = false;
@@ -70,17 +78,57 @@ impl Worn {
         shelf
             .stock
             .equipment(&self.bag, window, tables, texts, loader);
-        // The same places, a little to the right and of another colour.
+        // The same places, a little to one side and of another colour.
+        let aside = if self.dem { -10 } else { 25 };
         for control in &mut window.controls {
             if let Kind::Slot(slot) = &mut control.kind {
-                // It can only be looked at.
-                slot.button = true;
-                control.rect[0] += 25;
-                control.rect[2] += 25;
+                control.rect[0] += aside;
+                control.rect[2] += aside;
                 if let Some(Sprite(_, [u, ..])) = &mut slot.frame {
                     *u += 36;
                 }
             }
         }
+        if self.dem {
+            machine::parts(window, &self.bag, machine::OTHERS, 0, shelf);
+        }
+        for control in &mut window.controls {
+            if let Kind::Slot(slot) = &mut control.kind {
+                // It can only be looked at.
+                slot.button = true;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::look::Tables;
+    use crate::stock::as_new;
+    use std::path::Path;
+
+    #[test]
+    fn a_dem_shows_its_parts_apart_from_its_clothes() {
+        let data = Path::new("../../data");
+        let (tables, texts) = (Tables::open(data).unwrap(), Texts::open(data).unwrap());
+        let mut desktop = Desktop::default();
+        let mut worn = Worn::default();
+        let mut hear = |news| assert_eq!(worn.hear(news, &mut desktop, &texts), Ok(None));
+        let thing = |place| {
+            let item = as_new(81_001_800, &tables);
+            Box::new(Item {
+                id: 7,
+                place,
+                ..item
+            })
+        };
+        hear(Social::Worn(1));
+        hear(Social::WornBy("Bea".into()));
+        hear(Social::WornItem(thing(11)));
+        hear(Social::WornPart(thing(11)));
+        assert_eq!(desktop.window(LOOK).unwrap().size.0, 259);
+        assert_eq!(worn.item(7).unwrap().place, 11);
+        assert_eq!(worn.item(800_000_007).unwrap().place, PARTS + 11);
     }
 }

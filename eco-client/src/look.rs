@@ -5,6 +5,10 @@
 //! `0x8fa8f0` (parts), animation names `0x8fedc0` and `0x8ff680`, and their replacements `0x936150` and `0x936780`.
 //! For maps: motions by weapon `0x903425` and `0x8e4350`, NPCs `0x963fc0`, monsters `0x960470`, partners `0x5576b0`.
 
+use crate::demic::Chips;
+use crate::dual_ui::Jobs;
+use crate::item_more::More;
+use crate::journey::Lore;
 use crate::net::invalid;
 use crate::quests::Book;
 use crate::status_ui::Plan;
@@ -39,6 +43,56 @@ const ATTACHED_HAIR: usize = 18;
 /// Extra waist part; a DEM machine body that has it hovers.
 const HOVER: usize = 26;
 
+/// What a machine body that hovers does instead of a motion (`0x8fadf0`).
+const HOVERING: [(u16, u16); 44] = [
+    (111, 900),
+    (113, 935),
+    (121, 902),
+    (122, 903),
+    (135, 933),
+    (137, 936),
+    (142, 934),
+    (331, 901),
+    (332, 904),
+    (333, 907),
+    (341, 916),
+    (344, 918),
+    (346, 921),
+    (348, 919),
+    (350, 920),
+    (354, 910),
+    (361, 940),
+    (362, 941),
+    (363, 941),
+    (364, 942),
+    (367, 909),
+    (369, 937),
+    (370, 939),
+    (383, 938),
+    (389, 925),
+    (419, 922),
+    (426, 923),
+    (427, 924),
+    (452, 917),
+    (484, 926),
+    (485, 929),
+    (486, 930),
+    (487, 931),
+    (488, 932),
+    (489, 905),
+    (490, 906),
+    (491, 908),
+    (492, 911),
+    (493, 912),
+    (494, 913),
+    (495, 914),
+    (496, 915),
+    (497, 927),
+    (498, 928),
+];
+/// The motions of one that has nothing in its right hand.
+const HOVERING_SET: u32 = 98;
+
 /// Names without their race or gender prefix, empty where there is nothing.
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Parts {
@@ -55,7 +109,7 @@ pub struct Parts {
 
 /// A row of the item tables.
 pub struct Item {
-    pict: u32,
+    pub pict: u32,
     kind: String,
     /// Its type as a number: the place in [`ITEM_TYPES`].
     pub class: u8,
@@ -68,10 +122,14 @@ pub struct Item {
     pub range: i32,
     /// Male and female.
     pub genders: [bool; 2],
+    /// Only lent, for some time.
+    pub rented: bool,
     /// A small picture over its own: for real money and rented, for real money, or cannot be exchanged (`0x8cac90`).
     pub mark: Option<u32>,
     /// What it is good for, with its lines.
     pub about: String,
+    /// The points of the player for giving it back, 0 if nothing says how many, nothing if it is not taken.
+    pub recycled: Option<i32>,
     /// Columns 6 to 101 of its row, for [`Item::column`].
     numbers: Box<[i32]>,
     /// Columns 102 to 151: a bit for each job that can wear it.
@@ -80,6 +138,15 @@ pub struct Item {
     pub cash: bool,
     /// Never goes to anyone else (`0x951b10`).
     pub locked: bool,
+    /// The partner or pet that it is.
+    pub pet: u32,
+    /// Motions of whoever has it, on foot and as a machine.
+    pub sets: [u32; 2],
+    /// The motions of whoever possesses its rider, by place, 0 for their own.
+    pub seat_sets: [u32; 4],
+    /// A bit for each army and for each joint job that can wear it.
+    pub armies: u8,
+    pub joint: u8,
 }
 
 /// Columns of the item tables.
@@ -93,6 +160,8 @@ pub const EVENT: usize = 14;
 pub const DYE: usize = 16;
 pub const STACKABLE: usize = 17;
 pub const USABLE: usize = 19;
+/// Of the hair that it dyes.
+pub const COLOR: usize = 20;
 /// The first of the races and requirements, in the order of the tables.
 pub const RACES: usize = 86;
 pub const LEVEL: usize = 92;
@@ -238,6 +307,10 @@ pub struct Tables {
     pub items: HashMap<u32, Item>,
     /// What an item looks like, by its pict id.
     picts: HashMap<u32, Parts>,
+    /// By the same: the effect that goes on while it is worn, and the one for each blow.
+    pub glows: HashMap<u32, [u32; 2]>,
+    /// `stamp.csv`: icon and item, by page and place.
+    pub stamps: HashMap<(u32, u32), [u32; 2]>,
     /// Face number to the rest of its name.
     face_types: HashMap<u32, String>,
     /// Face number to type and iris colour.
@@ -256,6 +329,13 @@ pub struct Tables {
     pub words: Words,
     pub quests: Book,
     pub atlas: Atlas,
+    pub pets: crate::partners::Book,
+    pub lore: Lore,
+    pub more: More,
+    pub making: crate::making::Making,
+    pub dual: Jobs,
+    pub demic: Chips,
+    pub depths: crate::depths::Book,
 }
 
 pub fn cell(row: &[String], i: usize) -> &str {
@@ -265,6 +345,14 @@ pub fn cell(row: &[String], i: usize) -> &str {
 /// 0 if it is not a number, like the client's `atoi`.
 pub fn number(row: &[String], i: usize) -> u32 {
     cell(row, i).parse().unwrap_or(0)
+}
+
+impl Parts {
+    fn hovering(&self, motion: &str) -> Option<&'static str> {
+        let number = motion.parse::<u16>().ok().filter(|_| self.hovers)?;
+        let (_, to) = HOVERING.iter().find(|(from, _)| *from == number)?;
+        Some(self::motion(*to))
+    }
 }
 
 impl Tables {
@@ -283,6 +371,11 @@ impl Tables {
         let ids = |rows: Vec<Vec<String>>| rows.iter().map(|r| number(r, 0)).collect();
         let locked: HashSet<u32> = ids(table("item_setlockflag.csv")?);
         let rented: HashSet<u32> = ids(table("item_rental.csv")?);
+        // `0x954fc0`
+        let points: HashMap<u32, (i32, bool)> = table("item_recycle.csv")?
+            .iter()
+            .map(|r| (number(r, 0), (number(r, 1) as i32, number(r, 2) != 0)))
+            .collect();
         let mut items = HashMap::new();
         for name in ["", "2", "3", "4", "5", "6", "7"] {
             for row in table(&format!("item{name}.csv"))? {
@@ -299,6 +392,7 @@ impl Tables {
                     target: cell(&row, 32).to_owned(),
                     range: number(&row, 34) as i32,
                     genders: [90, 91].map(|i| number(&row, i) != 0),
+                    rented: rented.contains(&number(&row, 0)),
                     mark: match number(&row, 0) {
                         id if number(&row, 177) != 0 && rented.contains(&id) => Some(10_000_008),
                         _ if number(&row, 177) != 0 => Some(10_000_004),
@@ -308,6 +402,11 @@ impl Tables {
                         _ => None,
                     },
                     about: cell(&row, 175).replace("$R", "\n").replace("$r", "\n"),
+                    recycled: match points.get(&number(&row, 0)) {
+                        _ if number(&row, 179) as i32 <= 0 || number(&row, 14) & 1 != 0 => None,
+                        Some(&(points, taken)) => taken.then_some(points),
+                        None => Some(0),
+                    },
                     numbers: (PRICE..102)
                         .map(|i| cell(&row, i).parse().unwrap_or(0))
                         .collect(),
@@ -316,11 +415,21 @@ impl Tables {
                         .sum(),
                     cash: number(&row, 177) != 0,
                     locked: locked.contains(&number(&row, 0)),
+                    pet: number(&row, 168),
+                    sets: [169, 170].map(|i| number(&row, i)),
+                    seat_sets: [171, 172, 173, 174].map(|i| number(&row, i)),
+                    armies: (0..4)
+                        .map(|i| u8::from(number(&row, 152 + i) != 0) << i)
+                        .sum(),
+                    joint: (0..2)
+                        .map(|i| u8::from(number(&row, 160 + i) != 0) << i)
+                        .sum(),
                 };
                 items.insert(number(&row, 0), item);
             }
         }
         let mut picts = HashMap::new();
+        let mut glows = HashMap::new();
         for name in [
             "itempict",
             "partner_itempict",
@@ -331,6 +440,10 @@ impl Tables {
         ] {
             for row in table(&format!("{name}.csv"))? {
                 // The first row with an id counts, unlike for items.
+                let own = [32, 35].map(|i| number(&row, i));
+                if own != [0; 2] && !picts.contains_key(&number(&row, 0)) {
+                    glows.insert(number(&row, 0), own);
+                }
                 picts.entry(number(&row, 0)).or_insert_with(|| Parts {
                     body: [2, 3, 4, 36, 37, 38, 39].map(|i| cell(&row, i).to_owned()),
                     slots: from_fn(|i| cell(&row, 5 + i).to_owned()),
@@ -447,6 +560,11 @@ impl Tables {
             partner_sets,
             items,
             picts,
+            glows,
+            stamps: table("stamp.csv")?
+                .iter()
+                .map(|r| ((number(r, 0), number(r, 1)), [2, 3].map(|i| number(r, i))))
+                .collect(),
             partners: partners.collect(),
             face_types: table("face_type.csv")?
                 .iter()
@@ -463,6 +581,13 @@ impl Tables {
             words: Words::open(data)?,
             quests: Book::open(data)?,
             atlas: Atlas::open(data)?,
+            pets: crate::partners::Book::open(data)?,
+            lore: Lore::open(data)?,
+            more: More::open(&mut table)?,
+            making: crate::making::Making::open(&mut table)?,
+            dual: Jobs::open(&mut table)?,
+            demic: Chips::open(&mut table)?,
+            depths: crate::depths::Book::open(data)?,
         })
     }
 
@@ -507,8 +632,17 @@ impl Tables {
 
     /// The set of a player character with these weapons (`0x903425`).
     pub fn set(&self, look: &Character, outfit: &Outfit) -> u32 {
+        if self.ridden(look, outfit).is_some() {
+            return outfit.mount.set;
+        }
+        let picture = |i: usize| outfit.pictures.get(i).copied().unwrap_or(0);
+        let legs = self.picts.get(&picture(6)).filter(|_| picture(6) > 0);
+        let hovers = look.form == 1 && legs.is_some_and(|p| !p.slots[HOVER].is_empty());
+        if hovers && picture(8) == 0 {
+            return HOVERING_SET;
+        }
         let hand = weapon_hand(outfit);
-        hand.get(usize::from(look.form == 1)).copied().unwrap_or(0)
+        hand.get(usize::from(hovers)).copied().unwrap_or(0)
     }
 
     /// [`Self::hidden`] for some motions.
@@ -759,9 +893,15 @@ impl Tables {
         }
     }
 
+    /// [`body_type`] for the names of clips: that of another race if the character stands and moves like one, but not as a machine.
+    fn manner(&self, look: &Character) -> u32 {
+        let other = self.words.waiting(look.wait).filter(|_| look.form != 1);
+        other.unwrap_or(look.race) * 2 + look.gender
+    }
+
     /// Animations for the body, best first.
     pub fn body_clips(&self, look: &Character, parts: &Parts, motion: &str) -> Vec<String> {
-        let Some((own, name)) = split_clip(look, &parts.body[UPPER], 2) else {
+        let Some((own, name)) = split_clip(self.manner(look), &parts.body[UPPER], 2) else {
             return Vec::new();
         };
         if own.is_empty() {
@@ -774,10 +914,10 @@ impl Tables {
         } else {
             "00"
         };
-        let mut clips = vec![
-            format!("{own}{name}{motion}"),
-            format!("{shared}{name}{motion}"),
-        ];
+        let mut clips = Vec::new();
+        for motion in parts.hovering(motion).into_iter().chain([motion]) {
+            clips.extend([&own, shared].map(|prefix| format!("{prefix}{name}{motion}")));
+        }
         let machine = self.machine_motion(look, parts, motion);
         clips.extend(machine.map(|m| format!("{shared}{name}{m}")));
         let others = self.substitutes(motion);
@@ -793,7 +933,7 @@ impl Tables {
         part: &str,
         motion: &str,
     ) -> Vec<String> {
-        let Some((own, name)) = split_clip(look, part, 3) else {
+        let Some((own, name)) = split_clip(self.manner(look), part, 3) else {
             return Vec::new();
         };
         if own.is_empty() {
@@ -801,10 +941,10 @@ impl Tables {
             return motions.map(|m| format!("{name}{m}")).collect();
         }
         let shared = if look.gender == 1 { "01" } else { "00" };
-        let mut clips = vec![
-            format!("{own}{name}{motion}"),
-            format!("{shared}{name}{motion}"),
-        ];
+        let mut clips = Vec::new();
+        for motion in parts.hovering(motion).into_iter().chain([motion]) {
+            clips.extend([&own, shared].map(|prefix| format!("{prefix}{name}{motion}")));
+        }
         if look.race == 3 {
             clips.push(format!("00{name}{motion}"));
         }
@@ -955,17 +1095,14 @@ pub fn slot_files(look: &Character, name: &str) -> Vec<String> {
 
 /// Prefix and middle of a clip name, `05` and `_00_`. Names that carry their own prefix give an empty one, and keep
 /// `fields` numbers in the middle.
-fn split_clip(look: &Character, name: &str, fields: usize) -> Option<(String, String)> {
+fn split_clip(kind: u32, name: &str, fields: usize) -> Option<(String, String)> {
     let head = |n: usize| {
         let end = name.match_indices('_').nth(n - 1).map(|(i, _)| i + 1);
         end.map_or_else(|| format!("{name}_"), |end| name[..end].to_owned())
     };
     Some(match unprefixed(name)? {
         // Without the prefix there is one number less.
-        true => (
-            format!("{:02}", body_type(look)),
-            format!("_{}", head(fields - 1)),
-        ),
+        true => (format!("{kind:02}"), format!("_{}", head(fields - 1))),
         false => (String::new(), head(fields)),
     })
 }
@@ -1126,6 +1263,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_machine_that_hovers() {
+        let t = tables();
+        let dem = |form| Character { form, ..look(3, 1) };
+        let (id, _) = (t.picts.iter())
+            .find(|(_, p)| !p.slots[HOVER].is_empty() && p.body[UPPER].is_empty())
+            .expect("no legs that hover");
+        let mut outfit = Outfit {
+            pictures: vec![0; 14],
+            hands: [vec![0; 3], vec![7, 9, 1]],
+            ..Default::default()
+        };
+        // Only one that hovers has motions of its own.
+        assert_eq!(t.set(&dem(1), &outfit), 7);
+        outfit.pictures[6] = *id;
+        assert_eq!((t.set(&dem(1), &outfit), t.set(&dem(0), &outfit)), (98, 7));
+        outfit.pictures[8] = 1;
+        assert_eq!(t.set(&dem(1), &outfit), 9);
+        let parts = t.wear(&dem(1), &outfit.pictures);
+        let clips = t.body_clips(&dem(1), &parts, "111");
+        assert!(
+            clips[1].ends_with("_900") && clips[3].ends_with("_111"),
+            "{clips:?}"
+        );
+    }
+
+    #[test]
     fn clip_names() {
         let t = tables();
         let c = look(2, 1);
@@ -1141,5 +1304,13 @@ pub(crate) mod tests {
             ..parts
         };
         assert_eq!(t.body_clips(&c, &own, "111"), ["8180_00_111"]);
+        // Like a Titania. The files of the body stay those of its race.
+        let other = Character {
+            wait: 2,
+            ..c.clone()
+        };
+        let clips = t.body_clips(&other, &t.parts(&c, &DOMINION), "111");
+        assert_eq!(clips, ["03_00_111", "01_00_111"]);
+        assert_eq!(body_files(&other, "00_01")[0], "05_00_01.TXT");
     }
 }

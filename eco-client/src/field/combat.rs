@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::actor;
+use crate::arena::Stands;
 use crate::effect::{CASTING, GENERAL, MOTION};
 use crate::fight::{self, Aim, Blow, Fighter, State as Doing, Swing};
 use crate::look;
@@ -126,9 +127,10 @@ impl Field {
                 let was = self.own.fight.dead();
                 let works = self.flush(actor, words[0] & 0x200 != 0, tables);
                 if let Some((_, someone)) = someone!(self, actor) {
-                    let person = someone.kind == Kind::Player;
+                    let person = someone.personal();
                     let before = someone.fight.words;
                     self.shows.become_so(actor, person, &before, &words);
+                    someone.fight.tints.become_so(&before, &words);
                     someone.become_so(words, tables, &mut self.loader);
                 }
                 if works {
@@ -227,6 +229,7 @@ impl Field {
             let what = fight::SWINGS[what];
             actor.act(what, blow.nth, false, false, tables, &mut self.loader);
             (actor.fight.swing, actor.fight.struck) = (Swing::Raised, false);
+            actor.fight.victim = Some(blow.hit.target);
         }
     }
 
@@ -399,6 +402,8 @@ impl Field {
         let shoots = fight::ranged(kind);
         let before = std::mem::take(&mut self.hunt.order);
         let busy = self.busy();
+        let foe = self.others.get(&target);
+        let enemy = foe.is_some_and(|(_, foe)| self.stands(target, foe) == Stands::Enemy);
         let Some((_, foe)) = self.others.get_mut(&target) else {
             return Vec::new();
         };
@@ -408,8 +413,9 @@ impl Field {
         }
         let hunt = &mut self.hunt;
         hunt.target = Some(target);
-        // Where players fight each other the server says so; that is not ported.
-        if matches!(foe.kind, Kind::Player | Kind::Pet) {
+        // Who fights in nothing leaves players alone, and so does everybody friends.
+        let peace = !enemy || matches!(self.own.camp.modes[0], 0 | 2);
+        if matches!(foe.kind, Kind::Player | Kind::Pet) && peace {
             return Vec::new();
         }
         foe.engage(tables, &mut self.loader);
@@ -421,7 +427,9 @@ impl Field {
         if twice.is_some() {
             hunt.told = false;
         }
-        let may = fight::may_attack(&self.own.fight, hunt, busy) && !self.overloaded();
+        let may = fight::may_attack(&self.own.fight, hunt, busy)
+            && self.own.seat.is_none()
+            && !self.overloaded();
         let (Some(place), Some((walker, _))) = (&mut self.place, self.others.get(&target)) else {
             return Vec::new();
         };
@@ -521,9 +529,10 @@ impl Field {
         }
         self.event.end(&mut self.desktop);
         let mut actions = self.close_deals(tables);
-        // The script may have covered the screen, or hidden the player. Different here: also when it has only begun
+        // The script may have covered the screen, or hidden the player and the pet. Different here: also when it has only begun
         // to, as what would undo that is gone.
         self.hidden = false;
+        self.hide_pet(false);
         if self.state == State::Playing && self.fade.hides() {
             self.fade.show_in(0.3);
         }
@@ -567,7 +576,7 @@ impl Field {
         actions: &mut Vec<Action>,
     ) {
         self.numbers.update(dt);
-        if let Some(line) = self.book.said.take() {
+        if let Some(line) = self.learnt.said.take() {
             self.desktop
                 .open(message_box(&line, text, self.desktop.size));
         }
@@ -601,8 +610,9 @@ impl Field {
                 Order::OnActor(wish, target) => self.on_actor(wish, target, tables),
                 Order::OnCell(wish, cell) if arrived => self.on_cell(wish, cell, tables),
                 Order::Talk(npc) if arrived => self.talk(npc),
-                Order::Take(id) if arrived => self.take(id),
-                Order::OnCell(..) | Order::Talk(_) | Order::Take(_) => Vec::new(),
+                Order::Take(id) if arrived => self.take(id, tables),
+                Order::Golem(id) if arrived => self.visit_golem(id),
+                Order::OnCell(..) | Order::Talk(_) | Order::Take(_) | Order::Golem(_) => Vec::new(),
             });
         }
         if let Some((id, level)) = self.hunt.next.take() {
@@ -675,8 +685,10 @@ impl Field {
                 }
                 _ => Vec::new(),
             };
-            let feet = walker.position(map);
-            let Some(label) = actor.label() else { continue };
+            let feet = actor.feet(walker.position(map));
+            // The own ones stay for whoever possesses.
+            let label = if me { actor.head() } else { actor.label() };
+            let Some(label) = label else { continue };
             let up = if at_feet { 0.0 } else { label };
             let Some(at) = self.project(feet + Vec3::Y * up) else {
                 continue;
@@ -692,6 +704,12 @@ impl Field {
             {
                 let at = ((at.x - 32.0) as i32, (at.y + 12.0) as i32);
                 numbers::cast_bar(painter, at, casting.elapsed / casting.total.max(1.0));
+            }
+            if let Some(share) = self.preparation().filter(|_| me)
+                && let Some(at) = self.project(feet + Vec3::Y * label)
+            {
+                let at = ((at.x - 32.0) as i32, (at.y + 12.0) as i32);
+                numbers::cast_bar(painter, at, share);
             }
         }
         self.draw_area(painter, tables);
@@ -733,6 +751,7 @@ impl Field {
     pub(super) fn bound(&self) -> bool {
         let (fight, hunt) = (&self.own.fight, &self.hunt);
         fight.dead()
+            || self.own.seat.is_some()
             || fight.state != Doing::Free
             || fight.swing != Swing::None
             || hunt.waiting
@@ -759,7 +778,7 @@ impl Field {
     /// Also the own character, which is behind all others.
     pub(super) fn target_under_mouse(&self) -> Option<u32> {
         self.under_mouse().or_else(|| {
-            if !self.is_wanted(&self.own, true) {
+            if !self.is_wanted(self.id, &self.own) {
                 return None;
             }
             let place = self.place.as_ref()?;
@@ -781,22 +800,22 @@ impl Field {
     }
 
     /// Somebody under the mouse, with whom one can do something.
-    pub(super) fn can_be_clicked(&self, actor: &Actor) -> bool {
+    pub(super) fn can_be_clicked(&self, id: u32, actor: &Actor) -> bool {
         if !actor.visible() || actor.fight.aloof {
             return false;
         }
         if self.hunt.choosing.is_some() {
-            return self.is_wanted(actor, false);
+            return self.is_wanted(id, actor);
         }
         match actor.kind {
-            Kind::Npc => !actor.nameless,
+            Kind::Npc | Kind::Furniture => !actor.nameless,
             Kind::Monster { .. } => !actor.fight.dead(),
-            Kind::Player | Kind::Pet => false,
+            Kind::Player | Kind::Pet => self.stands(id, actor) == Stands::Enemy,
         }
     }
 
     /// Whether what the player chooses for can be for somebody.
-    fn is_wanted(&self, actor: &Actor, me: bool) -> bool {
+    fn is_wanted(&self, id: u32, actor: &Actor) -> bool {
         let Some((wish, false)) = self.hunt.choosing else {
             return false;
         };
@@ -805,7 +824,8 @@ impl Field {
             // TODO: the skill in a scroll does not say for whom it is, add that with its range.
             fight::Wish::Item(_) => None,
         };
-        let monster = matches!(actor.kind, Kind::Monster { .. });
-        actor.kind != Kind::Npc && fight::suits(skill, me, monster, &actor.fight)
+        let ours = self.is_ours(id, actor);
+        !matches!(actor.kind, Kind::Npc | Kind::Furniture)
+            && fight::suits(skill, ours, self.stands(id, actor), &actor.fight)
     }
 }

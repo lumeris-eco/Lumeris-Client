@@ -2,6 +2,7 @@
 
 use crate::character::need;
 use crate::look::{cell, number};
+use crate::tryon::{Hair, Motion};
 use eco_assets::archive::Archive;
 use eco_assets::table::{parse_strings, parse_table};
 use eco_protocol::login::Character;
@@ -70,6 +71,10 @@ pub struct Texts {
     maps: HashMap<u32, String>,
     face_types: Vec<Vec<String>>,
     faces: Vec<Vec<String>>,
+    /// By the item, with the gender that each is for: 2 is both.
+    hair: HashMap<u32, Vec<(u32, Hair)>>,
+    /// The motions that an item teaches.
+    motions: HashMap<u32, Vec<Motion>>,
 }
 
 /// Name, race, gender, job, face, hair colour, levels, the other second job and its level, place, quests left.
@@ -84,9 +89,34 @@ impl Texts {
             let name = cell(&row, 1).to_owned();
             maps.entry(number(&row, 0)).or_insert(name);
         }
+        let mut hair: HashMap<_, Vec<_>> = HashMap::new();
+        for row in parse_table(&read("hair_info.csv")?) {
+            let option = cell(&row, 3).parse::<i16>().unwrap_or(-1);
+            let look = Hair {
+                style: number(&row, 2),
+                option: u32::from(option as u16),
+                group: number(&row, 4),
+                names: [5, 6].map(|i| cell(&row, i).to_owned()),
+            };
+            let all = hair.entry(number(&row, 0)).or_default();
+            all.push((number(&row, 1), look));
+        }
+        let mut rows = parse_table(&read("motion.csv")?);
+        // One tab of the emotion window after the other (`0x7a0950`).
+        rows.sort_by_key(|r| number(r, 7));
+        let mut motions: HashMap<_, Vec<_>> = HashMap::new();
+        for row in &rows {
+            motions.entry(number(row, 0)).or_default().push(Motion {
+                number: number(row, 2) as u16,
+                name: cell(row, 3).to_owned(),
+                repeats: number(row, 4) != 0,
+            });
+        }
         Ok(Self {
             strings: parse_strings(&read("strtable.csv")?),
             maps,
+            hair,
+            motions,
             face_types: parse_table(&read("face_type.csv")?),
             faces: parse_table(&read("face_info.csv")?),
         })
@@ -153,6 +183,27 @@ impl Texts {
         job.map_or_else(String::new, |(_, name)| {
             self.get(&format!("GAME_JOB_{name}")).to_owned()
         })
+    }
+
+    /// The faces that an item can give: number, kind and colour of the eyes.
+    pub fn faces_of(&self, item: u32) -> Vec<[u32; 3]> {
+        let rows = self.faces.iter().filter(|r| number(r, 0) == item);
+        rows.map(|r| [1, 2, 3].map(|i| number(r, i))).collect()
+    }
+
+    /// Nothing for an item that teaches none.
+    pub fn motions_of(&self, item: u32) -> &[Motion] {
+        self.motions.get(&item).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn has_hair(&self, item: u32) -> bool {
+        self.hair.contains_key(&item)
+    }
+
+    pub fn hair_of(&self, item: u32, gender: u32) -> impl Iterator<Item = &Hair> {
+        let all = self.hair.get(&item).into_iter().flatten();
+        let fits = move |of: u32| of == gender || of == 2;
+        all.filter(move |h| fits(h.0)).map(|h| &h.1)
     }
 
     /// `0x65fe70`.

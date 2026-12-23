@@ -5,24 +5,40 @@
 //! `0x6ef860`, `0x6ee820`, `0x6efee0` and `0x6ec330`, whispering `0x8136a0` and `0x813890`, emotions `0x6ba180`, `0x961e40` and `0x71fe60`.
 
 use crate::actor::Loader;
+use crate::bonds::Question;
+use crate::field::Row;
 use crate::fight::FEIGNS;
+use crate::icons::{Priorities, arrange};
 use crate::info::Texts;
+use crate::macros::Pick;
 use crate::menu;
 use crate::signs;
-use crate::social::{Asked, Circle, Person};
+use crate::social::{Asked, Change, Circle, Person};
 use crate::stock::cross;
 use crate::text::{BROWN, Text};
 use crate::ui::{
-    Art, CANCEL, CLOSE, Command, Control, Desktop, Font, Input, Kind, OK, Painter, Sheet, Slot,
-    Sprite, Window, question,
+    Art, CANCEL, CLOSE, Command, Control, Desktop, Font, Input, Kind, OK, Painter, SIZE, Sheet,
+    Slot, Sprite, Window, caption, outline, question,
 };
-use crate::words::{Gesture, SIT, Words};
+use crate::waits::{self, Waits};
+use crate::words::{Gesture, SIT, TOGETHER, Words};
 use eco_assets::tex::Texture;
+use eco_protocol::bond::block;
+use eco_protocol::dem::change_form;
 use eco_protocol::social::{self, Request};
+use eco_protocol::stall::visit;
 use eco_render::ui::{Rect, TextureId};
 use std::collections::{HashMap, VecDeque};
 
-const POPUP: u16 = 0x2700;
+pub const POPUP: u16 = 0x2700;
+/// The menu of the own character as a [`Choice::Journey`]. Its rows have the numbers of the original (`0x91d590`).
+pub const OWN_MENU: u16 = 0x543;
+pub const POST_ADVERT: u32 = 0xA6;
+pub const SHOW_ADVERTS: u32 = 0xA7;
+pub const NOTE: u32 = 0xBD;
+pub const FACTIONS: u32 = 0xBE;
+pub const RECYCLING: u32 = 0xAF;
+pub const AUTORUN: u32 = 0xBF;
 const ENTRY: u16 = 0xA5;
 const ASK: u16 = 0x2710;
 const ASKS: u16 = 0x2720;
@@ -33,10 +49,18 @@ const WHISPERS: u16 = 0x2754;
 const COMMUNITY: u16 = 900;
 pub const EMOTIONS: u16 = 0x726;
 
+/// Of the emotion window at first: the small one, and the large one (`0x6ba180`).
+const EMOTION_SIZES: [(i32, i32); 2] = [(405, 240), (424, 240)];
+/// Where nobody sees the tabs of the small one.
+const TABS_AWAY: i32 = -10_000;
 const EDIT: u16 = 0x10;
 const TO: u16 = 0x11;
 const SCROLL: u16 = 0x12;
 const REGISTER: u16 = 0x13;
+/// Those one whispered with before.
+const RECENT: u16 = 0x17;
+/// Opens the mail, from the title (`0x6eb900`).
+const POST: u16 = 9;
 const COMMENT: u16 = 0x15;
 const SWAP: u16 = 0x16;
 const TAB: u16 = 0x20;
@@ -47,7 +71,6 @@ const STATES: u16 = 0x200;
 const WHITE: u32 = 0xFFFF_FFFF;
 const RED: u32 = 0xFFFF_0033;
 const GREEN: u32 = 0xFF00_AA00;
-const HALF: u32 = 0x80FF_FFFF;
 /// Whoever is asked has this long.
 const ASK_SECONDS: f32 = 30.0;
 const TITLE: &str = "GAME_CONFIRM";
@@ -111,12 +134,29 @@ pub enum Choice {
     Sign,
     NoSign,
     Emotions,
+    /// The same as this row of the menu at the bottom.
+    Row(u16),
     Whisper(String),
+    /// This name for that whisper window.
+    Recent(u16, String),
     EndFriendship(u32, String),
     KickParty(u32),
     KickRing(u32, String),
     LeaveRing,
     State(u8),
+    Possess(Row),
+    /// Something to send.
+    Tell(Vec<u8>),
+    /// A question, and what is sent then.
+    EndBond(String, Vec<Vec<u8>>),
+    Block(String),
+    OwnShop,
+    Golem(u32),
+    /// Of a menu of missions, navigation and the like: which one, and the row.
+    Journey(u16, u32),
+    Macro(Pick),
+    /// Sends this packet.
+    Ask(Vec<u8>),
 }
 
 pub enum Deed {
@@ -124,10 +164,19 @@ pub enum Deed {
     /// To the login server.
     Login(Vec<u8>),
     Line(String),
+    Circle(Change),
     /// The menu of this actor.
     Menu(u32),
+    /// A row of the menu at the bottom.
+    Row(u16),
     /// As if it was typed.
     Run(String),
+    Possess(Row),
+    OwnShop,
+    Golem(u32),
+    /// See [`Choice::Journey`].
+    Journey(u16, u32),
+    Macro(Pick),
 }
 
 struct Ask {
@@ -137,6 +186,8 @@ struct Ask {
     left: f32,
     login: bool,
     yes: Vec<u8>,
+    /// More of that.
+    also: Vec<Vec<u8>>,
     no: Option<Vec<u8>>,
     /// If nobody answers.
     late: Option<Vec<u8>>,
@@ -153,9 +204,12 @@ enum Entry {
 struct Talk {
     id: u16,
     name: String,
+    /// The name cannot be changed any more.
+    locked: bool,
     lines: Vec<(u32, String)>,
-    /// What was said, the newest first, and which of it was brought back.
+    /// What was said, the newest first, and how much of it was brought back.
     said: VecDeque<String>,
+    back: usize,
 }
 
 /// HP of someone. For one of the party by the number of the character, else by that of the actor.
@@ -176,7 +230,15 @@ pub struct SocialUi {
     asks: Vec<Ask>,
     entry: Option<Entry>,
     talks: Vec<Talk>,
+    /// Where the last of these windows was closed.
+    talk_at: Option<(i32, i32)>,
+    /// Names, the newest first.
+    recent: VecDeque<String>,
     panels: Vec<(u16, Of)>,
+    /// Of the icons of states.
+    pub priorities: Priorities,
+    /// The actor with whom shows how long the last meal of the own partner works, whether it does, and the words.
+    pub recovers: Option<(u32, bool, [String; 2])>,
     /// Members whose panel was closed by hand, until the server tells of the party again.
     closed: Vec<u32>,
     /// Where the panel of a member was.
@@ -189,9 +251,10 @@ pub struct SocialUi {
     writing: bool,
     looked: Option<f32>,
     /// Seconds, for icons that take turns.
-    clock: f32,
+    pub clock: f32,
     emblems: HashMap<String, Emblem>,
     fresh: Vec<(String, Texture)>,
+    pub waits: Waits,
 }
 
 pub fn owns(window: u16) -> bool {
@@ -200,7 +263,7 @@ pub fn owns(window: u16) -> bool {
 
 /// Everything around that these windows need.
 pub struct Around<'a> {
-    pub circle: &'a mut Circle,
+    pub circle: &'a Circle,
     pub desktop: &'a mut Desktop,
     pub texts: &'a Texts,
     pub text: &'a Text,
@@ -244,30 +307,6 @@ fn weight(text: &str) -> usize {
     text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
 }
 
-fn outline(art: &mut Vec<Art>, [l, t, r, b]: Rect, color: u32) {
-    for side in [
-        [l, t, r, t + 1],
-        [l, b - 1, r, b],
-        [l, t, l + 1, b],
-        [r - 1, t, r, b],
-    ] {
-        art.push(Art::Fill(side, color));
-    }
-}
-
-/// TODO: with the program that every Mac or Windows has for it, use the window's own clipboard once it is needed for more.
-fn copy(text: &str) {
-    use std::io::Write;
-    let program = if cfg!(windows) { "clip" } else { "pbcopy" };
-    let started = std::process::Command::new(program)
-        .stdin(std::process::Stdio::piped())
-        .spawn();
-    if let Ok(mut child) = started {
-        let _ = child.stdin.take().map(|mut i| i.write_all(text.as_bytes()));
-        let _ = child.wait();
-    }
-}
-
 impl SocialUi {
     /// Shows rows to choose from where the mouse is.
     pub fn open_menu(
@@ -290,7 +329,6 @@ impl SocialUi {
             at: (x.min(w - width).max(0), y.min(h - height).max(0)),
             size: (width, height),
             no_tabs: true,
-            locked: true,
             ..Default::default()
         };
         self.popup.clear();
@@ -313,7 +351,7 @@ impl SocialUi {
         desktop.open(window);
     }
 
-    fn rows(texts: &Texts, rows: Vec<(&str, Choice)>) -> Vec<(String, u32, Choice)> {
+    pub fn rows(texts: &Texts, rows: Vec<(&str, Choice)>) -> Vec<(String, u32, Choice)> {
         let row = |(key, choice)| (texts.get(key).to_owned(), BROWN, choice);
         rows.into_iter().map(row).collect()
     }
@@ -322,47 +360,116 @@ impl SocialUi {
     pub fn menu_of(
         &mut self,
         (actor, person, name): (u32, u32, String),
-        (party, ring): (bool, bool),
+        (party, ring, shop): (bool, bool, bool),
         around: &mut Around,
     ) {
         let circle = &around.circle;
-        // TODO: without its shop, possession, master and pupil, and the block list, add each with its windows (`0x9179a0`).
-        let mut rows = vec![
-            ("GAME_RMENU_DISPDATA", Choice::Panel(actor)),
+        let mut rows = Vec::new();
+        if shop {
+            rows.push(("GAME_RMENU_STALL", Choice::Tell(visit(actor))));
+        }
+        rows.push(("GAME_RMENU_DISPDATA", Choice::Panel(actor)));
+        let guests = &circle.stance;
+        let possess = guests.rows.iter();
+        rows.extend(possess.map(|&(key, row)| (key, Choice::Possess(row))));
+        if guests.host {
+            let rows = Self::rows(around.texts, rows);
+            return self.open_menu(rows, around.desktop, around.text);
+        }
+        rows.extend([
             ("GAME_RMENU_TRADE", Choice::Trade(actor)),
             ("GAME_RMENU_FRIEND", Choice::Friend(person)),
-        ];
+        ]);
         if !party && circle.may_invite() {
             rows.push(("GAME_RMENU_INVITE_PARTY", Choice::Party(person)));
         }
         if circle.may_invite_to_ring() {
             rows.push(("GAME_RMENU_INVITE_RING", Choice::Ring(person, ring)));
         }
+        rows.extend(circle.bonds.row(circle.me, person, around.texts));
         rows.extend([
-            ("GAME_RMENU_COPY_NAME", Choice::Copy(name)),
+            ("GAME_RMENU_COPY_NAME", Choice::Copy(name.clone())),
             ("GAME_RMENU_GREET", Choice::Greet(actor)),
-            ("GAME_RMENU_EQUIPDATA", Choice::Worn(person)),
         ]);
+        if circle.bonds.may_block(&name) {
+            rows.push(("GAME_RMENU_BLOCKLIST", Choice::Block(name)));
+        }
+        rows.push(("GAME_RMENU_EQUIPDATA", Choice::Worn(person)));
         let rows = Self::rows(around.texts, rows);
         self.open_menu(rows, around.desktop, around.text);
     }
 
-    /// The menu of the own character.
-    pub fn own_menu(&mut self, has_sign: bool, around: &mut Around) {
-        let mut rows = Vec::new();
+    /// The row of a golem (`0x916a30`).
+    pub fn golem_menu(&mut self, golem: u32, row: &str, around: &mut Around) {
+        let rows = Self::rows(around.texts, vec![(row, Choice::Golem(golem))]);
+        self.open_menu(rows, around.desktop, around.text);
+    }
+
+    /// By the button in the equipment window (`0x6beae0`).
+    pub fn sign_menu(&mut self, has_sign: bool, around: &mut Around) {
+        if !has_sign {
+            return self.enter(Entry::Sign, around);
+        }
+        let rows = [("0", Choice::Sign), ("1", Choice::NoSign)].map(|(n, choice)| {
+            let line = around.texts.get(&format!("GAME_EQUIP_SIGN_MENU_{n}"));
+            (line.to_owned(), BROWN, choice)
+        });
+        self.open_menu(rows.into(), around.desktop, around.text);
+    }
+
+    /// The menu of the own character (`0x916fe0`). `sells`: it can have a shop. `walks`: the map has a way to others.
+    /// `rides`: its own number, if it rides a partner. `form`: the one that a DEM can turn into.
+    /// TODO: without chat rooms and the daily stamps (`0x817d40`), add each with its windows.
+    pub fn own_menu(
+        &mut self,
+        (has_sign, sells, walks): (bool, bool, bool),
+        rides: Option<u32>,
+        form: Option<u8>,
+        around: &mut Around,
+    ) {
+        let guests = &around.circle.stance;
+        let inside = guests.inside;
+        let possess = guests.rows.iter();
+        let form = form.map(|f| ("GAME_RMENU_FORMCHANGE", Choice::Tell(change_form(f))));
+        let mut rows: Vec<_> = form.into_iter().collect();
+        rows.extend(possess.map(|&(key, row)| (key, Choice::Possess(row))));
         if around.circle.leads() {
             rows.push(("GAME_RMENU_PARTY_LLEAVE", Choice::EndParty));
             rows.push(("GAME_RMENU_PARTY_CHGNAME", Choice::NameParty));
         } else if around.circle.party.is_some() {
             rows.push(("GAME_RMENU_PARTY_LEAVE", Choice::LeaveParty));
         }
-        rows.push(("GAME_SIT", Choice::Sit));
+        let circle = &around.circle;
+        rows.extend(circle.bonds.row(circle.me, circle.me, around.texts));
+        if !inside {
+            rows.push(("GAME_SIT", Choice::Sit));
+        }
         rows.push(("GAME_RMENU_OPTION", Choice::Allowed));
-        rows.push(match has_sign {
-            true => ("GAME_RMENU_SIGNBOARD_CLOSE", Choice::NoSign),
-            false => ("GAME_RMENU_SIGNBOARD", Choice::Sign),
-        });
-        rows.push(("GAME_RMENU_EMOTION", Choice::Emotions));
+        if !inside {
+            rows.push(match has_sign {
+                true => ("GAME_RMENU_SIGNBOARD_CLOSE", Choice::NoSign),
+                false => ("GAME_RMENU_SIGNBOARD", Choice::Sign),
+            });
+        }
+        if sells {
+            rows.push(("GAME_RMENU_SETSTALL", Choice::OwnShop));
+        }
+        let more = |row| Choice::Journey(OWN_MENU, row);
+        rows.extend([
+            ("GAME_RMENU_EMOTION", Choice::Emotions),
+            ("GAME_RMENU_RECRUIT_SETUP", more(POST_ADVERT)),
+            ("GAME_RMENU_RECRUIT_COMMENT", more(SHOW_ADVERTS)),
+            ("GAME_RMENU_RECYCLE", more(RECYCLING)),
+            ("GAME_RMENU_MONSTERGUIDE", more(NOTE)),
+            ("GAME_RMENU_MILITARYGAGE", more(FACTIONS)),
+        ]);
+        if walks {
+            rows.push(("GAME_RMENU_AUTORUN", more(AUTORUN)));
+        }
+        if let Some(own) = rides {
+            rows.push(("GAME_RMENU_DISPDATA", Choice::Panel(own)));
+            rows.push(("GAME_RMENU_MYPARTNER_STATUS", Choice::Row(0x25)));
+        }
         let rows = Self::rows(around.texts, rows);
         self.open_menu(rows, around.desktop, around.text);
     }
@@ -434,10 +541,34 @@ impl SocialUi {
             login: *what == Request::Friend,
             // The client sends its refusal after this as well, which only works as long as the server ignores that; not here.
             yes: social::reply(*what, *person, true),
+            also: Vec::new(),
             late: matches!(what, Request::Party | Request::Ring).then(|| no.clone()),
             no: Some(no),
         };
         self.ask(ask, texts.get(title), &message, desktop, text);
+    }
+
+    /// Somebody who saw an advertisement wants to join (`0x7b7d50`).
+    pub fn wants_in(&mut self, person: u32, name: &str, around: &mut Around) {
+        let answer = |yes| eco_protocol::journey::let_join(yes, person, name);
+        let (Some(id), yes, no) = (self.free(), answer(true), Some(answer(false))) else {
+            return;
+        };
+        let ask = Ask {
+            id,
+            what: None,
+            person,
+            left: ASK_SECONDS,
+            login: false,
+            yes,
+            also: Vec::new(),
+            late: no.clone(),
+            no,
+        };
+        let texts = around.texts;
+        let message = texts.get("GAME_PARTY_REQ").replace("%s", name);
+        let title = texts.get("GAME_PARTY_REQ_TITLE");
+        self.ask(ask, title, &message, around.desktop, around.text);
     }
 
     pub fn not_asked(&mut self, person: u32, desktop: &mut Desktop) {
@@ -466,11 +597,34 @@ impl SocialUi {
             left,
             login,
             yes,
+            also: Vec::new(),
             no: None,
             late: None,
         };
         let title = around.texts.get(title);
         self.ask(ask, title, message, around.desktop, around.text);
+    }
+
+    /// Somebody wants to be the master or the pupil (`0x68dc80`).
+    pub fn asked_for_bond(&mut self, asked: Question, around: &mut Around) {
+        if let Some(ask) = self.asks.iter().find(|a| a.yes == asked.yes) {
+            return around.desktop.show(ask.id);
+        }
+        if self.free().is_none() {
+            return;
+        }
+        let Question { text, yes, no } = asked;
+        self.confirm(
+            "GAME_BOND_REQ_TITLE",
+            &text,
+            yes,
+            ASK_SECONDS,
+            false,
+            around,
+        );
+        if let Some(ask) = self.asks.last_mut() {
+            (ask.no, ask.late) = (Some(no.clone()), Some(no));
+        }
     }
 
     /// A small window with a line to write in.
@@ -512,6 +666,9 @@ impl SocialUi {
                 _ => ((w - width) / 2, (h - height) / 2),
             },
             size: (width, height),
+            // `0x6cb600` and `0x6e6db0`, but not `0x68f130`.
+            plain: !matches!(entry, Entry::Sign),
+            fine: matches!(entry, Entry::Find(_)),
             title: Some(around.texts.get(title).to_owned()),
             controls: vec![
                 input(EDIT, line, max, around.text),
@@ -571,21 +728,25 @@ impl SocialUi {
         let text = |key: &str| Deed::Line(texts.get(key).to_owned());
         vec![match choice {
             Choice::Whom(actor) => Deed::Menu(actor),
+            Choice::Row(row) => Deed::Row(row),
+            Choice::Journey(menu, row) => Deed::Journey(menu, row),
             Choice::Panel(actor) => {
                 self.show_panel(Of::Actor(actor), around.desktop);
                 return Vec::new();
             }
+            // `0x9139b0`
+            Choice::Trade(_) if around.circle.stance.inside => return Vec::new(),
             Choice::Trade(_) if around.circle.trading => text("GAME_SMSG_TRADE_REQERR1"),
             Choice::Trade(actor) => {
-                around.circle.trading = true;
-                Deed::Send(social::ask(Request::Trade, actor))
+                let ask = Deed::Send(social::ask(Request::Trade, actor));
+                return vec![Deed::Circle(Change::Trading(true)), ask];
             }
             Choice::Friend(person) => invite(Request::Friend, person),
             Choice::Party(person) => invite(Request::Party, person),
             Choice::Ring(_, true) => text("GAME_RING_ERR_4"),
             Choice::Ring(person, _) => invite(Request::Ring, person),
             Choice::Copy(name) => {
-                copy(&name);
+                crate::clipboard::copy(name);
                 return Vec::new();
             }
             Choice::Greet(actor) => Deed::Send(social::greet(actor)),
@@ -616,20 +777,27 @@ impl SocialUi {
                 return Vec::new();
             }
             Choice::Allow(bit) => {
-                around.circle.allows ^= bit;
-                Deed::Send(social::allow(around.circle.allows))
+                let bits = around.circle.allows ^ bit;
+                let packet = Deed::Send(social::allow(bits));
+                return vec![Deed::Circle(Change::Allows(bits)), packet];
             }
             Choice::Sign => {
                 self.enter(Entry::Sign, around);
                 return Vec::new();
             }
             Choice::NoSign => return social::put_sign("").map(Deed::Send).into_iter().collect(),
+            Choice::Macro(pick) => return vec![Deed::Macro(pick)],
+            Choice::Ask(packet) => return vec![Deed::Send(packet)],
             Choice::Emotions => {
                 self.toggle_emotions(around.desktop, texts);
                 return Vec::new();
             }
             Choice::Whisper(name) => {
                 self.talk(&name, around.desktop, texts, around.text);
+                return Vec::new();
+            }
+            Choice::Recent(id, name) => {
+                self.pick(id, &name, around.desktop);
                 return Vec::new();
             }
             Choice::EndFriendship(person, name) => {
@@ -657,7 +825,32 @@ impl SocialUi {
                 self.confirm(TITLE, question, packet, f32::INFINITY, false, around);
                 return Vec::new();
             }
+            Choice::Possess(row) => Deed::Possess(row),
             Choice::State(state) => Deed::Login(social::my_state(state)),
+            Choice::Tell(packet) => Deed::Send(packet),
+            Choice::EndBond(question, mut packets) => {
+                if !packets.is_empty() && self.free().is_some() {
+                    let first = packets.remove(0);
+                    self.confirm(TITLE, &question, first, ASK_SECONDS, false, around);
+                    if let Some(ask) = self.asks.last_mut() {
+                        ask.also = packets;
+                    }
+                }
+                return Vec::new();
+            }
+            Choice::Block(name) => {
+                // `0x68db80`. A name that is too long is never sent.
+                let question = texts
+                    .get("GAME_BLOCK_LIST_REGISTER_SET_STR")
+                    .replace("%s", &name);
+                let Some(packet) = block(&name) else {
+                    return Vec::new();
+                };
+                self.confirm("", &question, packet, f32::INFINITY, false, around);
+                Deed::Circle(Change::Blocks(name))
+            }
+            Choice::OwnShop => Deed::OwnShop,
+            Choice::Golem(golem) => Deed::Golem(golem),
         }]
     }
 
@@ -688,12 +881,13 @@ impl SocialUi {
                     return Vec::new();
                 };
                 let ask = self.asks.remove(at);
-                if ask.what == Some(Request::Trade) && control != OK {
-                    around.circle.trading = false;
-                }
-                let packet = if control == OK { Some(ask.yes) } else { ask.no };
+                let over = ask.what == Some(Request::Trade) && control != OK;
+                let over = over.then_some(Deed::Circle(Change::Trading(false)));
                 let deed = if ask.login { Deed::Login } else { Deed::Send };
-                packet.map(deed).into_iter().collect()
+                if control != OK {
+                    return over.into_iter().chain(ask.no.map(deed)).collect();
+                }
+                [ask.yes].into_iter().chain(ask.also).map(deed).collect()
             }
             PANEL..PANELS => {
                 if let Some(at) = self.panels.iter().position(|p| p.0 == window) {
@@ -712,13 +906,21 @@ impl SocialUi {
                     around.desktop.close(EMOTIONS);
                     return Vec::new();
                 }
-                let tab = selected(around.desktop, EMOTIONS);
+                if control == SIZE {
+                    resize_emotions(around.desktop);
+                    return Vec::new();
+                }
+                let tab = emotion_tab(around.desktop);
                 let cell = control.checked_sub(ROW).map(usize::from);
-                let Some(gesture) = cell.and_then(|cell| cells(words, tab).nth(cell)) else {
+                let Some(gesture) =
+                    cell.and_then(|cell| cells(words, tab, &self.waits).get(cell).copied())
+                else {
                     return Vec::new();
                 };
                 if gesture.learnt {
-                    let key = if tab.is_multiple_of(2) {
+                    // Numbers of motions and of emotions are not the same.
+                    let emotion = words.emotions.iter().any(|g| g.id == gesture.id);
+                    let key = if emotion {
                         "GAME_EMOCMD_ERR"
                     } else {
                         "GAME_ACTCMD_ERR"
@@ -753,7 +955,9 @@ impl SocialUi {
                 return true;
             }
             desktop.close(ask.id);
-            circle.trading &= ask.what != Some(Request::Trade);
+            if ask.what == Some(Request::Trade) {
+                deeds.push(Deed::Circle(Change::Trading(false)));
+            }
             deeds.extend(ask.late.take().map(Deed::Send));
             false
         });
@@ -761,12 +965,12 @@ impl SocialUi {
         let writes = |w: &mut Window| w.controls.get(w.focus).is_some_and(|c| c.id == COMMENT);
         let here = desktop.active() == Some(COMMUNITY);
         if self.writing && !(here && desktop.window(COMMUNITY).is_some_and(writes)) {
-            deeds.extend(self.commented(circle, desktop));
+            deeds.extend(self.commented(circle, desktop).into_iter().flatten());
         }
         deeds
     }
 
-    fn commented(&mut self, circle: &mut Circle, desktop: &mut Desktop) -> Option<Deed> {
+    fn commented(&mut self, circle: &Circle, desktop: &mut Desktop) -> Option<[Deed; 2]> {
         if !std::mem::take(&mut self.writing) {
             return None;
         }
@@ -775,8 +979,7 @@ impl SocialUi {
             return None;
         }
         let packet = social::my_comment(&line)?;
-        circle.my_comment = line;
-        Some(Deed::Login(packet))
+        Some([Deed::Circle(Change::Comment(line)), Deed::Login(packet)])
     }
 
     // HP of the party.
@@ -804,6 +1007,7 @@ impl SocialUi {
             id,
             at: at.unwrap_or((20, 160)),
             size: (144, 48),
+            plain: true,
             // `0x66a0e0`: wide enough for all icons.
             limits: Some([144, 144 + 696, 48, 48]),
             title: Some(String::new()),
@@ -892,7 +1096,8 @@ impl SocialUi {
             }
             // Those that find no room take turns (`0x66b110`, `0x66a060`).
             let room = ((window.size.0 - 146) / 24 + 1) as usize;
-            let states: Vec<_> = signs::seen(&words).take(30).collect();
+            let mut states = arrange(&words, &self.priorities, &[]);
+            states.truncate(30);
             let turn = (self.clock / if room > 1 { 2.0 } else { 1.0 }) as usize;
             let turn = turn % states.len().div_ceil(room).max(1);
             for (i, state) in states.into_iter().skip(turn * room).take(room).enumerate() {
@@ -900,6 +1105,17 @@ impl SocialUi {
                 let (pictures, control) = signs::icon(state, STATES + i as u16, at, texts);
                 art.extend(pictures);
                 window.controls.push(control);
+            }
+            window.size.1 = 48;
+            if let Some((actor, works, words)) = &self.recovers
+                && *of == Of::Actor(*actor)
+            {
+                window.size.1 = 66;
+                let color = if *works { BROWN } else { 0xFF50_5050 };
+                for (x, word) in [2, 56].into_iter().zip(words) {
+                    let at = (x + 4, 50);
+                    art.push(Art::Text(Font::Small, at, word.clone(), color, false));
+                }
             }
             let line = small.cut(&name, 114).to_owned();
             window.art = art;
@@ -931,6 +1147,8 @@ impl SocialUi {
             at: (242, 64),
             size: (586, 310),
             title: Some(texts.get("GAME_FRIEND_TITLE").to_owned()),
+            icon: true,
+            badge: Some((40, 40)),
             limits: Some([586, 586, 150, 450]),
             controls: tabs.collect(),
             ..Default::default()
@@ -951,13 +1169,13 @@ impl SocialUi {
             CLOSE => {
                 let deed = self.commented(around.circle, around.desktop);
                 around.desktop.close(COMMUNITY);
-                return deed.into_iter().collect();
+                return deed.into_iter().flatten().collect();
             }
             // Enter in the comment.
             OK => {
                 let deed = self.commented(around.circle, around.desktop);
                 around.desktop.leave();
-                return deed.into_iter().collect();
+                return deed.into_iter().flatten().collect();
             }
             REGISTER => {
                 let entry = match selected(around.desktop, COMMUNITY) {
@@ -968,10 +1186,11 @@ impl SocialUi {
                 // Whether one may is only for the server to say (`0x6e95b0`).
                 self.enter(Entry::Find(entry), around);
             }
+            POST => return vec![Deed::Row(menu::MAIL)],
             SWAP => {
                 let deed = self.commented(around.circle, around.desktop);
                 self.comments = !self.comments;
-                return deed.into_iter().collect();
+                return deed.into_iter().flatten().collect();
             }
             _ => {}
         }
@@ -1055,7 +1274,7 @@ impl SocialUi {
         texts: &Texts,
         painter: &Painter,
     ) {
-        let (text, small) = (&painter.text, &painter.small);
+        let small = &painter.small;
         let tab = selected(desktop, COMMUNITY);
         let editing = desktop.active() == Some(COMMUNITY);
         let Some(window) = desktop.window(COMMUNITY) else {
@@ -1080,7 +1299,9 @@ impl SocialUi {
             }
             (TAB..ROW).contains(&c.id)
         });
-        window.controls.push(cross(586));
+        window
+            .controls
+            .extend([cross(586), caption(POST, 586, 1, false)]);
         window.controls.push(Control {
             id: SCROLL,
             rect: [566, 82, 582, height - 10],
@@ -1106,6 +1327,8 @@ impl SocialUi {
             _ => heads,
         };
         for ((x, w), (u, v, width)) in columns.into_iter().zip(heads) {
+            // `0x6e4270`
+            art.push(Art::Light([x - 1, 62, x + w + 1, height - 9]));
             outline(&mut art, [x, 63, x + w, 81], WHITE);
             if width > 0 {
                 let sprite = Sprite(Sheet::Labels, [u, v, width, 12]);
@@ -1153,7 +1376,6 @@ impl SocialUi {
                 if comment && matches!(i, 2 | 3) {
                     continue;
                 }
-                outline(&mut art, [x, y, x + w, y + 18], WHITE);
                 let text = small.shorten(&text, w).clone();
                 let color = if i == 0 { name } else { others };
                 art.push(Art::Text(Font::Small, (x + 4, y + 3), text, color, false));
@@ -1176,7 +1398,7 @@ impl SocialUi {
             top += step;
             if self.comments {
                 let rect = [118, 83, 482, 101];
-                let mut line = line.unwrap_or_else(|| input(COMMENT, rect, 48, text));
+                let mut line = line.unwrap_or_else(|| input(COMMENT, rect, 48, small));
                 self.writing = editing && focus == Some(COMMENT);
                 if !self.writing
                     && let Kind::Input(input) = &mut line.kind
@@ -1206,23 +1428,25 @@ impl SocialUi {
     // Whispering.
 
     /// Brings the window for a name to the front, or opens one.
-    fn talk(&mut self, name: &str, desktop: &mut Desktop, texts: &Texts, text: &Text) {
+    pub fn talk(&mut self, name: &str, desktop: &mut Desktop, texts: &Texts, text: &Text) {
         if let Some(talk) = self.talks.iter().find(|t| t.name == name) {
             return desktop.show(talk.id);
         }
         let free = (WHISPER..WHISPERS).find(|id| self.talks.iter().all(|t| t.id != *id));
         let Some(id) = free else { return };
-        let mut to = input(TO, [6, 18, 336, 38], 18, text);
-        if let Kind::Input(input) = &mut to.kind {
-            input.set(name);
+        self.remember(name);
+        let mut line = input(EDIT, [6, 42, 342, 60], 54, text);
+        if let Kind::Input(input) = &mut line.kind {
+            input.bare = true;
         }
         let mut window = Window {
             id,
-            at: (342, 64),
+            // Where the last one was closed (`0xccfab8`).
+            at: self.talk_at.unwrap_or((342, 64)),
             size: (360, 130),
             title: Some(texts.get("GAME_WHIS_TITLE").to_owned()),
             limits: Some([360, 360, 130, 390]),
-            controls: vec![to, input(EDIT, [6, 41, 342, 61], 54, text)],
+            controls: vec![input(TO, [6, 20, 334, 38], 18, text), line],
             ..Default::default()
         };
         window.focus_on(if name.is_empty() { TO } else { EDIT });
@@ -1230,9 +1454,44 @@ impl SocialUi {
         self.talks.push(Talk {
             id,
             name: name.to_owned(),
+            locked: !name.is_empty(),
             lines: Vec::new(),
             said: VecDeque::new(),
+            back: 0,
         });
+    }
+
+    /// Whom one whispered with last. A name that is there keeps its place (`0x813b40`).
+    fn remember(&mut self, name: &str) {
+        if !name.is_empty() && self.recent.iter().all(|n| n != name) {
+            self.recent.push_front(name.to_owned());
+            self.recent.truncate(11);
+        }
+    }
+
+    /// The first of these windows gets the letters that nothing else takes (`0x812c10`).
+    pub fn begin_whisper(&self, desktop: &mut Desktop) -> bool {
+        let Some(id) = self.talks.iter().map(|t| t.id).min() else {
+            return false;
+        };
+        desktop.show(id);
+        if let Some(window) = desktop.window(id) {
+            window.focus_on(EDIT);
+        }
+        true
+    }
+
+    /// The line before this one that was said (`0x813a90`). There is no way back.
+    pub fn recall(&mut self, desktop: &mut Desktop) {
+        let active = desktop.active();
+        if let Some(talk) = self.talks.iter_mut().find(|t| Some(t.id) == active)
+            && let Some(window) = desktop.window(talk.id)
+            && window.focused_id() == Some(EDIT)
+            && let (Some(line), Some(input)) = (talk.said.get(talk.back), edit(window, EDIT))
+        {
+            input.set(line);
+            talk.back += 1;
+        }
     }
 
     /// A line of somebody, or an error about a name, in its window. False if there is none.
@@ -1251,40 +1510,100 @@ impl SocialUi {
         self.heard(name, line, false)
     }
 
+    fn end_talk(&mut self, id: u16, desktop: &mut Desktop) {
+        let closed = desktop.take(id);
+        self.talk_at = closed.map(|w| w.at).or(self.talk_at);
+        self.talks.retain(|t| t.id != id);
+    }
+
+    fn talk_with(&self, name: &str) -> Option<usize> {
+        self.talks.iter().position(|t| t.name == name)
+    }
+
+    /// `0x813270` and `0x812460`.
     fn whispered(&mut self, id: u16, control: u16, around: &mut Around) -> Vec<Deed> {
+        let desktop = &mut *around.desktop;
         if control == CLOSE {
-            around.desktop.close(id);
-            self.talks.retain(|t| t.id != id);
+            self.end_talk(id, desktop);
             return Vec::new();
         }
-        let Some(talk) = self.talks.iter_mut().find(|t| t.id == id) else {
+        let (Some(at), Some(window)) = (
+            self.talks.iter().position(|t| t.id == id),
+            desktop.window(id),
+        ) else {
             return Vec::new();
         };
-        let Some(window) = around.desktop.window(id) else {
+        if control == RECENT {
+            let (x, y) = window.at;
+            let recent = self.recent.iter().take(10);
+            let rows = recent.map(|n| (n.clone(), BROWN, Choice::Recent(id, n.clone())));
+            self.open_menu(rows.collect(), desktop, around.text);
+            if let Some(menu) = desktop.window(POPUP) {
+                menu.at = (x + 336, y + 40);
+            }
             return Vec::new();
-        };
-        if talk.name.is_empty() {
-            talk.name = edit(window, TO).map_or(String::new(), |i| i.text());
         }
-        if talk.name.is_empty() {
-            let text = around.texts.get("GAME_WHIS_MUST_INPUT_NAME");
-            talk.lines.push((RED, text.to_owned()));
+        let name = match self.talks[at].locked {
+            true => self.talks[at].name.clone(),
+            false => edit(window, TO).map_or(String::new(), |i| i.text()),
+        };
+        if name.is_empty() {
+            return Vec::new();
+        }
+        let other = self.talk_with(&name);
+        if window.focused_id() == Some(TO) {
+            if let Some(other) = other {
+                // Twice with the same name closes the window itself.
+                let other = self.talks[other].id;
+                self.end_talk(id, desktop);
+                desktop.show(other);
+                return Vec::new();
+            }
+            window.focus_on(EDIT);
+            self.remember(&name);
+            self.talks[at].name = name;
             return Vec::new();
         }
         let Some(line) = edit(window, EDIT) else {
             return Vec::new();
         };
         let said = line.text();
-        if said.is_empty() {
-            return Vec::new();
-        }
         line.set("");
-        window.focus_on(EDIT);
-        talk.lines.push((0xFF7F_AFFF, said.clone()));
-        let packet = social::whisper(&talk.name, &said);
-        talk.said.push_front(said);
-        talk.said.truncate(20);
+        let to = other.unwrap_or(at);
+        let mut packet = None;
+        if !said.is_empty() {
+            packet = social::whisper(&name, &said);
+            self.remember(&name);
+            let talk = &mut self.talks[to];
+            (talk.name, talk.locked, talk.back) = (name, true, 0);
+            talk.lines.push((0xFF7F_AFFF, said.clone()));
+            talk.said.push_front(said);
+            talk.said.truncate(20);
+        }
+        if to != at {
+            let other = self.talks[to].id;
+            self.end_talk(id, desktop);
+            desktop.show(other);
+        }
         packet.map(Deed::Login).into_iter().collect()
+    }
+
+    /// A name from the list of the arrow button (`0x813d40`).
+    fn pick(&mut self, id: u16, name: &str, desktop: &mut Desktop) {
+        if let Some(other) = self.talk_with(name) {
+            let other = self.talks[other].id;
+            if other != id {
+                self.end_talk(id, desktop);
+            }
+            return desktop.show(other);
+        }
+        desktop.show(id);
+        if let Some(window) = desktop.window(id) {
+            if let Some(input) = edit(window, TO) {
+                input.set(name);
+            }
+            window.focus_on(EDIT);
+        }
     }
 
     fn prepare_talks(&mut self, desktop: &mut Desktop, texts: &Texts, small: &Text) {
@@ -1293,56 +1612,55 @@ impl SocialUi {
                 continue;
             };
             let bottom = window.size.1;
-            let view = ((bottom - 5 - 66) / 15).max(1) as usize;
+            let view = ((bottom - 66) / 15).max(1) as usize;
             let (scroll, first) = bar(window, SCROLL, talk.lines.len(), view, true);
+            let focus = window.focused_id();
             window
                 .controls
-                .retain(|c| c.id == EDIT || c.id == TO && talk.name.is_empty());
-            let focus = window.controls.get(window.focus).map(|c| c.id);
+                .retain(|c| c.id == EDIT || c.id == TO && !talk.locked);
             window.controls.push(cross(360));
             window.controls.push(Control {
                 id: SCROLL,
-                rect: [338, 66, 354, bottom - 5],
+                rect: [338, 66, 354, bottom - 16],
                 kind: scroll,
             });
             window.controls.push(
-                Control::button(OK, [336, 18, 20, 20], Sheet::Arrows, (226, 160))
-                    .looks([0, 3, 1, 2, 0]),
+                Control::button(RECENT, [336, 20, 20, 20], Sheet::Arrows, (226, 160))
+                    .when(!talk.locked),
             );
             window.focus_on(focus.filter(|f| *f == TO).unwrap_or(EDIT));
             window.over.clear();
-            for (id, at, key) in [
-                (TO, (26, 23), "GAME_WHIS_INPUT_SEND_NAME"),
-                (EDIT, (26, 45), "GAME_WHIS_INPUT_COMMENT"),
+            window.art = vec![
+                Art::Dark([6, 42, 354, 60]),
+                Art::Log([5, 64, 336, bottom - 5]),
+            ];
+            for (id, at, key, wanted) in [
+                (TO, (26, 23), "GAME_WHIS_INPUT_SEND_NAME", true),
+                (
+                    EDIT,
+                    (26, 45),
+                    "GAME_WHIS_INPUT_COMMENT",
+                    talk.lines.is_empty(),
+                ),
             ] {
-                let empty = edit(window, id).is_some_and(|i| i.text.is_empty());
-                if empty {
+                let Some(input) = edit(window, id) else {
+                    continue;
+                };
+                input.shrink(small);
+                if input.text.is_empty() && wanted {
                     let hint = texts.get(key).to_owned();
-                    window
-                        .over
-                        .push(Art::Text(Font::Small, at, hint, HALF, false));
+                    (window.over).push(Art::Text(Font::Small, at, hint, WHITE, false));
                 }
             }
-            window.art.clear();
-            if !talk.name.is_empty() {
+            if talk.locked {
                 let name = talk.name.clone();
-                window
-                    .art
-                    .push(Art::Text(Font::Small, (10, 23), name, BROWN, false));
+                window.art.push(Art::Light([6, 20, 334, 38]));
+                (window.art).push(Art::Text(Font::Small, (10, 23), name, BROWN, false));
             }
-            let back = [5, 64, 336, bottom - 5];
-            window.art.push(Art::Fill(back, 0x8000_0000));
-            for ((color, line), y) in talk
-                .lines
-                .iter()
-                .skip(first)
-                .take(view)
-                .zip((66..).step_by(15))
-            {
+            let lines = talk.lines.iter().skip(first).take(view);
+            for ((color, line), y) in lines.zip((66..).step_by(15)) {
                 let line = small.cut(line, 325).to_owned();
-                window
-                    .art
-                    .push(Art::Text(Font::Small, (7, y), line, *color, true));
+                (window.art).push(Art::Text(Font::Small, (7, y), line, *color, true));
             }
         }
     }
@@ -1360,6 +1678,7 @@ impl SocialUi {
             (Sheet::Part30, (72, 0), false),
             (Sheet::Part37, (0, 238), true),
         ];
+        let small = desktop.places.folds.emotions;
         let tabs = tabs.into_iter().zip(0..).map(|((sheet, (u, v), _), i)| {
             let x = 5 + 72 * i;
             Control {
@@ -1374,9 +1693,9 @@ impl SocialUi {
         desktop.open(Window {
             id: EMOTIONS,
             at: (225, 35),
-            size: (405, 240),
+            size: EMOTION_SIZES[usize::from(!small)],
             title: Some(texts.get("GAME_EMOTION_TITLE").to_owned()),
-            limits: Some([120, 424, 120, 424]),
+            limits: Some(emotion_limits(small)),
             controls: tabs.collect(),
             ..Default::default()
         });
@@ -1393,14 +1712,16 @@ impl SocialUi {
         texts: &Texts,
         loader: &Loader,
     ) {
-        let tab = selected(desktop, EMOTIONS);
+        let tab = emotion_tab(desktop);
+        // Without the tabs their place is for rows.
+        let top = if tab.is_none() { 22 } else { 42 };
         let Some(window) = desktop.window(EMOTIONS) else {
             return;
         };
         let (w, h) = window.size;
         let columns = ((w - 27) / 42).max(1);
-        let rows = ((h - 42) / 42).max(1);
-        let all: Vec<&Gesture> = cells(words, tab).collect();
+        let rows = ((h - top) / 42).max(1);
+        let all = cells(words, tab, &self.waits);
         let lines = all.len().div_ceil(columns as usize);
         let (scroll, first) = bar(window, SCROLL, lines, rows as usize, false);
         window.controls.retain(|c| (TAB..ROW).contains(&c.id));
@@ -1413,49 +1734,76 @@ impl SocialUi {
             let v = if *selected { 238 - 17 } else { 238 };
             *sprite = Sprite(Sheet::Part37, [if *selected { 0 } else { 72 }, v, 72, 17]);
         }
+        for control in &mut window.controls {
+            control.rect[1] = if tab.is_none() { TABS_AWAY } else { 21 };
+            control.rect[3] = control.rect[1] + 17;
+        }
         window.controls.push(cross(w));
+        let from = if tab.is_none() { (24, 160) } else { (112, 124) };
+        let mut size = caption(SIZE, w, 1, false);
+        if let Kind::Button { sprite, .. } = &mut size.kind {
+            *sprite = Sprite(Sheet::Title, [from.0, from.1, 24, 24]);
+        }
+        window.controls.push(size);
         window.controls.push(Control {
             id: SCROLL,
-            rect: [w - 20, 42, w - 4, h - 8],
+            rect: [w - 25, top - 1, w - 9, h - 16],
             kind: scroll,
         });
         let skip = first * columns as usize;
         let shown = all.iter().enumerate().skip(skip);
         for (n, gesture) in shown.take((rows * columns) as usize) {
             let i = (n - skip) as i32;
-            let (x, y) = (9 + 42 * (i % columns), 42 + 42 * (i / columns));
-            let picture = self.emblem(gesture.id, loader);
-            let tint = if gesture.learnt { 0x60FF_FFFF } else { WHITE };
-            let tip = if gesture.learnt {
-                gesture.how.clone()
-            } else {
-                let tip = texts
-                    .get("GAME_EMOTION_TOOLTIP")
-                    .replacen("%s", &gesture.name, 1);
-                tip.replacen("%s", gesture.word(), 1)
-            };
+            let (x, y) = (9 + 42 * (i % columns), top + 42 * (i / columns));
+            let shown = self.gesture(gesture, words, texts, loader);
             window.controls.push(Control {
                 id: ROW + n as u16,
                 rect: [x, y, x + 36, y + 36],
                 kind: Kind::Slot(Slot {
                     frame: Some(Sprite(Sheet::Frames, [104, 0, 36, 36])),
-                    picture: picture.map(|(id, size)| (id, size, tint)),
-                    tip,
+                    item: (!gesture.learnt).then_some(gesture.id),
                     button: true,
-                    item: (!gesture.learnt).then(|| gesture.key()),
-                    ..Default::default()
+                    ..shown
                 }),
             });
         }
     }
 
-    /// The picture of an emotion or a motion, once it is loaded.
-    pub fn emblem(&mut self, id: u32, loader: &Loader) -> Emblem {
-        let file = format!("EM_{id}.TGA");
+    pub fn emblem(&mut self, file: String, loader: &Loader) -> Emblem {
         *self.emblems.entry(file).or_insert_with_key(|file| {
             loader.emblem(file);
             None
         })
+    }
+
+    /// Its picture, and what it says about itself, also on the shortcut bar.
+    pub fn gesture(
+        &mut self,
+        gesture: &Gesture,
+        words: &Words,
+        texts: &Texts,
+        loader: &Loader,
+    ) -> Slot {
+        let file = match self.waits.picture(&words.waits, gesture.id) {
+            Some(file) => file,
+            None if gesture.id >= TOGETHER => format!("PLM_0{}.TGA", gesture.id - TOGETHER + 1),
+            None => format!("EM_{}.TGA", gesture.id),
+        };
+        let picture = self.emblem(file, loader);
+        let tint = if gesture.learnt { 0x60FF_FFFF } else { WHITE };
+        let tip = if gesture.learnt {
+            gesture.how.clone()
+        } else {
+            let tip = texts
+                .get("GAME_EMOTION_TOOLTIP")
+                .replacen("%s", &gesture.title(texts), 1);
+            tip.replacen("%s", gesture.word(), 1)
+        };
+        Slot {
+            picture: picture.map(|(id, size)| (id, size, tint)),
+            tip,
+            ..Default::default()
+        }
     }
 
     /// Fills the windows that are open. `own`: what the own row shows.
@@ -1514,16 +1862,59 @@ fn select(window: &mut Window, tab: usize) {
     }
 }
 
-/// Tabs 0 and 2 have emotions, the others motions (`0x961e40`).
-fn cells(words: &Words, tab: usize) -> impl Iterator<Item = &Gesture> {
-    let (list, column) = match tab {
-        0 => (&words.emotions, 0),
-        2 => (&words.emotions, 1),
-        1 => (&words.motions, 0),
-        3 => (&words.motions, 1),
-        _ => (&words.motions, 2),
-    };
-    list.iter().filter(move |g| g.tab == column).take(81)
+/// The tab of the emotion window that shows. The small one has none.
+fn emotion_tab(desktop: &mut Desktop) -> Option<usize> {
+    (!desktop.places.folds.emotions).then(|| selected(desktop, EMOTIONS))
+}
+
+/// The large one is always as wide (`0x6bb020`).
+fn emotion_limits(small: bool) -> [i32; 4] {
+    [if small { 122 } else { 424 }, 424, 128, 424]
+}
+
+/// Each form keeps its own size (`0x6bb140`).
+fn resize_emotions(desktop: &mut Desktop) {
+    let mut folds = desktop.places.folds;
+    folds.emotions = !folds.emotions;
+    let limits = emotion_limits(folds.emotions);
+    if let Some(window) = desktop.window(EMOTIONS) {
+        let usual = EMOTION_SIZES[usize::from(!folds.emotions)];
+        let (w, h) = folds.other_emotions.replace(window.size).unwrap_or(usual);
+        window.size = (w.clamp(limits[0], limits[1]), h.clamp(limits[2], limits[3]));
+        window.limits = Some(limits);
+    }
+    desktop.places.folds = folds;
+}
+
+/// Tabs 0 and 2 have emotions, the others motions (`0x961e40`), and the small window everything. In the order of
+/// `0x6ba680`: what is still to be learnt comes after the rest, and those that have only a number at the end.
+fn cells<'a>(words: &'a Words, tab: Option<usize>, waits: &Waits) -> Vec<&'a Gesture> {
+    let emotions = words.emotions.iter().zip(0..).map(|(g, row)| {
+        let key = match (g.tab, g.learnt) {
+            (0, false) => row,
+            (0, true) => row + 1000,
+            (_, false) => row - 1000,
+            (_, true) => row + 1100,
+        };
+        (key, 2 * g.tab, g)
+    });
+    let numbered = words.motions.iter().filter(|g| g.id >= waits::FIRST);
+    let rows = -(numbered.count() as i32)..;
+    let motions = words.motions.iter().zip(rows).map(|(g, row)| {
+        let key = match g.id {
+            waits::FIRST.. => g.id as i32,
+            _ if g.learnt => row + 1300,
+            _ => row + 200,
+        };
+        (key, if g.tab == 2 { 4 } else { 2 * g.tab + 1 }, g)
+    });
+    let all = emotions.chain(motions);
+    let all = all.filter(|(_, _, g)| g.tab >= 0 && waits.offers(&words.waits, g.id));
+    let mut all: Vec<_> = all
+        .filter(|(_, on, _)| tab.is_none_or(|tab| tab as i32 == *on))
+        .collect();
+    all.sort_by_key(|(key, ..)| *key);
+    all.into_iter().map(|(.., g)| g).collect()
 }
 
 /// Rows of the menu at the bottom that open a tab here.
@@ -1543,17 +1934,13 @@ mod tests {
     use std::path::Path;
 
     /// Everything that the windows need, with nobody known yet.
-    fn try_out(f: impl FnOnce(&mut SocialUi, &mut Around, &Words)) {
+    fn try_out(circle: Circle, f: impl FnOnce(&mut SocialUi, &mut Around, &Words)) {
         let data = Path::new("../../data");
         let (texts, text) = (Texts::open(data).unwrap(), Text::open(14).unwrap());
-        let (words, mut circle, mut desktop) = (
-            Words::open(data).unwrap(),
-            Circle::default(),
-            Desktop::default(),
-        );
+        let (words, mut desktop) = (Words::open(data).unwrap(), Desktop::default());
         desktop.resize((1024, 768));
         let mut around = Around {
-            circle: &mut circle,
+            circle: &circle,
             desktop: &mut desktop,
             texts: &texts,
             text: &text,
@@ -1571,7 +1958,7 @@ mod tests {
 
     #[test]
     fn someone_is_invited_by_name() {
-        try_out(|ui, around, words| {
+        try_out(Circle::default(), |ui, around, words| {
             assert!(ui.found(7).is_none());
             for what in [Request::Friend, Request::Party, Request::Ring] {
                 ui.enter(Entry::Find(what), around);
@@ -1597,7 +1984,7 @@ mod tests {
 
     #[test]
     fn only_rows_are_chosen() {
-        try_out(|ui, around, words| {
+        try_out(Circle::default(), |ui, around, words| {
             ui.whom(vec![(7, "Bea".into())], around);
             assert!(ui.command((POPUP, 1), words, around).is_empty());
             // The tabs of the emotion window have the numbers below those of its cells.
@@ -1607,10 +1994,89 @@ mod tests {
     }
 
     #[test]
+    fn the_own_menu_has_the_order_of_the_original() {
+        try_out(Circle::default(), |ui, around, _| {
+            ui.own_menu((false, true, true), None, Some(1), around);
+            assert_eq!(ui.popup[0], Choice::Tell(change_form(1)));
+            let more = |row| Choice::Journey(OWN_MENU, row);
+            let last = [
+                Choice::OwnShop,
+                Choice::Emotions,
+                more(POST_ADVERT),
+                more(SHOW_ADVERTS),
+                more(RECYCLING),
+                more(NOTE),
+                more(FACTIONS),
+                more(AUTORUN),
+            ];
+            assert_eq!(ui.popup[ui.popup.len() - 8..], last);
+            ui.own_menu((false, false, false), None, None, around);
+            assert_eq!(ui.popup[0], Choice::Sit);
+            assert_eq!(ui.popup.last(), Some(&more(FACTIONS)));
+            ui.own_menu((false, false, true), Some(7), None, around);
+            let last = [more(AUTORUN), Choice::Panel(7), Choice::Row(0x25)];
+            assert_eq!(ui.popup[ui.popup.len() - 3..], last);
+        });
+    }
+
+    #[test]
+    fn possession_changes_the_menus() {
+        let who = || (7, 8, "Bea".to_owned());
+        let leave = Choice::Possess(Row::Unlock);
+        let mut circle = Circle::default();
+        circle.stance.rows = vec![("GAME_RMENU_POSSESS_UNLOCK_MENU", Row::Unlock)];
+        circle.stance.inside = true;
+        let mut host = Circle::default();
+        host.stance.rows.clone_from(&circle.stance.rows);
+        (host.stance.inside, host.stance.host) = (true, true);
+        try_out(circle, |ui, around, _| {
+            ui.own_menu((false, true, false), None, None, around);
+            assert_eq!(ui.popup[0], leave);
+            assert!(!ui.popup.contains(&Choice::Sit) && !ui.popup.contains(&Choice::Sign));
+            // Whoever is possessed has nothing else (`0x9179a0`), anybody else first the shop.
+            ui.menu_of(who(), (false, false, true), around);
+            assert_eq!(ui.popup[..2], [Choice::Tell(visit(7)), Choice::Panel(7)]);
+            assert!(ui.popup.contains(&Choice::Trade(7)));
+        });
+        try_out(host, |ui, around, _| {
+            ui.menu_of(who(), (false, false, false), around);
+            assert_eq!(ui.popup, [Choice::Panel(7), leave]);
+        });
+    }
+
+    #[test]
+    fn the_small_emotion_window_has_everything() {
+        try_out(Circle::default(), |ui, around, words| {
+            ui.toggle_emotions(around.desktop, around.texts);
+            assert_eq!(emotion_tab(around.desktop), Some(0));
+            assert_eq!(around.desktop.window(EMOTIONS).unwrap().size, (424, 240));
+            ui.command((EMOTIONS, SIZE), words, around);
+            assert_eq!(emotion_tab(around.desktop), None);
+            let window = around.desktop.window(EMOTIONS).unwrap();
+            assert_eq!(window.size, (405, 240));
+            window.size = (130, 140);
+            ui.command((EMOTIONS, SIZE), words, around);
+            ui.command((EMOTIONS, SIZE), words, around);
+            assert_eq!(around.desktop.window(EMOTIONS).unwrap().size, (130, 140));
+            let all = cells(words, None, &ui.waits);
+            let tabs: usize = (0..5).map(|i| cells(words, Some(i), &ui.waits).len()).sum();
+            assert_eq!(all.len(), tabs);
+            // What is known, what is not, and those with the partner.
+            let place = |what: &dyn Fn(&Gesture) -> bool| all.iter().position(|g| what(g));
+            let (known, not) = (place(&|g| !g.learnt), place(&|g| g.learnt));
+            let numbered = [waits::FIRST, TOGETHER, waits::SPECIAL];
+            let numbered = numbered.map(|id| place(&|g| g.id == id));
+            assert!(known < not && not < numbered[0] && numbered.is_sorted());
+            // A Titania has one way to wait more.
+            ui.waits.race = 1;
+            assert_eq!(cells(words, None, &ui.waits).len(), all.len() + 1);
+        });
+    }
+
+    #[test]
     fn questions_run_out() {
-        try_out(|ui, around, words| {
+        try_out(Circle::default(), |ui, around, words| {
             let ask = |ui: &mut SocialUi, around: &mut Around, what, person| {
-                around.circle.trading |= what == Request::Trade;
                 let asked = Asked {
                     what,
                     person,
@@ -1623,9 +2089,10 @@ mod tests {
             ask(ui, around, Request::Trade, 0);
             ask(ui, around, Request::Party, 7);
             assert!(ui.update(29.0, around).is_empty());
-            let sent = packets(ui.update(2.0, around));
-            assert_eq!(sent, [social::reply(Request::Party, 7, false)]);
-            assert!(!around.circle.trading && around.desktop.window(ASK).is_none());
+            let deeds = ui.update(2.0, around);
+            assert!(matches!(deeds[0], Deed::Circle(Change::Trading(false))));
+            assert_eq!(packets(deeds), [social::reply(Request::Party, 7, false)]);
+            assert!(around.desktop.window(ASK).is_none());
             ask(ui, around, Request::Friend, 8);
             let sent = packets(ui.command((ASK, CANCEL), words, around));
             assert_eq!(sent, [social::reply(Request::Friend, 8, false)]);
@@ -1634,15 +2101,18 @@ mod tests {
 
     #[test]
     fn panels_follow_the_party() {
-        try_out(|ui, around, words| {
-            let member = |id, map| Person {
-                id,
-                map,
-                state: 1,
-                ..Default::default()
-            };
-            around.circle.me = 1;
-            around.circle.members = vec![member(1, 5), member(2, 5), member(3, 6)];
+        let member = |id, map| Person {
+            id,
+            map,
+            state: 1,
+            ..Default::default()
+        };
+        let circle = Circle {
+            me: 1,
+            members: vec![member(1, 5), member(2, 5), member(3, 6)],
+            ..Default::default()
+        };
+        try_out(circle, |ui, around, words| {
             let follow = |ui: &mut SocialUi, around: &mut Around, map, opens| {
                 ui.follow_party(around.circle, map, opens, around.desktop);
                 ui.panels.len()
@@ -1664,17 +2134,20 @@ mod tests {
 
     #[test]
     fn panels_show_states() {
-        try_out(|ui, around, _| {
-            let mut words = [0; 11];
-            words[0] = 1 | 8;
-            let one = Person {
-                id: 2,
-                map: 5,
-                state: 1,
-                words,
-                ..Default::default()
-            };
-            around.circle.members = vec![one];
+        let mut words = [0; 11];
+        words[0] = 1 | 8;
+        let one = Person {
+            id: 2,
+            map: 5,
+            state: 1,
+            words,
+            ..Default::default()
+        };
+        let circle = Circle {
+            members: vec![one],
+            ..Default::default()
+        };
+        try_out(circle, |ui, around, _| {
             let mut tips = |ui: &mut SocialUi, width| {
                 if let Some(window) = around.desktop.window(PANEL) {
                     window.size.0 = width;
@@ -1705,7 +2178,7 @@ mod tests {
 
     #[test]
     fn a_whisper_opens_its_window() {
-        try_out(|ui, around, words| {
+        try_out(Circle::default(), |ui, around, words| {
             assert!(!ui.heard("Bea", "Hi", false));
             assert!(ui.whispered_first("Bea", "Hi", around));
             assert!(ui.heard("Bea", "again", false));
@@ -1715,6 +2188,59 @@ mod tests {
             let sent = packets(ui.command((WHISPER, OK), words, around));
             assert_eq!(sent, [social::whisper("Bea", "yes").unwrap()]);
             assert_eq!(ui.talks[0].lines.len(), 3);
+        });
+    }
+
+    #[test]
+    fn a_name_belongs_to_one_whisper_window() {
+        try_out(Circle::default(), |ui, around, words| {
+            const NEXT: u16 = WHISPER + 1;
+            let set = |around: &mut Around, id, control, text: &str| {
+                let window = around.desktop.window(id).unwrap();
+                edit(window, control).unwrap().set(text);
+                window.focus_on(control);
+            };
+            ui.whispered_first("Bea", "Hi", around);
+            ui.talk("", around.desktop, around.texts, around.text);
+            // Without a name nothing happens.
+            set(around, NEXT, EDIT, "yes");
+            assert!(ui.command((NEXT, OK), words, around).is_empty());
+            assert!(ui.talks[1].lines.is_empty());
+            // What is said to a name that has a window goes there.
+            set(around, NEXT, TO, "Bea");
+            set(around, NEXT, EDIT, "yes");
+            let sent = packets(ui.command((NEXT, OK), words, around));
+            assert_eq!(sent, [social::whisper("Bea", "yes").unwrap()]);
+            assert_eq!((ui.talks.len(), ui.talks[0].lines.len()), (1, 2));
+            assert_eq!(around.desktop.active(), Some(WHISPER));
+            // Letters that nothing takes go there.
+            around.desktop.leave();
+            assert!(!around.desktop.takes("a") && ui.begin_whisper(around.desktop));
+            assert!(around.desktop.takes("a"));
+            ui.recall(around.desktop);
+            let line = edit(around.desktop.window(WHISPER).unwrap(), EDIT).unwrap();
+            assert_eq!(line.text(), "yes");
+
+            // Enter after a name goes on to the text, and closes the window the second time.
+            around.desktop.window(WHISPER).unwrap().at = (9, 80);
+            ui.command((WHISPER, CLOSE), words, around);
+            ui.talk("", around.desktop, around.texts, around.text);
+            assert_eq!(around.desktop.window(WHISPER).unwrap().at, (9, 80));
+            set(around, WHISPER, TO, "Cid");
+            assert!(ui.command((WHISPER, OK), words, around).is_empty());
+            let window = around.desktop.window(WHISPER).unwrap();
+            assert_eq!(window.focused_id(), Some(EDIT));
+            assert_eq!(ui.recent, ["Cid", "Bea"]);
+            window.focus_on(TO);
+            ui.command((WHISPER, OK), words, around);
+            assert!(ui.talks.is_empty());
+
+            // The arrow offers the names.
+            ui.talk("", around.desktop, around.texts, around.text);
+            ui.command((WHISPER, RECENT), words, around);
+            ui.command((POPUP, ROW + 1), words, around);
+            let name = edit(around.desktop.window(WHISPER).unwrap(), TO).unwrap();
+            assert_eq!(name.text(), "Bea");
         });
     }
 }

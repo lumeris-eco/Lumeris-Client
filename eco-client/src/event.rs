@@ -11,10 +11,12 @@ use crate::ui::{
     Window, message_box, question,
 };
 use crate::wipe;
+use eco_protocol::garden::Garden;
 use eco_protocol::goods::Goods;
 use eco_protocol::map::News;
 use eco_protocol::quest::Quest;
 use eco_protocol::script::{Choice, Script, Speech, answer, choose};
+use eco_protocol::world::World;
 use std::collections::VecDeque;
 
 pub const TALK: u16 = 0x200;
@@ -33,9 +35,8 @@ const EDIT: u16 = 12;
 /// When a choice opens.
 const CHIME: u32 = 2030;
 
-/// Rows on a page, letters in a row, and its width. The client breaks after 252, but its font is narrower; this keeps the
-/// rows of the scripts whole.
-const USUAL: (usize, usize, i32) = (10, 36, 320);
+/// Rows on a page, letters in a row, and its width (`0x6c9c00`).
+const USUAL: (usize, usize, i32) = (10, 36, 252);
 /// Rows, letters and width in the box at the bottom (`0x55f7b0`).
 const BOTTOM: (usize, usize, i32) = (7, 63, 447);
 const LETTER_SECONDS: f32 = 0.05;
@@ -250,12 +251,15 @@ impl Event {
     /// Keeps news back that have to wait for the script. Gives them back if they do not.
     pub fn hold(&mut self, news: News) -> Option<News> {
         let waits = match news {
-            News::ChangeMap { .. } | News::Quest(Quest::Offers(_) | Quest::Open) => self.busy(),
+            News::ChangeMap { .. }
+            | News::Garden(Garden::Enter { .. } | Garden::Flight { .. })
+            | News::Quest(Quest::Offers(_) | Quest::Open) => self.busy(),
             News::ShowNpc { .. } | News::HideNpc(_) => self.running,
             News::Effect(ref effect) => self.running && effect.waits(),
             // Even without a script it is a step of one.
             News::Music { .. } => true,
             // Kinds 0x12 and 0x13 of the queue.
+            News::World(World::Window { waits, .. } | World::Mask { waits, .. }) => waits,
             News::Goods(Goods::Buy { .. } | Goods::Sell { .. }) => self.busy(),
             _ => false,
         };
@@ -748,6 +752,7 @@ fn input_window(
         id: INPUT,
         at: ((width - 286) / 2, (height - 52) / 2),
         size: (286, 52),
+        plain: true,
         title: Some(title),
         above: true,
         controls: vec![

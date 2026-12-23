@@ -5,13 +5,14 @@
 //!
 //! Asking a player for a trade belongs to the windows for other players. What is offered is in the bag.
 
-use crate::bag::Bag;
+use crate::bag::{Bag, Change};
 use crate::info::Texts;
 use crate::look::{EVENT, Tables};
 use crate::stock::{Deed, ITEMS, Purpose, Shelf, Stock, slot_item};
 use crate::text::{BROWN, Text};
 use crate::ui::{
-    Art, CLOSE, Control, Desktop, Font, Input, Kind, Painter, Sheet, Sprite, Window, commas,
+    Art, CLOSE, Control, Desktop, Font, Input, Kind, LOCK, Painter, Sheet, Sprite, Window, caption,
+    commas,
 };
 use eco_protocol::goods::{self, Goods};
 use eco_protocol::item::{BODY, EXCHANGEABLE, Item, TRANSFORMED};
@@ -75,12 +76,10 @@ impl Trade {
         &mut self,
         news: Goods,
         own: &str,
-        bag: &mut Bag,
         desktop: &mut Desktop,
         texts: &Texts,
     ) -> Vec<Deed> {
         if let Goods::Trade { name, npc } = news {
-            bag.offered.clear();
             self.0 = Some(Offer {
                 names: [own.to_owned(), name],
                 npc,
@@ -95,7 +94,7 @@ impl Trade {
                 title: Some(texts.get("GAME_TRADE_TITLE").to_owned()),
                 ..Default::default()
             });
-            return Vec::new();
+            return vec![Deed::Bag(Change::NothingOffered)];
         }
         let Some(offer) = &mut self.0 else {
             return Vec::new();
@@ -113,12 +112,14 @@ impl Trade {
                     -8 | -6..=-1 => texts.get(&format!("GAME_SMSG_TRADE_ERR{}", -code)),
                     _ => "",
                 };
-                return vec![Deed::Line(line.to_owned()), offer.empty(bag, desktop)];
+                let mut deeds = vec![Deed::Line(line.to_owned())];
+                deeds.extend(offer.empty(desktop));
+                return deeds;
             }
             Goods::TradeOver => {
-                bag.offered.clear();
                 self.0 = None;
                 desktop.close(TRADE);
+                return vec![Deed::Bag(Change::NothingOffered)];
             }
             _ => {}
         }
@@ -129,10 +130,9 @@ impl Trade {
         self.0.is_some()
     }
 
-    /// The player goes on without it.
-    pub fn close(&mut self, bag: &mut Bag, desktop: &mut Desktop) -> Option<Deed> {
+    /// The player goes on without it. Nothing is offered any more.
+    pub fn close(&mut self, desktop: &mut Desktop) -> Option<Deed> {
         self.0.take()?;
-        bag.offered.clear();
         desktop.close(TRADE);
         Some(Deed::Send(goods::LEAVE_TRADE.to_vec()))
     }
@@ -230,8 +230,9 @@ impl Trade {
         controls.push(button(AGREE, 106, 0, 0).when(offer.agree));
         controls.push(button(EXCHANGE, 187, 168, 160).when(offer.exchange));
         controls.push(button(LEAVE, 268, 56, 0).when(offer.leave));
-        let cross = [window.size.0 - 28, -13, 24, 24];
-        controls.push(Control::button(CLOSE, cross, Sheet::Title, (208, 28)));
+        let width = window.size.0;
+        controls.push(caption(CLOSE, width, 0, false));
+        controls.push(caption(LOCK, width, 1, false));
         let focus = window.focused_id();
         window.controls = controls;
         window.art = art;
@@ -256,7 +257,8 @@ impl Trade {
         let Some(item) = new.and_then(|id| shelf.bag.get(id)) else {
             return Vec::new();
         };
-        if offer.agreed || item.place != BODY || item.flags & (TRANSFORMED | EXCHANGEABLE) != 0 {
+        let locked = shelf.bag.locks(item, TRANSFORMED | EXCHANGEABLE);
+        if offer.agreed || item.place != BODY || locked {
             return Vec::new();
         }
         let left = item.count.saturating_sub(shelf.bag.offered(item.id));
@@ -269,32 +271,28 @@ impl Trade {
         Vec::new()
     }
 
-    /// Puts so many more on the own side, or takes them back. Gives the name of the text that says why it cannot be.
+    /// So many more on the own side, or back. Otherwise the name of the text that says why it cannot be.
     pub fn put(
         &self,
         purpose: Purpose,
         id: u32,
         n: u16,
-        bag: &mut Bag,
+        bag: &Bag,
         tables: &Tables,
-    ) -> Option<&'static str> {
+    ) -> Option<Result<Change, &'static str>> {
         let offer = self.0.as_ref().filter(|o| !o.agreed && n > 0)?;
         if purpose == Purpose::TakeBack {
-            bag.take_back(id, n);
-            return None;
+            return Some(Ok(Change::TakeBack(id, n)));
         }
         let why = refusal(bag.get(id)?, tables).filter(|_| !offer.npc);
-        if why.is_none() {
-            bag.offer(id, n);
-        }
-        why
+        Some(why.map_or(Ok(Change::Offer(id, n)), Err))
     }
 
     pub fn command(
         &mut self,
         control: u16,
         desktop: &mut Desktop,
-        bag: &mut Bag,
+        bag: &Bag,
         stock: &mut Stock,
         (tables, texts): (&Tables, &Texts),
         text: &Text,
@@ -328,13 +326,16 @@ impl Trade {
                 offer.leave = false;
                 vec![Deed::Send(goods::agree(false))]
             }
-            LEAVE if !bag.offered.is_empty() => vec![offer.empty(bag, desktop)],
+            LEAVE if !bag.offered.is_empty() => offer.empty(desktop).into(),
             // The window goes when the server says so.
             LEAVE => {
                 offer.leave = false;
                 vec![Deed::Send(goods::LEAVE_TRADE.to_vec())]
             }
-            CLOSE => self.close(bag, desktop).into_iter().collect(),
+            CLOSE => {
+                let nothing = Deed::Bag(Change::NothingOffered);
+                self.close(desktop).into_iter().chain([nothing]).collect()
+            }
             _ if (CELL[0]..CELL[1]).contains(&control) && !offer.agreed => {
                 let id = slot_item(desktop, TRADE, control);
                 let Some(item) = id.and_then(|id| bag.get(id)) else {
@@ -355,14 +356,14 @@ impl Trade {
 
 impl Offer {
     /// Takes everything back.
-    fn empty(&mut self, bag: &mut Bag, desktop: &mut Desktop) -> Deed {
-        bag.offered.clear();
+    fn empty(&mut self, desktop: &mut Desktop) -> [Deed; 2] {
         (self.sent, self.gold) = Default::default();
         // Without its field the gold is written anew.
         if let Some(window) = desktop.window(TRADE) {
             window.controls.retain(|c| c.id != GOLD);
         }
-        Deed::Send(goods::offer(&[], 0))
+        let packet = goods::offer(&[], 0);
+        [Deed::Bag(Change::NothingOffered), Deed::Send(packet)]
     }
 }
 
@@ -403,33 +404,43 @@ mod tests {
         };
         let state = |agree, exchange| Goods::TradeState { agree, exchange };
         let hear = |trade: &mut Trade, bag: &mut Bag, desktop: &mut Desktop, news| {
-            assert!(trade.hear(news, "A", bag, desktop, &texts).is_empty());
+            for deed in trade.hear(news, "A", desktop, &texts) {
+                let Deed::Bag(change) = deed else {
+                    panic!("only the bag");
+                };
+                bag.apply(change, &tables);
+            }
         };
         let mut press = |trade: &mut Trade, bag: &mut Bag, desktop: &mut Desktop, control| {
             let given = (&tables, &texts);
             let deeds = trade.command(control, desktop, bag, &mut stock, given, &text);
-            let packets = deeds.into_iter().map(|d| match d {
-                Deed::Send(packet) => packet,
-                Deed::Line(line) => line.into_bytes(),
+            let packets = deeds.into_iter().filter_map(|d| match d {
+                Deed::Send(packet) => Some(packet),
+                Deed::Line(line) => Some(line.into_bytes()),
+                Deed::Bag(change) => {
+                    bag.apply(change, &tables);
+                    None
+                }
                 _ => panic!("not a packet"),
             });
             packets.collect::<Vec<_>>()
+        };
+
+        let put = |trade: &Trade, purpose, (id, n), bag: &mut Bag| {
+            let put = trade.put(purpose, id, n, bag, &tables).transpose();
+            put.map(|change| change.map_or((), |c| bag.apply(c, &tables)))
         };
 
         hear(&mut trade, &mut bag, &mut desktop, can(false));
         hear(&mut trade, &mut bag, &mut desktop, state(true, false));
         // More of the same is added, up to what there is.
         for (id, n) in [(9, 1), (7, 2), (7, 2)] {
-            assert!(
-                trade
-                    .put(Purpose::HandOver, id, n, &mut bag, &tables)
-                    .is_none()
-            );
+            assert!(put(&trade, Purpose::HandOver, (id, n), &mut bag).is_ok());
         }
-        let why = trade.put(Purpose::HandOver, 8, 1, &mut bag, &tables);
-        assert_eq!(why, Some("GAME_TRADE_CANT_EVENT_ITEM"));
+        let why = put(&trade, Purpose::HandOver, (8, 1), &mut bag);
+        assert_eq!(why, Err("GAME_TRADE_CANT_EVENT_ITEM"));
         assert_eq!(bag.offered, [(7, 3), (9, 1)]);
-        trade.put(Purpose::TakeBack, 7, 1, &mut bag, &tables);
+        put(&trade, Purpose::TakeBack, (7, 1), &mut bag).unwrap();
         // First what is offered, then that it is right. What has not changed is not sent again.
         let sent = press(&mut trade, &mut bag, &mut desktop, AGREE);
         assert_eq!(
@@ -440,7 +451,7 @@ mod tests {
         assert_eq!(sent, [goods::agree(true)]);
         // Nothing changes now, and leaving takes three steps.
         hear(&mut trade, &mut bag, &mut desktop, state(false, true));
-        trade.put(Purpose::TakeBack, 7, 1, &mut bag, &tables);
+        put(&trade, Purpose::TakeBack, (7, 1), &mut bag).unwrap();
         assert_eq!(bag.offered(7), 2);
         let sent = press(&mut trade, &mut bag, &mut desktop, LEAVE);
         assert_eq!(sent, [goods::agree(false)]);
@@ -455,11 +466,7 @@ mod tests {
 
         // A trash can takes everything, and the cross closes at once.
         hear(&mut trade, &mut bag, &mut desktop, can(true));
-        assert!(
-            trade
-                .put(Purpose::HandOver, 8, 1, &mut bag, &tables)
-                .is_none()
-        );
+        assert!(put(&trade, Purpose::HandOver, (8, 1), &mut bag).is_ok());
         assert_eq!(bag.offered, [(8, 1)]);
         let sent = press(&mut trade, &mut bag, &mut desktop, CLOSE);
         assert_eq!(sent, [goods::LEAVE_TRADE.to_vec()]);

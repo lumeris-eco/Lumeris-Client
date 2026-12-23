@@ -5,17 +5,32 @@
 //! `0x85e460`, `0x85f2f0`, `0x8522c0`, `0x85cc70`, `0x85cdd0`. What is not needed yet is skipped.
 
 use crate::DecodeError;
+use crate::bond::Bond;
+use crate::craft::Craft;
+use crate::dem::Dem;
+use crate::depths::{self, Depths};
+use crate::dual::Dual;
 use crate::effect::Effect;
 use crate::fight::Fight;
+use crate::garden::Garden;
 use crate::goods::Goods;
 use crate::ground::Ground;
+use crate::iris::Iris;
 use crate::item::Carried;
+use crate::journey::Journey;
 use crate::login::{self, Body, Character};
+use crate::mall::Mall;
+use crate::own::{self, Own};
+use crate::partner::Partner;
+use crate::possession::{self, Possession, Seat};
 use crate::quest::Quest;
+use crate::recycle::Recycle;
 use crate::script::Script;
 use crate::skill::Skill;
 use crate::social::Social;
+use crate::stall::Stall;
 use crate::stats::Stats;
+use crate::war::{Camp, War};
 use crate::world::World;
 
 // Server -> client, while entering.
@@ -137,6 +152,17 @@ pub struct Outfit {
     pub pictures: Vec<u32>,
     /// First and second list of three: motion set, the same for machine form, kind of weapon.
     pub hands: [Vec<u32>; 2],
+    pub mount: Mount,
+}
+
+/// What an actor rides, which has no packet of its own.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mount {
+    /// Item id of the animal, 0 for none.
+    pub item: u32,
+    pub color: u8,
+    /// Motion set of the rider.
+    pub set: u32,
 }
 
 /// 0x01FF: the own character as it enters.
@@ -150,8 +176,15 @@ pub struct Me {
     pub spot: Spot,
     pub speed: i16,
     pub outfit: Outfit,
+    /// In whom the character sits.
+    pub seat: Option<Seat>,
     /// How far the own attack reaches.
     pub range: u8,
+    /// The dungeon of the day is still to be had.
+    pub daily: bool,
+    /// See [`Own::Special`].
+    pub special: bool,
+    pub camp: Camp,
 }
 
 /// 0x020D: look of an actor that has appeared.
@@ -175,6 +208,14 @@ pub struct Info {
     pub motion: u16,
     /// 1 or 2 while it rests.
     pub rest: u8,
+    /// Item id of the god soul that follows it, 0 for none.
+    pub soul: u32,
+    /// Partners in its right hand, left hand, neck and chest: id, picture, item of the costume.
+    pub partners: [[u32; 3]; 4],
+    /// Job and level, and what it is in a bond: 0 nothing, 1 a master, from 2 on a pupil.
+    pub standing: (u32, u32),
+    pub bond: i8,
+    pub camp: Camp,
 }
 
 /// Levels of the own character, and what it can still spend.
@@ -214,10 +255,14 @@ pub enum News {
     MySpeed(i16),
     /// 0x023A: levels of the own character (`0x86ddc0`).
     MyLevels(Levels),
-    /// 0x0244: main job and joint job of the own character (`0x86dc80`).
+    /// 0x026A: whether the dungeon of the day is still to be had (`0x86dc60`).
+    Daily(bool),
+    /// 0x0244: main job, joint job and dual job of the own character (`0x86dc80`).
     MyJob {
         job: u32,
         joint: u32,
+        /// Series of the dual job, or 0.
+        dual: u32,
     },
     /// 0x021C and 0x0221: what an actor has left of HP, MP, SP and EP, or can have at most.
     Points {
@@ -238,14 +283,39 @@ pub enum News {
     Ground(Ground),
     /// About shops, the warehouse and trades.
     Goods(Goods),
+    Craft(Craft),
+    /// About the shops of the menu.
+    Mall(Mall),
+    Iris(Iris),
+    /// Whether an item may change the face: 0 if so.
+    Face(i8),
     /// About the values of the own character.
     Stats(Stats),
     /// From the script of an NPC.
     Script(Script),
     /// About other players, also from the login server.
     Social(Social),
+    /// About the map itself, also from the login server.
     World(World),
     Quest(Quest),
+    /// About who sits in whom.
+    Possession(Possession),
+    /// About partners and pets.
+    Partner(Partner),
+    /// Shops of players and golems.
+    Stall(Stall),
+    Bond(Bond),
+    Journey(Journey),
+    /// About the dual job.
+    Dual(Dual),
+    /// About the body, the parts and the chips of a DEM.
+    Dem(Dem),
+    Own(Own),
+    Garden(Garden),
+    /// Dungeons, captures and the main story.
+    Depths(Depths),
+    War(War),
+    Recycle(Recycle),
     /// 0x03E9. Actor 0 and the negative ones are the system.
     Say {
         actor: i32,
@@ -306,7 +376,7 @@ pub enum News {
         repeat: bool,
         speed: u32,
     },
-    /// 0x1211, 0x1225, 0x1234
+    /// 0x1211, 0x1225, 0x1234, and 0x17D5 for a golem
     Vanish(u32),
     /// 0x05DF, 0x05E0, 0x05E2, 0x05E3: these NPCs of the map appear. Cell 0,0 is their own place; without any,
     /// those who are there already stay where they are.
@@ -330,6 +400,7 @@ impl News {
         let one = match opcode {
             0x0020 => Self::MayLeave(b.uint(1)? as i8),
             0x01FF => Self::Me(Box::new(me(&mut b)?)),
+            0x026A => Self::Daily(b.long()? & 1 == 0),
             0x0217 => {
                 let speeds = b.array(2, 19)?;
                 let speed = speeds.first().ok_or(DecodeError::BadContentLen)?;
@@ -350,8 +421,8 @@ impl News {
             }
             0x0244 => {
                 let (job, joint) = (b.uint(4)?, b.uint(4)?);
-                b.uint(2)?;
-                Self::MyJob { job, joint }
+                let dual = b.uint(2)?;
+                Self::MyJob { job, joint, dual }
             }
             0x021C | 0x0221 => {
                 let actor = b.uint(4)?;
@@ -371,7 +442,7 @@ impl News {
                 let shares = [b.uint(4)?, b.uint(4)?];
                 // Without this they are plain numbers, which only a DEM has.
                 if b.uint(1)? != 1 {
-                    return Ok(Vec::new());
+                    return Ok(vec![Self::Dem(Dem::Experience(shares))]);
                 }
                 Self::Experience(shares)
             }
@@ -393,12 +464,12 @@ impl News {
                 text: b.text(256)?,
             },
             0x11FD => {
-                let news = Self::ChangeMap {
-                    map: b.uint(4)?,
-                    spot: spot(&mut b)?,
-                };
-                b.bytes(8)?;
-                news
+                let (map, spot) = (b.uint(4)?, spot(&mut b)?);
+                b.bytes(4)?;
+                match b.uint(4)? {
+                    1 | 2 => Self::Garden(Garden::Flight { map, spot }),
+                    _ => Self::ChangeMap { map, spot },
+                }
             }
             0x11FA => {
                 b.bytes(5)?;
@@ -422,12 +493,15 @@ impl News {
                 let (actor, cell) = (b.uint(4)?, cell(&mut b)?);
                 let speed = b.uint(2)? as i16;
                 let direction = b.uint(1)? as u8;
-                b.bytes(13)?;
-                Self::Appear {
+                let seat = possession::seat(&mut b)?;
+                b.bytes(8)?;
+                let appear = Self::Appear {
                     actor,
                     spot: Spot { cell, direction },
                     speed: Some(speed),
-                }
+                };
+                let is = Possession::Is { guest: actor, seat };
+                return Ok(vec![appear, Self::Possession(is)]);
             }
             0x122F => {
                 let actor = b.uint(4)?;
@@ -436,12 +510,24 @@ impl News {
                 // The client does not use the speed in here (`0x8da2a0`).
                 b.uint(2)?;
                 let direction = b.uint(1)? as u8;
-                b.bytes(16)?;
-                Self::Appear {
+                // Of two numbers of eight bytes the client keeps the low half.
+                let (left, most) = (b.long()? as u32, b.long()? as u32);
+                let points = |most, hp: u32| Self::Points {
                     actor,
-                    spot: Spot { cell, direction },
-                    speed: None,
-                }
+                    most,
+                    points: [hp.into(), 0, 0, 0],
+                };
+                let mut news = vec![
+                    Self::Appear {
+                        actor,
+                        spot: Spot { cell, direction },
+                        speed: None,
+                    },
+                    points(true, most),
+                    points(false, left),
+                ];
+                news.extend(Partner::parse(opcode, packet)?.map(Self::Partner));
+                return Ok(news);
             }
             0x1220 => {
                 let (actor, kind, cell) = (b.uint(4)?, b.uint(4)?, cell(&mut b)?);
@@ -467,7 +553,7 @@ impl News {
             0x09E9 => {
                 let actor = b.uint(4)?;
                 let outfit = outfit(&mut b)?;
-                b.bytes(6)?;
+                b.bytes(1)?;
                 Self::Dress { actor, outfit }
             }
             0x121C => {
@@ -489,7 +575,7 @@ impl News {
                     }),
                 }
             }
-            0x1211 | 0x1225 | 0x1234 => Self::Vanish(b.uint(4)?),
+            0x1211 | 0x1225 | 0x1234 | 0x17D5 => Self::Vanish(b.uint(4)?),
             0x05DF => Self::ShowNpc {
                 npc: b.uint(4)?,
                 at: None,
@@ -529,8 +615,20 @@ impl News {
                 if let Some(ground) = Ground::parse(opcode, packet)? {
                     return Ok(vec![Self::Ground(ground)]);
                 }
+                if let Some(craft) = Craft::parse(opcode, packet)? {
+                    return Ok(vec![Self::Craft(craft)]);
+                }
                 if let Some(goods) = Goods::parse(opcode, packet)? {
                     return Ok(vec![Self::Goods(goods)]);
+                }
+                if let Some(mall) = Mall::parse(opcode, packet)? {
+                    return Ok(vec![Self::Mall(mall)]);
+                }
+                if let Some(answer) = crate::face::parse(opcode, packet)? {
+                    return Ok(vec![Self::Face(answer)]);
+                }
+                if let Some(iris) = Iris::parse(opcode, packet)? {
+                    return Ok(vec![Self::Iris(iris)]);
                 }
                 if let Some(stats) = Stats::parse(opcode, packet)? {
                     return Ok(vec![Self::Stats(stats)]);
@@ -544,13 +642,51 @@ impl News {
                 if let Some(world) = World::parse(opcode, packet)? {
                     return Ok(vec![Self::World(world)]);
                 }
+                if let Some(possession) = Possession::parse(opcode, packet)? {
+                    return Ok(vec![Self::Possession(possession)]);
+                }
+                if let Some(partner) = Partner::parse(opcode, packet)? {
+                    return Ok(vec![Self::Partner(partner)]);
+                }
+                if let Some(stall) = Stall::parse(opcode, packet)? {
+                    return Ok(vec![Self::Stall(stall)]);
+                }
+                if let Some(bond) = Bond::parse(opcode, packet)? {
+                    return Ok(vec![Self::Bond(bond)]);
+                }
+                if let Some(journey) = Journey::parse(opcode, packet)? {
+                    return Ok(vec![Self::Journey(journey)]);
+                }
+                if let Some(dual) = Dual::parse(opcode, packet)? {
+                    return Ok(vec![Self::Dual(dual)]);
+                }
+                if let Some(dem) = Dem::parse(opcode, packet)? {
+                    return Ok(vec![Self::Dem(dem)]);
+                }
+                if let Some(own) = Own::parse(opcode, packet)? {
+                    return Ok(vec![Self::Own(own)]);
+                }
+                if let Some(garden) = Garden::parse(opcode, packet)? {
+                    return Ok(vec![Self::Garden(garden)]);
+                }
+                if let Some(news) = depths::news(opcode, packet)? {
+                    return Ok(news);
+                }
+                if let Some(war) = War::parse(opcode, packet)? {
+                    return Ok(vec![Self::War(war)]);
+                }
+                if let Some(recycle) = Recycle::parse(opcode, packet)? {
+                    return Ok(vec![Self::Recycle(recycle)]);
+                }
                 let script = Script::parse(opcode, packet)?;
                 return Ok(script.map(Self::Script).into_iter().collect());
             }
         };
         // Two of them also have something for the window with the values.
         let more = Stats::parse(opcode, packet)?.map(Self::Stats);
-        Ok([Some(one), more].into_iter().flatten().collect())
+        // And one something for dungeons.
+        let deep = Depths::parse(opcode, packet)?.map(Self::Depths);
+        Ok([Some(one), more, deep].into_iter().flatten().collect())
     }
 }
 
@@ -623,13 +759,24 @@ fn person(b: &mut Body) -> Result<Character, DecodeError> {
 fn outfit(b: &mut Body) -> Result<Outfit, DecodeError> {
     let pictures = b.array(4, 16)?;
     let hands = [b.array(2, 3)?, b.array(2, 3)?];
-    b.array(2, 3)?; // the animal it rides
-    Ok(Outfit { pictures, hands })
+    let animal = b.array(2, 3)?;
+    let mount = Mount {
+        item: b.uint(4)?,
+        color: b.uint(1)? as u8,
+        set: animal.first().copied().unwrap_or(0),
+    };
+    Ok(Outfit {
+        pictures,
+        hands,
+        mount,
+    })
 }
 
 fn me(b: &mut Body) -> Result<Me, DecodeError> {
     let (actor, number) = (b.uint(4)?, b.uint(4)?);
-    b.bytes(5)?;
+    b.uint(4)?;
+    // `0x95a9c90`: where it is set there is no such dungeon (`0x5de270`).
+    let elsewhere = b.uint(1)? != 0;
     let mut character = person(b)?;
     character.map_id = b.uint(4)?;
     let spot = spot(b)?;
@@ -640,12 +787,24 @@ fn me(b: &mut Body) -> Result<Me, DecodeError> {
     let speed = b.array(2, 20)?.first().map_or(0, |&s| s as i16);
     b.array(2, 100)?;
     b.array(1, 100)?;
-    b.bytes(22)?; // whom it possesses, gold and more
+    let seat = possession::seat(b)?;
+    b.bytes(17)?; // gold and more
     let pictures = b.array(4, 16)?;
     for _ in 0..3 {
         b.array(2, 3)?; // the hands and the animal, which the client does not look at in here
     }
     b.bytes(4 + 1)?;
+    let range = b.uint(4)? as u8;
+    b.uint(4)?;
+    let camp = Camp {
+        modes: [b.uint(4)?, b.uint(4)?],
+        ..Default::default()
+    };
+    // Emblem and more.
+    b.bytes(2 + 4 * 2 + 1)?;
+    let special = b.uint(4)? & own::SPECIAL != 0;
+    character.wait = b.uint(2)? as u16;
+    let daily = !elsewhere && b.long()? & 1 == 0;
     Ok(Me {
         actor,
         person: number,
@@ -656,17 +815,21 @@ fn me(b: &mut Body) -> Result<Me, DecodeError> {
             pictures,
             ..Default::default()
         },
-        range: b.uint(4)? as u8,
+        seat,
+        range,
+        daily,
+        special,
+        camp,
     })
 }
 
 fn info(b: &mut Body) -> Result<Info, DecodeError> {
     let (actor, number) = (b.uint(4)?, b.uint(4)?);
-    let character = person(b)?;
+    let mut character = person(b)?;
     let outfit = outfit(b)?;
-    b.bytes(4 + 1)?;
-    // Party and ring: id, a flag before the party's name, name, leader.
-    b.bytes(4 + 1)?;
+    let soul = b.uint(4)?;
+    // Party and ring: a flag before the party's name, name, leader, id.
+    b.bytes(1)?;
     let party = b.text(64)?;
     b.bytes(1 + 4)?;
     let ring = b.text(64)?;
@@ -675,7 +838,21 @@ fn info(b: &mut Body) -> Result<Info, DecodeError> {
     let shop = (b.uint(1)? as u8, title);
     let size = b.uint(4)?;
     let motion = b.uint(2)? as u16;
-    b.bytes(1 + 4 * 4 + 1)?;
+    b.bytes(1 + 4)?;
+    let camp = Camp {
+        modes: [b.uint(4)?, b.uint(4)?],
+        side: b.uint(4)? as u8,
+        group: b.uint(1)? as u8,
+    };
+    let rest = b.uint(1)? as u8;
+    b.bytes(2)?;
+    // The order is that of `0x851c60`. Lumeris writes the level one byte too early and no job.
+    let (level, job) = (b.uint(1)?, b.uint(4)?);
+    b.uint(4)?; // rank
+    let bond = (b.uint(1)? as i8).saturating_add(1);
+    // Behind all that is needed: a server that leaves it out loses nothing else.
+    let (wait, partners) = last(b).unwrap_or_default();
+    character.wait = wait;
     Ok(Info {
         actor,
         person: number,
@@ -687,8 +864,22 @@ fn info(b: &mut Body) -> Result<Info, DecodeError> {
         shop,
         size,
         motion,
-        rest: b.uint(1)? as u8,
+        rest,
+        standing: (job, level),
+        bond,
+        camp,
+        soul,
+        partners,
     })
+}
+
+/// The way to stand, and the partners that possess a player, at the end of 0x020D (`0x851c60` -> `0x904c30`).
+fn last(b: &mut Body) -> Result<(u16, [[u32; 3]; 4]), DecodeError> {
+    let wait = b.uint(2)? as u16;
+    b.bytes(2)?;
+    let lists = [b.array(4, 4)?, b.array(4, 4)?, b.array(4, 4)?];
+    let one = |i: usize| lists.each_ref().map(|l| l.get(i).copied().unwrap_or(0));
+    Ok((wait, std::array::from_fn(one)))
 }
 
 #[cfg(test)]
@@ -742,6 +933,15 @@ mod tests {
         let map = 10_023_000;
         let change = "11FD 0098F058 8080 02 04 FFFF 00 00000000";
         assert_eq!(news(change, 17), News::ChangeMap { map, spot });
+        let flight = change.replace("00000000", "00000001");
+        let flies = News::Garden(Garden::Flight { map, spot });
+        assert_eq!(news(&flight, 17), flies);
+        // Where it goes can be a piece of a dungeon all the same.
+        let all = News::parse(0x11FD, &bytes(&flight)).unwrap();
+        assert!(matches!(
+            all[1..],
+            [News::Depths(Depths::Entered { grid: None, .. })]
+        ));
         let moving = News::Move {
             actor: 16,
             x: 50,
@@ -845,11 +1045,17 @@ mod tests {
         p.extend(bytes("00 00 FFFFFFFF FF"));
         p.extend([0; 17]);
         p.extend(bytes("02 00000007 00000008 00 00 00 00000000 00 00000003"));
+        p.extend([0; 22]);
+        p.extend(bytes("01 0000000F 0003 0000000000020436"));
         let News::Me(me) = News::parse(0x01FF, &p).unwrap().remove(0) else {
             panic!()
         };
         assert_eq!((me.actor, me.person), (16, 42));
-        assert_eq!((me.speed, me.range), (410, 3));
+        assert_eq!((me.speed, me.range, me.seat), (410, 3, None));
+        assert!(me.daily && me.special);
+        assert_eq!(me.character.wait, 3);
+        let done = bytes("026A 0000000000000001");
+        assert_eq!(News::parse(0x026A, &done).unwrap(), [News::Daily(false)]);
         assert_eq!(me.spot.cell, (128, 128));
         assert_eq!(me.outfit.pictures, [7, 8]);
         let c = me.character;
@@ -864,16 +1070,20 @@ mod tests {
     fn someone_else() {
         let mut p = bytes("020D 00000005 0000002A 02 4100");
         p.extend(bytes("01 00 01 0005 07 FFFF FF 0003 00 00 02 01"));
-        p.extend(bytes("01 00000009 03 000100000002 03 000000000000 00"));
-        p.extend(bytes("00000000 00 00000001 00 02 5000 01"));
+        p.extend(bytes(
+            "01 00000009 03 000100000002 03 000000000000 03 001900000000",
+        ));
+        p.extend(bytes("00000009 04 00000001 00 02 5000 01"));
         p.extend(bytes("00000000 01 00 01 01 00 01 00 00 000003E8 006F 00"));
         p.extend([0; 17]);
-        p.push(1);
+        // Rest, two more, level, job, rank and bond.
+        p.extend(bytes("01 00 00 3C 00000007 00000000 00"));
         let News::Info(info) = News::parse(0x020D, &p).unwrap().remove(0) else {
             panic!()
         };
         assert_eq!((info.actor, info.size), (5, 1000));
         assert_eq!((info.motion, info.rest), (111, 1));
+        assert_eq!((info.standing, info.bond), ((7, 60), 1));
         assert_eq!((info.person, info.party.as_str()), (42, "P"));
         assert_eq!(
             (info.ring.as_str(), info.sign.as_str(), info.shop),
@@ -884,5 +1094,18 @@ mod tests {
         for n in 0..p.len() {
             assert!(News::parse(0x020D, &p[..n]).is_err());
         }
+        let mount = Mount {
+            item: 9,
+            color: 4,
+            set: 25,
+        };
+        assert_eq!((info.outfit.mount, info.soul), (mount, 1));
+        assert_eq!(info.partners, [[0; 3]; 4]);
+        p.extend([0, 2, 0, 0]);
+        p.extend(bytes("01 00000007 01 00000008 01 00000009"));
+        let News::Info(info) = News::parse(0x020D, &p).unwrap().remove(0) else {
+            panic!()
+        };
+        assert_eq!((info.partners[0], info.character.wait), ([7, 8, 9], 2));
     }
 }

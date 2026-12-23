@@ -7,27 +7,67 @@
 mod cast;
 mod combat;
 mod company;
+mod craft;
+mod depths;
+mod garden;
+mod gear;
+mod guests;
+mod journey;
+mod malls;
+mod pages;
+mod pets;
+mod stalls;
+mod waits;
+mod wars;
+mod world;
 
 use self::company::Company;
+use self::craft::Crafts;
+use self::depths::Deeps;
+use self::garden::Garden;
+use self::gear::Gear;
+use self::guests::Guests;
+pub use self::guests::Row;
+use self::journey::Journey;
+use self::pets::Pets;
+use self::world::Things;
 use crate::actor::{Actor, Asks, Body, Kind, Loaded, Loader};
 use crate::bag::Bag;
+use crate::balloon;
 use crate::bar::{self, Bar};
+use crate::boards;
 use crate::camera::Camera;
+use crate::cards::{self, Cards};
+use crate::chip_shop::{self, ChipShop};
 use crate::create_ui::Lists;
+use crate::demic;
+use crate::dock::{Dock, Side};
 use crate::doll::Doll;
+use crate::edge::{self, Edge};
 use crate::effect::{GENERAL, Seen, Start, World};
 use crate::event::{self, Deed, Event};
 use crate::fight::{self, Hunt, Order};
+use crate::fitting::{self, Fitting};
+use crate::fusion;
 use crate::gallery::{self, Gallery};
+use crate::garden_ui;
+use crate::golem::{self, Golems};
 use crate::ground::{self, Ground};
-use crate::hud::{ANNOUNCEMENT, Hud, LINE, Now, PARTY as PARTY_CHAT, RING as RING_CHAT, SYSTEM};
+use crate::guest_ui;
+use crate::hud::{
+    self, ANNOUNCEMENT, Hud, LINE, Now, PARTY as PARTY_CHAT, RING as RING_CHAT, SYSTEM,
+};
 use crate::info::Texts;
-use crate::item_info::{Details, INFO};
+use crate::item_change::{self, Change};
+use crate::item_info::{self, Details, INFO};
 use crate::look::{Npc, REST, Tables, motion};
+use crate::macros::{self, Macros};
+use crate::mall::{self, Mall};
 use crate::menu::{self, Menu, Rows};
 use crate::noises::Noises;
 use crate::numbers::Numbers;
 use crate::options::Options;
+use crate::places::CATALOGUE;
 use crate::pointer;
 use crate::quests;
 use crate::scenery::{Land, Scenery, Sight};
@@ -35,16 +75,22 @@ use crate::search;
 use crate::shop::{self, Shop};
 use crate::show::{self, Shows};
 use crate::signs;
-use crate::skills::{self, Book, Icons};
+use crate::skill_info::{SKILL, SkillInfo};
+use crate::skills::{self, Book, Icons, Learnt};
 use crate::social_ui;
 use crate::sound::{Level, Sound};
+use crate::stall::{self, Stalls};
 use crate::status_ui::{self, Status};
-use crate::stock::{self, Purpose, Shelf, Stock, slot_item};
+use crate::stock::{self, Purpose, Shelf, Stock};
 use crate::storage::{STORAGE, Storage};
 use crate::text::Text;
 use crate::trade::{TRADE, Trade};
-use crate::ui::{Command, Control, Desktop, Fade, MESSAGE, Painter, Sheet, Window, message_box};
-use crate::values::{Values, Wearer};
+use crate::trains::Trains;
+use crate::tryon::{self, Tryon};
+use crate::ui::{
+    CLOSE, Command, Control, Desktop, Fade, MESSAGE, Painter, Sheet, Slot, Window, message_box,
+};
+use crate::values::{Own, Values, Wearer};
 use crate::walk::{Gait, Player, Walker, pick, turned};
 use crate::walls;
 use crate::world_map;
@@ -52,11 +98,13 @@ use crate::worn::LOOK;
 use eco_assets::map::Map;
 use eco_assets::ssp::Skills;
 use eco_assets::tex::Texture;
+use eco_protocol::dem::change_form;
 use eco_protocol::goods::Goods;
 use eco_protocol::ground::Ground as Lies;
 use eco_protocol::item::{self, Carried};
 use eco_protocol::login::Character;
 use eco_protocol::map::{self, Audience, Info, Me, News, Outfit, Spot};
+use eco_protocol::possession::Possession;
 use eco_protocol::script::{self, Script};
 use eco_protocol::stats::Stats;
 use eco_render::ui::TextureId;
@@ -64,6 +112,7 @@ use eco_render::{MapView, Renderer, outline_width};
 use glam::{IVec2, Vec2, Vec3};
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::time::Instant;
 use winit::keyboard::NamedKey;
 
 const FADE_SECONDS: f32 = 0.3;
@@ -76,6 +125,8 @@ const DOUBLE_CLICK_SECONDS: f32 = 0.5;
 const QUIT: u16 = 0x68;
 const LOG_OUT: u16 = 0x39;
 const RESUME: u16 = 0x3A;
+/// Leaves, and the golem stays.
+const AS_GOLEM: u16 = 0x3B;
 
 const TITLE: u32 = 0xFFFF_FF99;
 /// 0x8e0580
@@ -100,6 +151,7 @@ pub enum Action {
     Heard(u32, Level),
     /// Sounds and music of a script.
     Script(Script),
+    Voice(eco_assets::vc::Voice),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -154,6 +206,7 @@ struct Keys {
     down: [bool; 6],
     control: bool,
     alt: bool,
+    shift: bool,
     /// An arrow went down since the last frame, which starts nothing yet.
     fresh: bool,
 }
@@ -212,15 +265,24 @@ pub struct Field {
     keys: Keys,
     /// Until the character may leave, once the server has agreed.
     leaving: Option<f32>,
-    hud: Hud,
+    /// Seconds of the server at login, and when that was.
+    pub clock: Option<(u32, Instant)>,
+    pub me: Own,
+    pub hud: Hud,
     menu: Menu,
+    edge: Edge,
     lists: Rc<Lists>,
     pub bag: Bag,
     stock: Stock,
     shop: Shop,
+    mall: Mall,
+    cards: Cards,
+    tryon: Tryon,
     storage: Storage,
     trade: Trade,
-    details: Details,
+    stalls: Stalls,
+    golems: Golems,
+    pub details: Details,
     doll: Doll,
     /// The item that the right button was pressed on: window, control and number.
     look_at: Option<(u16, u16, u32)>,
@@ -228,9 +290,12 @@ pub struct Field {
     values: Values,
     event: Event,
     company: Company,
+    pub pets: Pets,
+    journey: Journey,
     portrait: Portrait,
     gallery: Gallery,
     ground: Ground,
+    guests: Guests,
     /// A message box that is still to open.
     message: Option<String>,
     /// Seconds since the scenery was last drawn, and of the last frame.
@@ -239,9 +304,21 @@ pub struct Field {
     hunt: Hunt,
     numbers: Numbers,
     skills: Skills,
+    learnt: Learnt,
     book: Book,
     icons: Icons,
     pub bar: Bar,
+    skill_info: SkillInfo,
+    dock: Dock,
+    pub macros: Macros,
+    fitting: Fitting,
+    change: Change,
+    crafts: Crafts,
+    things: Things,
+    gear: Gear,
+    garden: Garden,
+    deeps: Deeps,
+    pub wars: wars::Wars,
 }
 
 /// The large picture of an NPC behind the windows.
@@ -284,9 +361,18 @@ fn degrees(direction: u32) -> i32 {
 
 fn gait(kind: u16) -> Option<Gait> {
     match kind {
-        map::WALK => Some(Gait::Walk),
-        map::RUN => Some(Gait::Run),
+        map::WALK | 0x15 => Some(Gait::Walk),
+        map::RUN..=0x0C | 0x10 | 0x11 | 0x16 => Some(Gait::Run),
         _ => None,
+    }
+}
+
+/// How much faster than usual (`0x902b40`): a skill has moved them.
+fn rush(kind: u16) -> f32 {
+    if matches!(kind, 0x10 | 0x11) {
+        5.0
+    } else {
+        1.0
     }
 }
 
@@ -303,6 +389,7 @@ fn follow(walker: &mut Walker, map: &Map, to: Vec2, degrees: Option<u16>, kind: 
         degrees.into_iter().for_each(|d| walker.face(d));
     } else {
         walker.follow(to, gait(kind), degrees);
+        walker.rush = rush(kind);
     }
 }
 
@@ -324,6 +411,7 @@ impl Field {
         loader.loaded.try_iter().for_each(drop);
         let mut own = Actor::new(Kind::Player);
         own.name.clone_from(&me.character.name);
+        (own.camp, own.first) = (me.camp, true);
         let body = Body::Person(Box::new(me.character.clone()), me.outfit.clone());
         own.dress(body, tables, &mut loader);
         loader.land(me.character.map_id);
@@ -333,14 +421,24 @@ impl Field {
             desktop: Desktop::default(),
             hidden: false,
             fade: Fade::default(),
-            hud: Hud::new(me.character.name.clone(), texts.clone(), lists.clone()),
+            me: Own {
+                name: me.character.name.clone(),
+                ..Default::default()
+            },
+            hud: Hud::new(texts.clone(), lists.clone()),
             menu: Menu::new(rows),
+            edge: Edge::default(),
             lists,
             bag: Bag::default(),
             stock: Stock::default(),
             shop: Shop::default(),
+            mall: Mall::default(),
+            cards: Cards::default(),
+            tryon: Tryon::default(),
             storage: Storage::default(),
             trade: Trade::default(),
+            stalls: Stalls::default(),
+            golems: Golems::default(),
             details: Details::default(),
             doll: Doll::default(),
             look_at: None,
@@ -348,9 +446,12 @@ impl Field {
             values: Values::default(),
             event: Event::default(),
             company: Company::default(),
+            pets: Pets::default(),
+            journey: Journey::default(),
             portrait: Portrait::default(),
             gallery: Gallery::default(),
             ground: Ground::default(),
+            guests: Guests::default(),
             message: None,
             texts,
             loader,
@@ -372,20 +473,40 @@ impl Field {
             mouse: Mouse::default(),
             keys: Keys::default(),
             leaving: None,
+            clock: None,
             passed: 0.0,
             dt: 0.0,
             hunt: Hunt::default(),
             numbers: Numbers::default(),
             skills: Skills::default(),
+            learnt: Learnt::default(),
             book: Book::default(),
             icons: Icons::default(),
             bar: Bar::default(),
+            skill_info: SkillInfo::default(),
+            dock: Dock::default(),
+            macros: Macros::default(),
+            fitting: Fitting::default(),
+            change: Change::default(),
+            crafts: Crafts::default(),
+            things: Things::default(),
+            gear: Gear::default(),
+            garden: Garden::default(),
+            deeps: Deeps::default(),
+            wars: wars::Wars::default(),
         };
+        field.sit(me.actor, me.seat);
         field.bag.range = me.range.into();
         field.company.circle.me = me.person;
         field.desktop.resize(size);
-        field.desktop.put_behind(Menu::window());
+        field.desktop.put_behind(Menu::window(size));
+        field.menu.daily = me.daily;
+        field.company.ui.waits.special = me.special;
         field
+    }
+
+    pub fn loader(&self) -> &Loader {
+        &self.loader
     }
 
     /// Gives the loading thread back.
@@ -396,7 +517,8 @@ impl Field {
     /// Everything that is to be seen at first is loaded.
     pub fn ready(&self) -> bool {
         let others = self.others.values().map(|(_, actor)| actor);
-        self.place.is_some() && !others.chain([&self.own]).any(Actor::waiting)
+        let built = self.garden.ship.ordered.is_none();
+        self.place.is_some() && built && !others.chain([&self.own]).any(Actor::waiting)
     }
 
     /// The loading screen is gone.
@@ -439,6 +561,11 @@ impl Field {
                     continue;
                 }
                 Loaded::Picture(which, picture) => {
+                    let mut picture = self.journey.loaded(&which, picture);
+                    self.things.boards.loaded(&which, &mut picture);
+                    self.hud.loaded(&which, &mut picture);
+                    self.gear.dem.backs.loaded(&which, &mut picture);
+                    self.deeps.loaded(&which, &mut picture);
                     self.gallery.loaded(which, picture);
                     continue;
                 }
@@ -469,6 +596,16 @@ impl Field {
                     self.company.ui.loaded(file, picture);
                     continue;
                 }
+                Loaded::Air(map, air) => {
+                    if let Some(place) = self.place.as_mut().filter(|_| map == self.map) {
+                        place.scenery.change(&mut place.land, air, renderer);
+                    }
+                    continue;
+                }
+                Loaded::Ship(ticket, models) => {
+                    self.garden.ship.arrive(ticket, models, renderer);
+                    continue;
+                }
                 Loaded::Figure(ticket, figure) => {
                     let others = self.others.values_mut().map(|(_, actor)| actor);
                     let mut rest = Some(figure);
@@ -476,9 +613,8 @@ impl Field {
                         let Some(figure) = rest.take() else { break };
                         rest = actor.arrive(ticket, figure, renderer);
                     }
-                    if let Some(figure) = rest {
-                        self.doll.arrive(ticket, figure, renderer);
-                    }
+                    let rest = rest.and_then(|f| self.doll.arrive(ticket, f, renderer));
+                    self.figure_arrived(ticket, rest, renderer);
                     continue;
                 }
             }
@@ -486,6 +622,7 @@ impl Field {
             actions.extend(
                 music
                     .and_then(|p| p.land.environment.music)
+                    .filter(|_| !self.deeps.keeps_music())
                     .map(Action::Music),
             );
             for news in std::mem::take(&mut self.early) {
@@ -510,19 +647,27 @@ impl Field {
         self.ground.clear();
         self.camera.enter(land.environment.open_sky);
         let scenery = land.upload(renderer);
+        self.things.trains = Trains::new(&land.machines, renderer);
         self.hud
             .enter(self.texts.map(self.map), land.picture.clone());
         self.company.world.enter(&land.map);
+        self.edge.garden = land.garden;
         self.place = Some(Place {
             noises: Noises::new(&land.environment.noises, &land.map),
             land,
             scenery,
             player,
         });
-        let map = self.map;
+        self.arrive_depths(tables);
+        // Each copy of these has the people of the first one (`0x8d93c0`).
+        let map = match self.map / 1_000_000 {
+            50..=70 | 75 | 90..=92 => self.map / 1000 * 1000,
+            _ => self.map,
+        };
         for npc in tables.npcs.iter().filter(|n| n.shown && n.map == map) {
             self.npc(npc, None, None, tables);
         }
+        self.arrive_on_board();
     }
 
     fn npc(&mut self, npc: &Npc, at: Option<Spot>, number: Option<u16>, tables: &Tables) {
@@ -568,6 +713,15 @@ impl Field {
 
     /// Something from the map server.
     pub fn news(&mut self, news: News, tables: &Tables) -> Vec<Action> {
+        if let News::Depths(told) = &news {
+            if self.deeps.waits(told) {
+                self.early.push(news);
+                return Vec::new();
+            }
+            if matches!(told, depths::Told::Start { .. } | depths::Told::Time(_)) {
+                return self.happen(news, tables);
+            }
+        }
         let Some(place) = &mut self.place else {
             self.early.push(news);
             return Vec::new();
@@ -615,10 +769,23 @@ impl Field {
         let news = match news {
             News::Fight(fight) => return self.fight(fight, tables),
             News::Skill(skill) => return self.skill(skill, tables),
-            News::World(world) => {
-                self.world(world, tables);
-                return Vec::new();
+            News::World(told) => return self.hear_world(told, tables),
+            News::Possession(possession) => {
+                let mine = match &possession {
+                    Possession::Begins { guest, seat } | Possession::Ends { guest, seat, .. } => {
+                        [*guest, seat.host].contains(&self.id)
+                    }
+                    _ => false,
+                };
+                // `0x7303b0`
+                let closed = mine.then(|| self.cards.close(&mut self.desktop));
+                let mut actions = self.manage(closed.flatten(), tables);
+                actions.extend(self.possession(possession));
+                return actions;
             }
+            News::Garden(told) => return self.hear_garden(told, tables),
+            News::Depths(told) => return self.hear_depths(told, tables),
+            News::War(war) => return self.hear_war(war, tables),
             news => news,
         };
         let Some(place) = &mut self.place else {
@@ -628,31 +795,46 @@ impl Field {
         let loader = &mut self.loader;
         match news {
             News::Me(me) => {
+                let seat = me.seat;
+                self.company.ui.waits.special = me.special;
+                let wait = match me.character.wait {
+                    0 => self.look.wait,
+                    row => row,
+                };
                 self.look = Character {
                     level: self.look.level,
+                    wait,
                     ..me.character
                 };
                 self.outfit.pictures = me.outfit.pictures;
+                // `0x85bfb0`. The packet does not tell the side.
+                self.own.camp.modes = me.camp.modes;
                 self.dress(tables);
                 let place = self.place.as_mut();
                 place
                     .into_iter()
                     .for_each(|p| p.player.walker.turn(i32::from(me.spot.direction) * 45));
                 self.set_speed(me.speed);
+                self.sit(self.id, seat);
             }
+            News::Daily(daily) => self.menu.daily = daily,
             News::MySpeed(speed) => self.set_speed(speed),
             News::MyLevels(levels) => {
                 self.look.level = levels.level;
                 self.values.left = None;
-                self.hud.own.levels = levels;
+                self.me.levels = levels;
             }
-            News::MyJob { job, joint } => (self.hud.own.job, self.hud.own.joint) = (job, joint),
+            News::MyJob { job, joint, dual } => {
+                (self.me.job, self.me.joint) = (job, joint);
+                self.me.dual = dual;
+                self.learnt.work(joint, dual);
+            }
             News::Points {
                 actor,
                 most,
                 points,
             } if actor == self.id => {
-                let own = &mut self.hud.own;
+                let own = &mut self.me;
                 match most {
                     true => own.most = points,
                     false => {
@@ -666,7 +848,7 @@ impl Field {
                 }
             }
             News::Points { .. } => {}
-            News::Experience(shares) => self.hud.own.shares = shares,
+            News::Experience(shares) => self.me.shares = shares,
             News::Say { actor, text } => self.hear(actor, &text),
             News::Group {
                 audience,
@@ -677,7 +859,7 @@ impl Field {
                     Audience::Party => PARTY_CHAT,
                     _ => RING_CHAT,
                 };
-                if !self.hud.forbids(&text) {
+                if !self.hud.forbids(&text) && !self.company.circle.bonds.blocks(&name) {
                     if id == PARTY_CHAT {
                         self.say_to_party(&name, &text);
                     }
@@ -722,7 +904,10 @@ impl Field {
                     let walker = &mut player.walker;
                     match jumps(kind) {
                         true => follow(walker, map, point(x, z), degrees, kind),
-                        false => walker.go(point(x, z), gait(kind), degrees.map(i32::from)),
+                        false => {
+                            walker.go(point(x, z), gait(kind), degrees.map(i32::from));
+                            walker.rush = rush(kind);
+                        }
                     }
                 } else if let Some((walker, _)) = self.others.get_mut(&actor) {
                     follow(walker, map, point(x, z), degrees, kind);
@@ -767,17 +952,25 @@ impl Field {
                 self.others.insert(actor, (walker, someone));
             }
             News::Info(info) => return self.info(*info, tables),
+            News::Partner(partner) => return self.hear_partner(partner, tables),
             News::Dress { actor, outfit } if actor == self.id => {
                 self.outfit = outfit;
-                self.dress(tables);
+                if self.dress(tables) {
+                    self.shows
+                        .effects
+                        .start(Start::on(pets::OFF, actor, GENERAL));
+                }
             }
-            News::Dress { actor, outfit } => {
-                if let Some((_, actor)) = self.others.get_mut(&actor)
+            News::Dress { actor: id, outfit } => {
+                if let Some((_, actor)) = self.others.get_mut(&id)
                     && let Some(Body::Person(look, _)) = &actor.body
                 {
                     let look = look.clone();
                     actor.set = tables.set(&look, &outfit);
                     actor.dress(Body::Person(look, outfit), tables, loader);
+                    if actor.ride(tables, loader) {
+                        self.shows.effects.start(Start::on(pets::OFF, id, GENERAL));
+                    }
                 }
             }
             News::Motion {
@@ -798,6 +991,8 @@ impl Field {
                 self.asks.forget(actor);
                 self.others.remove(&actor);
                 self.shows.vanish(actor);
+                self.pets.forget(actor);
+                self.golems.all.remove(&actor);
             }
             News::ShowNpc { npc, at, motion } => {
                 let known = tables.npcs.iter().find(|n| n.id == npc);
@@ -816,7 +1011,9 @@ impl Field {
                 | Script::Jingle(_)
                 | Script::StopJingle
                 | Script::StopMusic
-                | Script::MusicVolume(_)),
+                | Script::MusicVolume(_)
+                | Script::Voice { .. }
+                | Script::StopVoice(_)),
             ) => return vec![Action::Script(script)],
             News::Script(Script::Picture {
                 file, size, title, ..
@@ -828,8 +1025,12 @@ impl Field {
                 self.desktop.close(gallery::WINDOW);
                 self.gallery.close();
             }
-            // TODO: a pet stays in sight, add with pets.
-            News::Script(Script::Hide(on)) => self.hidden = on,
+            News::Script(Script::Hide { pet, on }) => {
+                self.hidden = on;
+                if pet {
+                    self.hide_pet(on);
+                }
+            }
             News::Script(Script::Dress { npc, pict }) => {
                 if let Some((_, actor)) = self.others.get_mut(&npc) {
                     actor.dress(Body::Creature(pict), tables, loader);
@@ -865,7 +1066,10 @@ impl Field {
                 let known = lying.source == self.id || self.others.contains_key(&lying.source);
                 self.ground.appear(*lying, map, known);
             }
-            News::Ground(Lies::Vanish(id)) => self.ground.vanish(id),
+            News::Ground(Lies::Vanish(id)) => {
+                self.ground.vanish(id);
+                self.guided_there(id);
+            }
             // Somebody else was faster (`0x8654e0`).
             News::Carried(Carried::PickedUp(id, -1)) => self.ground.vanish(id),
             News::Carried(Carried::PickedUp(_, code)) if !matches!(code, -99 | -16..=0) => {
@@ -880,6 +1084,13 @@ impl Field {
                 self.message = Some(format!("drop_item, error code [ {code}]"));
             }
             News::Carried(carried) => {
+                let mut carried = carried;
+                crate::machine::apart(&mut carried, &self.bag, tables);
+                if let Carried::Remove(id) | Carried::Count(id, _) = carried
+                    && self.bag.get(id).is_none()
+                {
+                    self.garden.windows.changed(&carried);
+                }
                 for (name, number) in self.bag.hear(carried) {
                     let text = self.texts.get(&name);
                     let text = match number {
@@ -891,15 +1102,39 @@ impl Field {
                     }
                 }
             }
+            News::Craft(news) => return self.hear_craft(news, tables),
             News::Goods(goods) => {
                 let (desktop, texts) = (&mut self.desktop, &self.texts);
                 self.shop.hear(&goods, &self.bag, desktop, texts);
                 let mut deeds = self.storage.hear(goods.clone(), desktop, texts);
                 self.company.circle.trading &= goods != Goods::TradeOver;
-                let (own, bag) = (&self.own.name, &mut self.bag);
-                deeds.extend(self.trade.hear(goods, own, bag, desktop, texts));
+                if let Goods::TakenOut(result) | Goods::PutIn(result) = goods {
+                    deeds.extend(self.garden.answer(result, desktop, texts));
+                }
+                deeds.extend(self.trade.hear(goods, &self.own.name, desktop, texts));
                 self.company.circle.trading |= self.trade.open();
                 return self.manage(deeds, tables);
+            }
+            News::Mall(news) => {
+                let deeds = self.mall.hear(news, &mut self.desktop, &self.texts);
+                return self.manage(deeds, tables);
+            }
+            News::Face(-1) => {
+                let line = self.texts.get("GAME_FACECHANGEVIEW_USE_ERR_0");
+                self.hud.log(SYSTEM, "", line);
+            }
+            News::Face(0) => {
+                if let Some(item) = self.bag.get(self.stock.switcher) {
+                    self.fitting.close(&mut self.desktop);
+                    let (id, kind) = (item.id, item.kind);
+                    self.tryon.change(id, kind, &mut self.desktop, &self.texts);
+                }
+            }
+            News::Face(_) => {}
+            News::Iris(news) => {
+                let about = (&self.bag, tables, self.texts.as_ref());
+                let deed = self.cards.hear(news, &mut self.desktop, about);
+                return self.manage(deed, tables);
             }
             News::Stats(Stats::Attack { actor, kind }) => {
                 if actor == self.id {
@@ -915,16 +1150,29 @@ impl Field {
             }
             News::Social(social) => return self.hear_social(social, tables),
             News::Quest(quest) => return self.hear_quest(quest, tables),
+            News::Stall(stall) => return self.hear_stall(stall, tables),
+            News::Bond(bond) => self.hear_bond(bond),
+            News::Dem(news) => return self.hear_dem(news, tables),
+            News::Dual(news) => return self.hear_dual(news, tables),
+            News::Recycle(news) => return self.hear_recycle(news, tables),
+            News::Journey(told) => self.hear_journey(told, tables),
+            News::Own(own) => self.hear_own_things(own, tables),
             // The queue has all others.
-            News::Script(_) | News::Fight(_) | News::Skill(_) | News::World(_) => {}
+            News::Script(_)
+            | News::Fight(_)
+            | News::Skill(_)
+            | News::World(_)
+            | News::War(_)
+            | News::Garden(_)
+            | News::Possession(_)
+            | News::Depths(_) => {}
             // The client reads whether it repeats and how loud it is, and uses neither.
             News::Music { song, .. } => {
                 let own = place.land.environment.music;
                 let song = Some(song).filter(|&s| s as i32 >= 0).or(own);
                 return vec![song.map_or(Action::Script(Script::StopMusic), Action::Music)];
             }
-            News::MayLeave(0) => self.leaving = Some(LEAVE_SECONDS),
-            News::MayLeave(_) => {}
+            News::MayLeave(answer) => return self.may_leave(answer).into_iter().collect(),
         }
         Vec::new()
     }
@@ -932,8 +1180,10 @@ impl Field {
     /// What the player does with items, with the mouse and by waiting.
     fn use_items(&mut self, dt: f32, tables: &Tables, text: &Text) -> Vec<stock::Deed> {
         // An attack or a skill also keeps the hands full (`0x914eb0`).
-        let fights = self.hunt.waiting || self.own.fight.holds();
-        let busy = self.busy() || self.hud.own.points[0] == 0 || fights;
+        let (hunt, own) = (&self.hunt, &self.own.fight);
+        let fights = hunt.waiting || own.holds() || own.words[0] & fight::OUT_OF_BODY != 0;
+        let busy = self.busy() || self.me.points[0] == 0 || fights || self.waits();
+        self.keep_hands_off(tables);
         let state = (self.id, self.look.gender, busy, self.keys.control);
         let wearer = self.wearer();
         let mut shelf = Shelf {
@@ -946,64 +1196,91 @@ impl Field {
         };
         // The windows that take something out of the bag come before the bag.
         let mut deeds = self.trade.mouse(&mut self.desktop, &mut shelf, text);
+        deeds.extend(self.things.boards.mouse(&mut self.desktop, &shelf));
         deeds.extend(self.storage.mouse(&mut self.desktop, &mut shelf, text));
+        let windows = &mut self.garden.windows;
+        deeds.extend(windows.mouse(&mut self.desktop, &mut shelf, text));
+        deeds.extend(self.stalls.mouse(&mut self.desktop, &mut shelf, text));
+        deeds.extend(self.golems.mouse(&mut self.desktop, &mut shelf, text));
+        (self.wars.recycling).mouse(&mut self.desktop, &mut shelf, text);
+        let said = self.stalls.message.take().or(self.golems.message.take());
+        self.message = said.or(self.message.take());
         self.storage.update(dt);
+        deeds.extend(self.use_partner(dt, tables));
+        deeds.extend(self.gear_mouse(dt, tables, text));
+        self.dress_machine(tables);
         if let Some(place) = &self.place {
             let (desktop, loader) = (&mut self.desktop, &mut self.loader);
-            self.doll
-                .update(dt, &self.own, &place.land.map, desktop, tables, loader);
+            let control = self.keys.control;
+            self.doll.update(
+                dt,
+                &self.own,
+                control,
+                &place.land.map,
+                desktop,
+                (tables, loader),
+            );
         }
-        let own = &self.hud.own;
-        let asked = self
-            .status
-            .update(dt, own, &mut self.values, &mut self.desktop);
+        self.show_figures(dt, tables);
+        let own = &self.me;
+        let asked = self.status.update(dt, own, &self.values, &mut self.desktop);
         deeds.extend(asked);
         if let Some((window, control, id)) = self.look_at.take() {
             let item = match window {
                 STORAGE => self.storage.item(id).cloned(),
+                garden_ui::STORE => self.garden.windows.item(id).cloned(),
                 TRADE => (self.trade.item(control, id).or_else(|| self.bag.get(id))).cloned(),
                 stock::ITEMS | stock::EQUIPMENT => self.bag.get(id).cloned(),
                 bar::WINDOW => self.bar.item(id, &self.bag).cloned(),
                 LOOK => self.company.worn.item(id).cloned(),
+                crate::partner_ui::DETAIL => Some(stock::as_new(id, tables)),
+                chip_shop::WINDOW => Some(ChipShop::item(id, tables)),
+                demic::WINDOW => {
+                    let kind = self.gear.demic.item(id, tables);
+                    kind.map(|kind| stock::as_new(kind, tables))
+                }
+                _ if gear::owns(window) => self.bag.get(id).cloned(),
                 _ if shop::WINDOWS.contains(&window) => self.shop.item(id, &self.bag, tables),
-                // TODO: skills have a window like this too (`0x68a950`), add it with that.
-                _ => None,
+                _ if mall::WINDOWS.contains(&window) => self.mall.item(id, tables),
+                _ if cards::WINDOWS.contains(&window) => self.cards.item(id, &self.bag, tables),
+                _ if stall::WINDOWS.contains(&window) => self.stalls.item(window, id, &self.bag),
+                crate::recycle::DELIVERY => self.bag.get(id & !stall::CHOSEN).cloned(),
+                _ if golem::WINDOWS.contains(&window) => {
+                    self.golems.item(window, control, id, &self.bag, tables)
+                }
+                _ => self.made_of(window, control, id, tables),
             };
-            if let Some(item) = item {
+            if !self.look_at_cube(window, item.clone(), id, tables)
+                && let Some(item) = item
+            {
                 self.details.show(item, &mut self.desktop, &self.texts);
             }
+            let skill = match (window, self.bar.get(id)) {
+                (skills::WINDOW, _) => self.book.at(control),
+                (bar::WINDOW, Some(bar::Entry::Skill(id, level))) => Some((id, level)),
+                _ => None,
+            };
+            if let Some(skill) = skill {
+                let right = self.bag.worn(0xE).and_then(|i| tables.items.get(&i.kind));
+                let weapon = (self.weapon(), right.is_some_and(|r| r.two_handed));
+                self.skill_info
+                    .show(skill, weapon, &mut self.desktop, &self.texts);
+            }
         }
-        let (bag, desktop) = (&mut self.bag, &mut self.desktop);
+        deeds.extend(self.place_from_bag(busy, tables));
+        self.bag.pass(dt);
+        let (bag, desktop) = (&self.bag, &mut self.desktop);
+        self.change.mouse(desktop);
+        deeds.extend(self.change.together.mouse(desktop, bag, &self.texts));
         self.stock
             .mouse(bag, desktop, state, tables, &self.texts, text, &mut deeds);
         deeds.extend(self.stock.update(dt, bag, desktop));
         deeds.extend(self.shop.mouse(desktop, bag, tables, &self.texts));
+        deeds.extend(self.mall.mouse(desktop, bag, tables, &self.texts));
+        let letters = (self.texts.as_ref(), text);
+        deeds.extend(self.tryon.left(desktop));
+        deeds.extend(self.cards.mouse(dt, desktop, (bag, tables), letters));
         deeds
-    }
-
-    /// Skills and items that were clicked twice, or are on a key.
-    fn use_shortcuts(&mut self, tables: &Tables, text: &Text) -> Vec<Action> {
-        let desktop = &mut self.desktop;
-        let packets = match self.bar.mouse(&self.bag, desktop) {
-            Some(bar::Entry::Skill(id, level)) if self.book.knows(id) => self.use_skill(id, level),
-            Some(bar::Entry::Skill(..)) => {
-                let line = self.texts.get("GAME_SKILL_USE_ERR_NOTSTATE").to_owned();
-                self.notice(line);
-                Vec::new()
-            }
-            Some(bar::Entry::Item(kind)) => {
-                // As with two clicks on it in the bag, but never into a warehouse or a trade.
-                let item = bar::item(kind, &self.bag).map(|id| (bar::WINDOW, id));
-                desktop.twice = item.or(desktop.twice);
-                Vec::new()
-            }
-            Some(bar::Entry::Gesture(key)) => {
-                let word = tables.words.gesture(key).map_or("", |g| g.word());
-                return self.say(0, word, tables, text);
-            }
-            None => Vec::new(),
-        };
-        packets.into_iter().map(Action::Send).collect()
     }
 
     fn manage(
@@ -1021,9 +1298,25 @@ impl Field {
                     actions.extend(self.choose_for(item, ground).map(Action::Send));
                 }
                 stock::Deed::Many(purpose @ (Purpose::HandOver | Purpose::TakeBack), id, n) => {
-                    let why = self.trade.put(purpose, id, n, &mut self.bag, tables);
-                    let why = why.map(|name| self.texts.get(name).to_owned());
-                    self.message = why.or(self.message.take());
+                    match self.trade.put(purpose, id, n, &self.bag, tables) {
+                        Some(Ok(change)) => self.bag.apply(change, tables),
+                        Some(Err(why)) => self.message = Some(self.texts.get(why).to_owned()),
+                        None => {}
+                    }
+                }
+                stock::Deed::Bag(change) => self.bag.apply(change, tables),
+                stock::Deed::Untried(packet) => {
+                    self.values.preview = None;
+                    actions.extend(packet.map(Action::Send));
+                }
+                stock::Deed::Many(Purpose::Chips, id, n) => self.gear.demic.stack(id, n, tables),
+                stock::Deed::Many(Purpose::CostLimit, _, n) => {
+                    let deed = self.gear.dem.raise(n, &mut self.desktop);
+                    actions.extend(self.manage(deed, tables));
+                }
+                stock::Deed::Many(Purpose::Shop(window, into), id, n) => {
+                    let deed = self.carry_goods((window, into), id, n, tables);
+                    actions.extend(self.manage(deed, tables));
                 }
                 stock::Deed::Many(purpose, id, n) => {
                     let (bag, n) = (&self.bag, n.into());
@@ -1037,28 +1330,56 @@ impl Field {
 
     /// Whether a script or a trade has the player (`0x88c010`, `0x91cd30`).
     fn busy(&self) -> bool {
-        self.event.busy() || self.trade.open()
+        self.event.busy() || self.trade.open() || self.mall.open()
     }
 
-    /// The windows with items that close on another map and with death (`0x6074f0`).
+    /// The windows that close on another map and with death (`0x6074f0`).
     fn close_deals(&mut self, tables: &Tables) -> Vec<Action> {
         let desktop = &mut self.desktop;
         self.stock.close_questions(desktop);
+        // `0x74c950`
+        desktop.close(item_change::WINDOW);
+        fusion::WINDOWS.iter().for_each(|id| desktop.close(*id));
+        for id in [
+            crate::cube_ui::CUBE,
+            LOOK,
+            crate::navi::LIST,
+            crate::icons::WINDOW,
+        ] {
+            desktop.close(id);
+        }
+        self.tryon.close(desktop);
+        let crafts = self.crafts.close(desktop);
+        let mut actions = self.refined(crafts, tables);
+        self.stop_placing();
+        let desktop = &mut self.desktop;
         let deeds = [
             self.shop.close(desktop),
+            self.mall.close(desktop),
+            self.cards.close(desktop),
             self.storage.close(desktop),
-            self.trade.close(&mut self.bag, desktop),
+            self.garden.windows.close(desktop),
+            self.trade.close(desktop),
         ];
         self.company.circle.trading = false;
-        self.manage(deeds.into_iter().flatten(), tables)
+        self.bag.offered.clear();
+        // `0x7fe550`
+        self.guests.ui.close(desktop);
+        let mut others = self.stalls.close(desktop);
+        others.extend(self.golems.close(desktop));
+        others.extend(self.gear.close(desktop));
+        others.extend(self.wars.recycling.close(desktop));
+        actions.extend(self.manage(deeds.into_iter().flatten().chain(others), tables));
+        actions
     }
 
     fn wearer(&self) -> Wearer {
         Wearer {
             race: self.look.race,
             gender: self.look.gender,
-            job: self.hud.own.job,
-            level: self.hud.own.levels.level as i32,
+            job: self.me.job,
+            dual: self.me.dual,
+            level: self.me.levels.level as i32,
             reborn: self.look.rebirth,
             base: self.values.base,
         }
@@ -1083,8 +1404,17 @@ impl Field {
             None if id == self.id => self.own.name.clone(),
             None => return,
         };
-        self.company.say(id, text, false);
-        self.hud.log(actor, &name, text);
+        if self.company.circle.bonds.blocks(&name) {
+            return;
+        }
+        let [over_head, logged] = self.pets.heard(id, self.id);
+        if over_head {
+            self.company.say(id, text, false);
+        }
+        // Whose name has not come yet is not in the log (`0x882c00`).
+        if logged && !name.is_empty() {
+            self.hud.log(actor, &name, text);
+        }
     }
 
     /// Calls leaving off.
@@ -1103,9 +1433,23 @@ impl Field {
         }
     }
 
+    fn toggle_map(&mut self) {
+        if !self.hud.toggle_map(&mut self.desktop) {
+            self.notice(self.texts.get("GAME_MINIMAP_OPENERROR").to_owned());
+        }
+    }
+
     /// The status brings the large equipment window with it (`0x7e8f20`).
     fn toggle_status(&mut self) {
+        // And takes it along when they stick together (`0x7ed570`).
+        if self.desktop.window(status_ui::STATUS).is_some() && self.dock.side != Side::Free {
+            self.desktop.close(stock::EQUIPMENT);
+        }
         self.status.toggle(&mut self.desktop, &self.texts);
+        self.bring_equipment();
+    }
+
+    fn bring_equipment(&mut self) {
         let status = self
             .desktop
             .window(status_ui::STATUS)
@@ -1126,15 +1470,17 @@ impl Field {
         }
     }
 
-    /// The own character has another look.
-    fn dress(&mut self, tables: &Tables) {
+    /// The own character has another look. Gives whether it got off what it rode.
+    fn dress(&mut self, tables: &Tables) -> bool {
         self.own.set = tables.set(&self.look, &self.outfit);
         let body = Body::Person(Box::new(self.look.clone()), self.outfit.clone());
         self.own.dress(body, tables, &mut self.loader);
+        self.own.ride(tables, &mut self.loader)
     }
 
-    fn info(&mut self, info: Info, tables: &Tables) -> Vec<Action> {
+    fn info(&mut self, mut info: Info, tables: &Tables) -> Vec<Action> {
         let next = self.asks.answered();
+        self.pets.see(&info, self.id);
         let own = info.actor == self.id;
         let someone = match self.others.get_mut(&info.actor) {
             Some((walker, actor)) => Some((walker.gait.is_some(), actor)),
@@ -1151,15 +1497,19 @@ impl Field {
                 let start = Start::on(show::FORM, info.actor, GENERAL);
                 self.shows.effects.start(start);
             }
+            // Without a row nothing changes (`0x85bfb0`).
+            if let (Some(Body::Person(before, _)), 0) = (&actor.body, info.character.wait) {
+                info.character.wait = before.wait;
+            }
             actor.name.clone_from(&info.character.name);
             (actor.party, actor.ring) = (info.party, info.ring);
-            actor.person = info.person;
+            (actor.person, actor.camp) = (info.person, info.camp);
             actor.scale = info.size as f32 * 0.001;
             let body = match info.character.race {
                 // A creature has its picture where others wear something on the head.
                 0xFF => {
                     let pict = info.outfit.pictures.first().copied().unwrap_or(0);
-                    actor.set = tables.partner_set(pict);
+                    actor.set = self.pets.set(info.actor, &info.outfit, tables);
                     Body::Creature(pict)
                 }
                 _ => {
@@ -1184,6 +1534,7 @@ impl Field {
                 actor.perform(motion, repeat, 10, walks, tables, &mut self.loader);
             }
             actor.dress(body, tables, &mut self.loader);
+            actor.ride(tables, &mut self.loader);
         }
         next.map(|actor| Action::Send(map::ask_actor(actor)))
             .into_iter()
@@ -1214,9 +1565,10 @@ impl Field {
         let map = &self.place.as_ref()?.land.map;
         let (eye, rays) = (self.camera.eye(), self.rays());
         let away = |walker: &Walker| walker.position(map).distance(eye);
-        let all = self.others.iter().filter(|(_, (walker, actor))| {
+        let all = self.others.iter().filter(|(id, (walker, actor))| {
             let (at, turned) = (walker.position(map), walker.rotation());
-            self.can_be_clicked(actor) && rays.iter().any(|&way| actor.hit(at, turned, eye, way))
+            self.can_be_clicked(**id, actor)
+                && rays.iter().any(|&way| actor.hit(at, turned, eye, way))
         });
         let nearest = all.min_by(|(_, a), (_, b)| away(&a.0).total_cmp(&away(&b.0)));
         nearest.map(|(id, _)| *id)
@@ -1259,7 +1611,8 @@ impl Field {
                 _ => pointer::CLOSED,
             }
         };
-        (row, (!self.desktop.dragging()).then(kind))
+        let stays = self.desktop.dragging() || self.on_furniture(tables);
+        (row, (!stays).then(kind))
     }
 
     /// The lines from the eye through the mouse and right beside it.
@@ -1283,17 +1636,23 @@ impl Field {
     }
 
     /// Picks an item up, or goes there first (`0x91d410`).
-    fn take(&mut self, id: u32) -> Vec<Vec<u8>> {
+    fn take(&mut self, id: u32, tables: &Tables) -> Vec<Vec<u8>> {
         let bound = self.bound();
         self.hunt.order = Order::None;
         let (Some(place), Some(there)) = (&mut self.place, self.ground.cell(id)) else {
             return Vec::new();
         };
-        if !self.event.can_start() || self.trade.open() || self.own.fight.dead() {
+        if !self.event.can_start()
+            || self.trade.open()
+            || self.own.fight.dead()
+            || self.own.fight.words[0] & fight::NO_HANDS != 0
+            || self.own.seat.is_some()
+        {
             return Vec::new();
         }
         let (own, range) = (place.player.walker.cell(), ground::range(id));
         if (own.0 - there.0).abs().max((own.1 - there.1).abs()) <= range {
+            self.keep_word(id, tables);
             return vec![item::pick_up(id)];
         }
         let map = &place.land.map;
@@ -1311,7 +1670,14 @@ impl Field {
 
     /// Talks to an NPC, or goes there first (`0x912c60`).
     fn talk(&mut self, npc: u32) -> Vec<Vec<u8>> {
-        let mut packets = vec![script::PEACE.to_vec()];
+        if self.own.seat.is_some() {
+            return Vec::new();
+        }
+        // Not for what starts an event (`0x9129d0`).
+        let mut packets = match self.garden.starts_event(npc) {
+            true => Vec::new(),
+            false => vec![script::PEACE.to_vec()],
+        };
         let hunt = &mut self.hunt;
         (hunt.lock, hunt.order, hunt.target) = (false, Order::None, Some(npc));
         let (Some(place), Some((walker, _))) = (&mut self.place, self.others.get(&npc)) else {
@@ -1320,6 +1686,7 @@ impl Field {
         if !self.event.can_start()
             || self.trade.open()
             || self.own.fight.state != fight::State::Free
+            || self.own.fight.words[0] & fight::OUT_OF_BODY != 0
         {
             return packets;
         }
@@ -1329,11 +1696,12 @@ impl Field {
             || matches!(id / 10_000_000, 8 | 12)
             || id / 10_000 == 9200;
         let range = if narrow { 1 } else { 3 };
+        let (event, range) = self.garden.event_of(npc, range);
         let (own, there) = (place.player.walker.cell(), walker.cell());
         if (own.0 - there.0).abs().max((own.1 - there.1).abs()) <= range {
             packets.extend(place.player.stay(map));
-            packets.push(map::touch(npc));
-            self.event.start(npc);
+            packets.push(map::touch(event));
+            self.event.start(event);
         } else if let Some(cell) = fight::approach(map, own, there, range) {
             place.player.go(map.centre(cell).into());
             self.hunt.order = Order::Talk(npc);
@@ -1365,10 +1733,14 @@ impl Field {
     }
 
     pub fn right_button(&mut self, down: bool) {
+        if self.turn_piece(down) {
+            return;
+        }
         if !down {
             self.turn_camera(self.dt);
             self.camera.release();
             self.doll.release();
+            self.turn_figures(false);
             // Not if it turned the camera (`0x91b8a0`). Whoever aims has no menu.
             if self.hunt.right_at == self.desktop.cursor && !self.unchoose() {
                 self.company.clicked = self.state == State::Playing;
@@ -1377,16 +1749,21 @@ impl Field {
         }
         (self.hunt.right_at, self.hunt.lowers) = (self.desktop.cursor, true);
         self.doll.press(&mut self.desktop);
+        self.turn_figures(true);
         if let Some((window, control)) = self.desktop.under() {
             // An item says more about itself (`0x741460`).
-            let item = control.and_then(|c| slot_item(&mut self.desktop, window, c));
+            let item = self.desktop.item_under();
+            // A skill that cannot be used is no item, but has a window.
+            let other = matches!(window, skills::WINDOW | crate::exchange::WINDOW);
+            let item = item.or(other.then_some(0));
             self.look_at = item.zip(control).map(|(id, c)| (window, c, id));
+            self.edge.right_click(&self.desktop, &self.bag);
             return;
         }
         let (x, y) = self.desktop.cursor;
         let near = |(a, b): (i32, i32)| (a - x).abs() <= 2 && (b - y).abs() <= 2;
         match self.mouse.right.take() {
-            Some((_, at)) if near(at) => self.camera.turn_to(0.0),
+            Some((_, at)) if near(at) => self.camera.turn_to(self.camera.north()),
             _ => self.mouse.right = Some((DOUBLE_CLICK_SECONDS, (x, y))),
         }
         self.camera.press((x as f32, y as f32));
@@ -1412,11 +1789,23 @@ impl Field {
             self.mouse.wheel = up;
         }
         self.doll.wheel(up, &mut self.desktop);
+        self.wheel_figures(up);
+        self.gear.dem.wheel(up, &mut self.desktop);
     }
 
     pub fn key(&mut self, key: NamedKey, down: bool) {
         if down && self.desktop.active() == Some(LINE) {
             self.hud.recall(key, &mut self.desktop);
+        }
+        if down && key == NamedKey::ArrowUp {
+            self.company.ui.recall(&mut self.desktop);
+        }
+        if down && self.desktop.active() == Some(CATALOGUE) {
+            self.guests.ui.key(key);
+        }
+        if down {
+            self.journey.note.key(key, &mut self.desktop);
+            self.wars.defence.pressed = Some(key);
         }
         if let Some(n) = BAR_KEYS.iter().position(|k| *k == key) {
             self.bar.key(n, down && self.state == State::Playing);
@@ -1439,12 +1828,17 @@ impl Field {
         self.bar.hold(control, alt);
     }
 
+    pub fn shift(&mut self, down: bool) {
+        self.keys.shift = down;
+    }
+
     /// No key and no button is down any more, as far as one can know.
     pub fn lose_focus(&mut self) {
         self.keys = Keys::default();
         self.bar.hold(false, false);
         self.camera.release();
         self.doll.release();
+        self.turn_figures(false);
         self.mouse = Mouse::default();
         self.hunt.held = false;
     }
@@ -1462,21 +1856,26 @@ impl Field {
         let button = |id, y, v| {
             Control::button(id, [18, y, 200, 19], Sheet::Leave, (0, v)).looks([0, 1, 2, 3, 0])
         };
+        let more = if self.golems.ordered { 27 } else { 0 };
         let mut window = Window {
             id: QUIT,
-            at: ((width - 236) / 2, (height - 82) / 2),
-            size: (236, 82),
+            at: ((width - 236) / 2, (height - 82 - more) / 2),
+            size: (236, 82 + more),
+            plain: true,
             modal: true,
             controls: vec![button(RESUME, 18, 76), button(LOG_OUT, 45, 0)],
             ..Default::default()
         };
+        if self.golems.ordered {
+            window.controls.push(button(AS_GOLEM, 72, 152));
+        }
         window.focus_on(RESUME);
         self.desktop.open(window);
     }
 
     /// Escape: closes the question, or takes the keys from a window, or asks.
     pub fn escape(&mut self) {
-        if self.unchoose() {
+        if self.unchoose() || self.stop_placing() {
             return;
         }
         if self.desktop.window(QUIT).is_some() || self.desktop.idle() {
@@ -1485,14 +1884,17 @@ impl Field {
         self.desktop.leave();
     }
 
-    /// A letter that no window takes.
     /// A digit of the number pad.
     pub fn pad(&mut self) {
         self.stock.pad(&mut self.desktop);
     }
 
-    pub fn begin_line(&mut self) {
-        if self.state == State::Playing && self.desktop.idle() {
+    /// A letter that no field takes.
+    pub fn begin_line(&mut self, letters: &str) {
+        if self.state == State::Playing
+            && !self.desktop.takes(letters)
+            && !self.company.ui.begin_whisper(&mut self.desktop)
+        {
             self.hud.begin(&mut self.desktop);
         }
     }
@@ -1503,6 +1905,37 @@ impl Field {
         tables: &Tables,
         text: &Text,
     ) -> Vec<Action> {
+        if journey::owns(window) {
+            return self.use_journey((window, control), tables, text);
+        }
+        if edge::WINDOWS.contains(&window) {
+            let used = (window, control);
+            let deed = self.edge.command(used, &mut self.desktop, &self.bag);
+            match deed {
+                // Like two clicks on it in the shortcut bar.
+                Some(edge::Deed::Use(id)) => self.desktop.twice = Some((bar::WINDOW, id)),
+                Some(edge::Deed::Line(name)) => self.notice(self.texts.get(name).to_owned()),
+                Some(edge::Deed::Map) => self.toggle_map(),
+                Some(edge::Deed::Status) => self.toggle_status(),
+                None => {}
+            }
+            return Vec::new();
+        }
+        if cards::WINDOWS.contains(&window) || (window, control) == (INFO, cards::BUTTON) {
+            return self.use_cards((window, control), tables, text);
+        }
+        if tryon::WINDOWS.contains(&window) {
+            return self.use_tryon((window, control), tables, text);
+        }
+        if mall::WINDOWS.contains(&window) {
+            return self.use_malls((window, control), tables, text);
+        }
+        if self.use_depths((window, control), tables) {
+            return Vec::new();
+        }
+        if let Some(actions) = self.use_wars((window, control), tables, text) {
+            return actions;
+        }
         if window >= menu::STRIP {
             let (race, used) = (self.look.race, (window, control));
             let chosen = self.company.row.take().or_else(|| {
@@ -1512,6 +1945,17 @@ impl Field {
             match chosen {
                 Some(menu::OPTIONS) => return vec![Action::Options],
                 Some(menu::LOG_OUT) => self.ask_to_leave(),
+                Some(menu::OWN_SHOP) => {
+                    let deed = self.stalls.toggle(&mut self.desktop);
+                    return self.manage([deed], tables);
+                }
+                // `0x691750`
+                Some(menu::STAMPS) => return self.show_window(true, 0x14, [-1; 2]),
+                Some(menu::CHANGE_FORM) => {
+                    let form = self.other_form();
+                    let packet = form.map(|f| Action::Send(change_form(f)));
+                    return packet.into_iter().collect();
+                }
                 Some(menu::SKILLS) => self.book.toggle(&mut self.desktop, &self.texts),
                 Some(menu::STATUS) => self.toggle_status(),
                 Some(menu::ITEMS) => {
@@ -1522,9 +1966,11 @@ impl Field {
                     let id = stock::EQUIPMENT;
                     self.stock.toggle(id, &mut self.desktop, &self.texts);
                 }
-                Some(menu::MINI_MAP) => self.hud.toggle_map(&mut self.desktop),
+                Some(menu::MACROS) => self.macros.toggle(&mut self.desktop, &self.texts),
+                Some(menu::MINI_MAP) => self.toggle_map(),
                 Some(row @ (menu::ECO_SHOP | menu::NC_SHOP)) => {
-                    if let Some(deed) = self.shop.close(&mut self.desktop) {
+                    let open = self.mall.close(&mut self.desktop);
+                    if let Some(deed) = open.or_else(|| self.shop.close(&mut self.desktop)) {
                         return self.manage([deed], tables);
                     }
                     let shop = if row == menu::ECO_SHOP {
@@ -1534,7 +1980,11 @@ impl Field {
                     };
                     return self.say(0, shop, tables, text);
                 }
-                Some(row) => self.open_row(row, text),
+                Some(row @ menu::POSSESS..=menu::CATALOGUE) => return self.guest_row(row, text),
+                Some(row) => match self.open_partner(row, tables, text) {
+                    Some(actions) => return actions,
+                    None => self.open_row(row, tables, text),
+                },
                 None => {}
             }
             return Vec::new();
@@ -1547,16 +1997,29 @@ impl Field {
                 .command(used, &mut self.desktop, &self.lists, &too_long, text);
             return self.play(deeds, tables);
         }
+        if (window, control) == (gallery::WINDOW, CLOSE) {
+            self.desktop.close(gallery::WINDOW);
+            self.gallery.close();
+            return Vec::new();
+        }
         if window == stock::EQUIPMENT && self.doll.command(control) {
             return Vec::new();
         }
+        if window == stock::EQUIPMENT
+            && let Some(actions) = self.equipment_button(control, text)
+        {
+            return actions;
+        }
         if stock::WINDOWS.contains(&window) {
             let used = (window, control);
-            let (bag, desktop) = (&mut self.bag, &mut self.desktop);
+            let (bag, desktop) = (&self.bag, &mut self.desktop);
             let deed = self
                 .stock
                 .command(used, bag, desktop, tables, &self.texts, text);
             return self.manage(deed, tables);
+        }
+        if self.try_on((window, control), tables) {
+            return Vec::new();
         }
         if shop::WINDOWS.contains(&window) {
             let (bag, desktop) = (&self.bag, &mut self.desktop);
@@ -1565,26 +2028,64 @@ impl Field {
                 .command(control, desktop, bag, tables, &self.texts);
             return self.manage(deeds, tables);
         }
+        if guest_ui::owns(window) {
+            return self.use_guests((window, control), text);
+        }
+        if (window, control) == (INFO, item_info::POSSESS) {
+            self.offer_places(tables, text);
+            return Vec::new();
+        }
+        if window == SKILL {
+            self.desktop.close(SKILL);
+            return Vec::new();
+        }
+        if let Some(actions) = self.use_crafts((window, control), tables, text) {
+            return actions;
+        }
+        if let Some(deeds) = self.change_item((window, control), tables) {
+            return self.manage(deeds, tables);
+        }
         if window == INFO {
             self.details.command(control, &mut self.desktop);
+            return Vec::new();
+        }
+        if gear::owns(window) {
+            return self.use_gear((window, control), tables, text);
+        }
+        if (window, control) == (status_ui::STATUS, status_ui::DUAL) {
+            self.gear.dual.toggle_list(&mut self.desktop, &self.texts);
             return Vec::new();
         }
         if status_ui::WINDOWS.contains(&window) {
             let deed = self.status.command(
                 (window, control),
-                &self.hud.own,
-                &mut self.values,
+                &self.me,
+                &self.values,
                 &mut self.desktop,
                 (&tables.plan, &self.texts, text),
             );
             return self.manage(deed, tables);
+        }
+        if pets::WINDOWS.contains(&window) {
+            return self.partner_command((window, control), tables, text);
+        }
+        if let Some(actions) = self.use_stalls((window, control), tables) {
+            return actions;
+        }
+        if boards::WINDOWS.contains(&window) {
+            let used = (window, control);
+            let asks = self.things.boards.command(used, &mut self.desktop);
+            return asks.map(Action::Login).into_iter().collect();
+        }
+        if let Some(actions) = self.use_garden((window, control), tables) {
+            return actions;
         }
         if window == STORAGE {
             let deed = self.storage.command(control, &mut self.desktop, tables);
             return self.manage(deed, tables);
         }
         if window == TRADE {
-            let (bag, stock) = (&mut self.bag, &mut self.stock);
+            let (bag, stock) = (&self.bag, &mut self.stock);
             let (desktop, given) = (&mut self.desktop, (tables, &*self.texts));
             let deeds = self
                 .trade
@@ -1594,14 +2095,19 @@ impl Field {
         }
         if skills::WINDOWS.contains(&window) {
             let (used, desktop) = ((window, control), &mut self.desktop);
-            let levels = &self.hud.own.levels;
             let deed = self
                 .book
-                .command(used, desktop, levels, &self.skills, &self.texts, text);
+                .command(used, desktop, &self.skills, &self.texts, text);
             return match deed {
                 Some(skills::Deed::Send(packet)) => vec![Action::Send(packet)],
                 _ => Vec::new(),
             };
+        }
+        if macros::WINDOWS.contains(&window)
+            || window == bar::WINDOW && (bar::PREVIOUS..=bar::MACROS).contains(&control)
+        {
+            self.use_macros((window, control), tables, text);
+            return Vec::new();
         }
         if window == bar::WINDOW {
             self.bar.command((window, control));
@@ -1614,15 +2120,32 @@ impl Field {
             return self.use_social((window, control), tables, text);
         }
         if window == world_map::WORLD {
-            self.desktop.close(window);
+            match world_map::clicked(control, &mut self.desktop) {
+                Some(place) => return self.go_to_place(place, tables, text),
+                None if control == CLOSE => self.desktop.close(window),
+                None => {}
+            }
             return Vec::new();
         }
         if window == search::WINDOW {
             let packets = self.company.search.command(control, &mut self.desktop);
             return packets.into_iter().map(Action::Send).collect();
         }
+        if (window, control) == (hud::MINI_MAP, hud::GROUND) {
+            return self.go_to_cell(tables, text);
+        }
         if quests::WINDOWS.contains(&window) {
-            return self.use_quests((window, control), tables);
+            return self.use_quests((window, control), tables, text);
+        }
+        if (window, control) == (hud::MINI_MAP, hud::WORLD) {
+            self.open_world();
+            return Vec::new();
+        }
+        if (window, control) == (hud::MINI_MAP, hud::NAVIGATION) {
+            // TODO: the list of who is on the map is not here, add it with that window (`0x76f7c0`).
+            let name = self.texts.get("GAME_MAPNAVI_MAPINFOWND_TITLE").to_owned();
+            self.not_here(&name);
+            return Vec::new();
         }
         if window == MESSAGE {
             self.desktop.close(MESSAGE);
@@ -1630,26 +2153,35 @@ impl Field {
         }
         if window != QUIT {
             let held = (self.keys.control, self.keys.alt);
+            self.hud.in_party = self.company.circle.party.is_some();
             let packet = self.hud.command((window, control), &mut self.desktop, held);
+            if window == LINE {
+                self.line_button(control, text);
+            }
             if let Some((mode, line)) = self.hud.special.take() {
                 return self.say(mode, &line, tables, text);
             }
             return packet.map(Action::Send).into_iter().collect();
         }
         self.desktop.close(QUIT);
-        if control != LOG_OUT {
+        if !matches!(control, LOG_OUT | AS_GOLEM) {
             return Vec::new();
         }
         if let Some(place) = &mut self.place {
             place.player.walker.halt();
         }
-        [map::act(LEAVING, true), map::LEAVE.to_vec()]
+        let mut leave = map::LEAVE;
+        leave[2] = (control == AS_GOLEM).into();
+        [map::act(LEAVING, true), leave.to_vec()]
             .map(Action::Send)
             .into()
     }
 
     /// Goes to where the mouse is, or only looks there.
     fn click(&mut self, shift: bool) -> Option<Vec<u8>> {
+        if self.own.seat.is_some() {
+            return None;
+        }
         let cell = self.pick()?;
         if !shift {
             self.hunt.order = Order::None;
@@ -1717,20 +2249,23 @@ impl Field {
         if self.mouse.held.is_some() || self.mouse.auto {
             self.pull();
         }
+        if self.hold_piece(tables, &mut packets) {
+            return packets;
+        }
         // A message box has the keys, and nothing beside it can be clicked (`0x54c530`).
         let pressed = self.mouse.pressed.take();
         if let Some(shift) = pressed.filter(|_| self.desktop.idle()) {
             // Before everything else, unless the player chooses for a skill (`0x91b8a0`).
             if let Some(id) = self.item_under_mouse(tables) {
                 (self.mouse.auto, self.mouse.held) = (false, None);
-                return self.take(id);
+                return self.take(id, tables);
             }
             self.shows.mark(None);
             // `0x91c390`
             let choosing = self.hunt.choosing;
             let on_ground = match choosing {
                 Some((_, ground)) => ground || self.target_under_mouse().is_none(),
-                None => self.under_mouse().is_none(),
+                None => self.partner_under_mouse().is_none(),
             };
             if on_ground && !shift {
                 packets.extend(self.give_up(true));
@@ -1740,7 +2275,12 @@ impl Field {
                 packets.extend(self.choose(tables));
                 return packets;
             }
-            if let Some(npc) = self.under_mouse() {
+            if let Some(packet) = self.visit_stall() {
+                (self.mouse.auto, self.mouse.held) = (false, None);
+                packets.push(packet);
+                return packets;
+            }
+            if let Some(npc) = self.partner_under_mouse() {
                 (self.mouse.auto, self.mouse.held) = (false, None);
                 if self
                     .others
@@ -1818,6 +2358,7 @@ impl Field {
         self.turn_camera(dt);
         self.desktop.update(dt);
         self.fade.update(dt);
+        self.update_garden(dt);
         let race = self.look.race;
         self.menu
             .update(dt, &mut self.desktop, race, &self.texts, text);
@@ -1831,23 +2372,32 @@ impl Field {
                 self.asks = Asks::default();
                 actions.push(Action::Send(map::MAP_LOADED.to_vec()));
             }
-            State::Going(map, spot) if !self.fade.running() => {
+            State::Going(map, spot) if !self.fade.running() && !self.garden.flies() => {
                 actions.extend(self.close_deals(tables));
                 self.state = State::Loading;
                 (self.map, self.spot) = (map, spot);
                 self.traveller = self.place.take().map(|p| p.player);
                 self.asks = Asks::default();
                 self.others.clear();
+                self.pets.leave(self.id);
+                self.golems.all.clear();
                 actions.extend(self.lay_down().map(Action::Send));
                 self.shows.leave();
+                self.leave_guests();
+                self.things.leave();
+                self.garden.leave();
                 self.own.wear_again();
                 // The client keeps what goes on around the own character.
                 let words = &self.own.fight.words;
-                self.shows.become_so(self.id, true, &[0; 12], words);
+                self.shows
+                    .become_so(self.id, self.own.personal(), &[0; 12], words);
                 // `0x721650`
                 self.desktop.close(gallery::WINDOW);
                 self.gallery.close();
+                self.crafts.recipes.close(&mut self.desktop);
                 self.company.leave(self.id);
+                self.journey.leave();
+                self.deeps.scene.leave(&mut self.desktop);
                 self.loader.land(map);
                 actions.push(Action::Load);
                 return (actions, Vec::new());
@@ -1859,28 +2409,40 @@ impl Field {
             }
             _ => {}
         }
+        self.fence(tables);
         let Some(place) = &mut self.place else {
             return (actions, Vec::new());
         };
         let map = &place.land.map;
         let went = place.player.walker.gait.is_some();
+        place.player.carried = self.own.seat.is_some();
         let steps = place.player.update(dt, map);
         let walked = place.player.walker.gait.is_some();
         actions.extend(steps.into_iter().map(Action::Send));
         let own = place.player.walker.cell();
-        let sounds = self
-            .own
-            .update(dt, &place.player.walker, 0, ranges.characters, tables);
-        for (walker, actor) in self.others.values_mut() {
+        let range = self.things.range(1, ranges.characters);
+        let mut sounds = self.own.update(dt, &place.player.walker, 0, range, tables);
+        for (id, (walker, actor)) in &mut self.others {
             walker.update(dt, map);
             let cell = walker.cell();
             let away = (cell.0 - own.0).abs().max((cell.1 - own.1).abs());
-            let made = actor.update(dt, walker, away, ranges.characters, tables);
+            let own = self.pets.owner(*id) == Some(self.id);
+            let golem = self.golems.all.contains_key(id);
+            let range = self
+                .things
+                .range(world::kind(actor, own, golem), ranges.characters);
+            let made = actor.update(dt, walker, away, range, tables);
+            if actor.apart() || actor.fight.unseen() || !actor.visible() {
+                continue;
+            }
             // `0x900ae0`
             let off = walker.position(map) - self.camera.target();
             let level = Level::away(off, self.camera.facing().x_axis.truncate(), 500.0, 10_000.0);
             actions.extend(made.into_iter().map(|id| Action::Heard(id, level)));
         }
+        self.carry(tables);
+        actions.extend(self.seat_people(tables));
+        self.lead_pets(dt, tables);
         let (id, others) = (self.id, &self.others);
         // Loot of a monster comes when it has fallen (`0x8caf20`).
         let there = |source| {
@@ -1888,6 +2450,10 @@ impl Field {
             source == id || others.get(&source).is_some_and(falls)
         };
         self.ground.update(dt, there);
+        if self.own.seat.is_some() || self.own.fight.unseen() {
+            sounds.clear();
+        }
+        self.fling(tables);
         let questions = self.asks.update(dt).into_iter().map(map::ask_actor);
         actions.extend(questions.map(Action::Send));
         if self.state == State::Playing {
@@ -1904,6 +2470,10 @@ impl Field {
             self.gallery.face(face, &self.loader);
             actions.extend(self.use_shortcuts(tables, text));
             actions.extend(self.update_company(dt, tables, text));
+            actions.extend(self.update_guests(dt, tables, text));
+            actions.extend(self.update_journey(dt, tables, text));
+            actions.extend(self.update_crafts(dt, tables));
+            actions.extend(self.update_wars(tables));
             let deeds = self.use_items(dt, tables, text);
             actions.extend(self.manage(deeds, tables));
             self.fight_on(dt, went && !walked, tables, text, &mut actions);
@@ -1921,6 +2491,8 @@ impl Field {
         if let Some(place) = &self.place {
             self.camera.avoid(&place.land.walls);
         }
+        actions.extend(self.update_world(dt, tables));
+        actions.extend(self.update_depths(dt, tables, text));
         self.show_effects(dt, ranges);
         (actions, sounds)
     }
@@ -1936,10 +2508,14 @@ impl Field {
         let others = self.others.iter_mut();
         let others = others.map(|(id, (_, actor))| (*id, actor));
         for (id, actor) in others.chain([(self.id, &mut self.own)]) {
-            if let Some(worn) = actor.worn.take() {
+            let (unseen, apart) = (actor.unseen, actor.apart());
+            if let Some(worn) = actor.worn.take_if(|_| !unseen) {
                 self.shows.wear(id, worn);
+                let words = &actor.fight.words;
+                self.shows.renew(id, actor.personal(), words);
             }
-            for one in actor.shown() {
+            let shown = actor.shown().into_iter();
+            for one in shown.filter(|_| !apart) {
                 self.shows.perform(id, one);
             }
         }
@@ -1947,6 +2523,7 @@ impl Field {
             map: &place.land.map,
             own: (self.id, walker, &self.own),
             others: &self.others,
+            trains: &self.things.trains,
             ear: self.camera.target(),
             right: self.camera.facing().x_axis.truncate(),
         };
@@ -2037,12 +2614,22 @@ impl Field {
         let facing = camera.facing();
         let lying = self.ground.place(facing, tables, &self.loader, renderer);
         layers.objects[0].splice(0..0, lying);
+        let effects = &mut self.shows.effects;
+        // Goes on while the next map is loaded, so that everybody sees a train at the same place.
+        let clock =
+            |(seconds, since): (u32, Instant)| f64::from(seconds) + since.elapsed().as_secs_f64();
+        let time = (passed, self.clock.map_or(0.0, clock));
+        let trains = &mut self.things.trains;
+        trains.update(time, &land.machines, effects, renderer);
+        layers.objects[1].extend(trains.drawables());
+        layers.objects[1].extend(self.garden.ship.place(renderer));
         let mut feet = Vec::new();
         let own = (&place.player.walker, &self.own);
         let own = (self.state != State::Appearing && !self.hidden).then_some(own);
         let others = self.others.values().map(|(walker, actor)| (walker, actor));
         let middle = place.player.walker.cell();
-        for (walker, actor) in others.chain(own) {
+        let all = others.chain(own);
+        for (walker, actor) in all.flat_map(|(w, a)| a.both().map(move |a| (w, a))) {
             let at = walker.position(&land.map);
             let Some((drawables, faint)) = actor.place(renderer, at, walker.rotation()) else {
                 continue;
@@ -2076,10 +2663,16 @@ impl Field {
     }
 
     pub fn draw_doll(&mut self, renderer: &Renderer, painter: &mut Painter) {
+        self.fitting.draw(renderer, painter);
+        self.details.side.draw(renderer, painter);
+        let titania = self.look.race == 1;
+        self.tryon.draw(titania, renderer, painter);
+        self.gear.dem.draw(renderer, painter);
+        self.pets.talks.preview.draw(renderer, painter);
+        self.journey.note.draw(renderer, painter);
         if self.desktop.window(stock::EQUIPMENT).is_none() {
             return;
         }
-        let titania = self.look.race == 1;
         self.doll.draw(titania, renderer, painter);
     }
 
@@ -2091,15 +2684,23 @@ impl Field {
         tables: &Tables,
         hidden: bool,
     ) {
+        self.pets.follow(options);
         if !hidden {
             self.draw_fight(painter, options, tables);
         }
         if let Some(place) = self.place.as_ref().filter(|_| !hidden) {
-            let own = (&place.player.walker, &self.own);
+            // Players only if they fight the player or have a shop (`0x8e40d0`).
+            let sells = |id: &u32| *id != self.id && self.company.shop_of(*id).is_some();
+            let seller = || self.people_under_mouse().into_iter().find(sells);
+            let pointed = self.under_mouse().or_else(seller);
+            let pointed = pointed.filter(|_| !self.desktop.covered());
+            let own = (self.id, &place.player.walker, &self.own);
             let own = (self.state != State::Appearing && !self.hidden).then_some(own);
-            let others = self.others.values().map(|(walker, actor)| (walker, actor));
-            for (walker, actor) in others.chain(own) {
-                self.label(painter, walker.position(&place.land.map), actor);
+            let others = self.others.iter().map(|(id, (w, a))| (*id, w, a));
+            for (id, walker, actor) in others.chain(own) {
+                let color = self.name_color(id, actor, pointed);
+                let feet = actor.feet(walker.position(&place.land.map));
+                self.label(painter, feet, actor, color);
             }
             let item = self.item_under_mouse(tables);
             let at = item.and_then(|id| self.ground.top(id, self.camera.facing()));
@@ -2115,9 +2716,12 @@ impl Field {
                 alt: self.keys.alt,
                 log_font: options.log_font(),
                 map_alpha: options.mini_map_alpha(),
+                world: self.hud.dungeon.is_some() || tables.atlas.shows(self.map),
             };
-            self.hud.prepare(&mut self.desktop, painter, &now);
+            self.hud.prepare(&self.me, &mut self.desktop, painter, &now);
             self.menu.prepare(&mut self.desktop);
+            self.edge
+                .prepare(&mut self.desktop, &self.bag, &self.values, &self.texts);
             let (texts, loader) = (&self.texts, &self.loader);
             self.stock.unasked = !options.confirm_drop();
             self.shop.fitting = options.try_button();
@@ -2125,17 +2729,45 @@ impl Field {
                 .prepare(&self.bag, &mut self.desktop, tables, texts, loader, painter);
             self.icons.prepare(painter);
             let (desktop, icons) = (&mut self.desktop, &mut self.icons);
-            let (levels, skills) = (&self.hud.own.levels, &self.skills);
-            let job = self.hud.own.job;
-            self.book
-                .prepare(desktop, (levels, job), skills, icons, texts, loader);
+            let (levels, skills) = (&self.me.levels, &self.skills);
+            let job = self.me.job;
+            let (book, learnt) = (&mut self.book, &self.learnt);
+            book.prepare(desktop, (learnt, levels, job), skills, icons, texts, loader);
+            self.skill_info
+                .prepare(desktop, skills, learnt, icons, texts, loader, painter);
             let (bag, stock, known) = (&self.bag, &mut self.stock, (skills, icons));
-            let social = &mut self.company.ui;
-            self.bar.prepare(
-                bag, stock, &self.book, desktop, known, tables, texts, loader, social,
+            let ui = &mut self.company.ui;
+            let mut gesture = |id| match tables.words.gesture(id) {
+                Some(gesture) => ui.gesture(gesture, &tables.words, texts, loader),
+                None => Slot::default(),
+            };
+            let macros = (
+                self.macros.current,
+                &mut gesture as &mut dyn FnMut(u32) -> Slot,
             );
-            signs::prepare(&self.own.fight.words, desktop, texts);
+            let shown = (texts.as_ref(), loader);
+            self.bar.prepare(
+                bag,
+                stock,
+                &self.learnt,
+                desktop,
+                known,
+                tables,
+                shown,
+                macros,
+            );
+            self.macros.prepare(desktop, texts, &painter.text);
+            self.fitting.prepare(desktop);
+            self.tryon.prepare(desktop, texts, painter);
+            self.pets.talks.preview.prepare(desktop);
+            let words = &self.own.fight.words[..11];
+            signs::prepare(self.wars.icons.own(words), desktop, texts);
+            let boosts = &self.company.boosts;
+            boosts.prepare(desktop, stock, tables, texts, loader);
+            self.dock.update(desktop);
+            self.doll.sticks = self.dock.side == Side::Right;
             self.doll.prepare(&self.values, &mut self.desktop, texts);
+            let levels = self.own_levels();
             let wearer = self.wearer();
             let (texts, loader) = (&self.texts, &self.loader);
             let mut shelf = Shelf {
@@ -2147,17 +2779,50 @@ impl Field {
                 wearer,
             };
             self.shop.prepare(&mut self.desktop, &mut shelf, painter);
+            self.mall.prepare(&mut self.desktop, &mut shelf, painter);
+            let ui = &mut self.company.ui;
+            let mut picture = |file: &str| ui.emblem(file.to_owned(), loader);
+            self.cards
+                .prepare(&mut self.desktop, &mut shelf, &mut picture, painter);
             self.storage.prepare(&mut self.desktop, &mut shelf, painter);
+            self.garden.prepare(&mut self.desktop, &mut shelf, painter);
             self.trade.prepare(&mut self.desktop, &mut shelf, painter);
-            self.details.prepare(&mut self.desktop, &mut shelf, painter);
+            let fitting = self.shop.fitting;
+            self.stalls
+                .prepare(&mut self.desktop, &mut shelf, painter, fitting);
+            self.golems.prepare(&mut self.desktop, &mut shelf, painter);
+            (self.wars.recycling).prepare(&mut self.desktop, &mut shelf, painter);
+            let chip = self.details.chip(tables);
+            let chip = chip.and_then(|file| self.company.ui.emblem(file, loader));
+            let more = (&self.skills, chip);
+            self.details
+                .prepare(&mut self.desktop, &mut shelf, more, painter);
+            self.change.prepare(&mut self.desktop, &mut shelf, painter);
+            let known = (&self.skills, &mut self.icons, &self.learnt);
+            self.crafts
+                .prepare(&mut self.desktop, &mut shelf, known, levels, painter);
+            let together = &self.change.together;
+            together.prepare(&mut self.desktop, &mut shelf, painter);
+            let own = &self.me;
+            self.things
+                .boards
+                .prepare(own, &mut self.desktop, &mut shelf, painter);
             let most = self.bag.most;
             let who = (self.look.race, self.look.rebirth);
-            let (own, desktop) = (&self.hud.own, &mut self.desktop);
+            let dual = tables.dual.name(self.me.dual as u16);
+            let (own, desktop) = (&self.me, &mut self.desktop);
             self.status
-                .prepare(own, &self.values, most, who, desktop, texts, painter);
+                .prepare(own, &self.values, most, who, dual, desktop, texts, painter);
             self.portrait.draw(painter, self.desktop.size);
             self.gallery.prepare(&mut self.desktop, painter);
+            self.prepare_guests(tables, painter);
+            self.prepare_partner(tables, painter);
+            self.know_waits(tables);
             self.prepare_company(painter, tables);
+            self.prepare_depths(painter, tables);
+            self.prepare_journey(painter, tables);
+            self.prepare_gear(painter, tables);
+            self.prepare_wars(painter, tables);
         }
         self.desktop.draw(painter, &self.fade);
         if let Some((fight::Wish::Skill(id, level), _)) = self.hunt.choosing
@@ -2174,14 +2839,16 @@ impl Field {
         }
     }
 
-    fn label(&self, painter: &mut Painter, feet: Vec3, actor: &Actor) {
+    fn label(&self, painter: &mut Painter, feet: Vec3, actor: &Actor, color: u32) {
+        if actor.kind == Kind::Furniture && !self.under_furniture(actor) {
+            return;
+        }
         let height = actor.label().map(|height| Vec3::Y * height);
         let Some(at) = height.and_then(|height| self.project(feet + height)) else {
             return;
         };
         let x = at.x as i32 - painter.small.width(&actor.name) / 2;
         let y = at.y as i32;
-        let color = actor.color(self.look.level);
         let Painter { ui, small, .. } = painter;
         small.draw(ui, (x, y - 16), &actor.party, PARTY, true);
         small.draw(ui, (x, y), &actor.name, color, true);

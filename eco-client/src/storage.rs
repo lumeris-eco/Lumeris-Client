@@ -10,7 +10,8 @@ use crate::look::{EVENT, STACKABLE, Tables};
 use crate::stock::{Deed, ITEMS, Purpose, Shelf};
 use crate::text::{BROWN, DARK_BROWN, Text};
 use crate::ui::{
-    Art, CLOSE, Control, Desktop, Font, Input, Kind, Painter, Sheet, Slot, Sprite, Window, commas,
+    Art, CLOSE, Control, Desktop, Font, Input, Kind, Painter, Sheet, Slot, Sprite, Window, caption,
+    commas,
 };
 use eco_protocol::goods::{self, Goods};
 use eco_protocol::item::{EXCHANGEABLE, Item, TRANSFORMED};
@@ -284,7 +285,7 @@ impl Storage {
             },
             bank(DEPOSIT, 150, 0).when(rested),
             bank(WITHDRAW, 270, 113).when(rested),
-            Control::button(CLOSE, [372, -13, 24, 24], Sheet::Title, (208, 28)),
+            caption(CLOSE, 400, 0, false),
         ]);
         let small = &painter.small;
         let count = format!(" {:3}/ {:3}", store.items.len(), store.limit);
@@ -335,8 +336,10 @@ impl Storage {
             _ => return Vec::new(),
         };
         let Some(item) = item else { return Vec::new() };
-        if purpose == Purpose::Store && item.flags & (TRANSFORMED | EXCHANGEABLE) != 0 {
-            return Vec::new();
+        if purpose == Purpose::Store && shelf.bag.locks(item, TRANSFORMED | EXCHANGEABLE) {
+            // For what a partner or a possession has in use (`0x811820`).
+            let line = shelf.texts.get("GAME_SMSG_WAREHOUSE_ERR6");
+            return vec![Deed::Line(line.to_owned())];
         }
         if purpose == Purpose::Store && item.rental {
             let line = shelf.texts.get("GAME_WARE_CHARGEITEM_NO_MOVE");

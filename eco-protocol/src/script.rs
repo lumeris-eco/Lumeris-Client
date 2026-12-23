@@ -104,6 +104,13 @@ pub enum Script {
     },
     /// 0x067D
     ClosePicture,
+    /// 0x0622 (`0x849010`): one that does not `stay` ends when the next one begins.
+    Voice {
+        id: u32,
+        stay: bool,
+    },
+    /// 0x0623 (`0x849040`)
+    StopVoice(u32),
     /// 0x121C with its last byte set.
     Motion {
         actor: u32,
@@ -111,8 +118,11 @@ pub enum Script {
         repeat: bool,
         speed: u32,
     },
-    /// 0x05FF: the player cannot be seen.
-    Hide(bool),
+    /// 0x05FF: the player cannot be seen, and with `pet` its pet neither (`0x81fbf0`, `0x884660`).
+    Hide {
+        pet: bool,
+        on: bool,
+    },
     /// 0x05E8: another look.
     Dress {
         npc: u32,
@@ -215,7 +225,7 @@ impl Script {
                 let (on, kind) = (b.uint(4)?, b.uint(4)?);
                 b.bytes(8)?;
                 let waits = b.uint(1)? != 0;
-                // The other kinds open windows that are not ported.
+                // The other kinds are in `world`.
                 if kind != 0 {
                     return Ok(None);
                 }
@@ -228,7 +238,18 @@ impl Script {
                 waits: b.uint(1)? != 0,
             },
             0x067D => Self::ClosePicture,
-            0x05FF => Self::Hide(b.uint(1)? != 0),
+            0x05FF => match (b.uint(1)?, b.uint(1)? != 0) {
+                (which @ (0 | 1), on) => Self::Hide {
+                    pet: which == 1,
+                    on,
+                },
+                _ => return Ok(None),
+            },
+            0x0622 => Self::Voice {
+                id: b.uint(4)?,
+                stay: b.uint(1)? != 0,
+            },
+            0x0623 => Self::StopVoice(b.uint(4)?),
             0x05E8 => Self::Dress {
                 npc: b.uint(4)?,
                 pict: b.uint(4)?,
@@ -372,7 +393,19 @@ mod tests {
             waits: false,
         };
         parse("067C 06 612E626D7000 00000000 00000000 02 5400 00", picture);
-        parse("05FF 01 00", Script::Hide(true));
+        parse(
+            "05FF 00 01",
+            Script::Hide {
+                pet: false,
+                on: true,
+            },
+        );
+        let voice = Script::Voice {
+            id: 100,
+            stay: true,
+        };
+        parse("0622 00000064 01", voice);
+        parse("0623 00000064", Script::StopVoice(100));
         let turn = Script::Walk {
             npc: 7,
             cell: None,

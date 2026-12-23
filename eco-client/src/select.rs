@@ -3,24 +3,24 @@
 //! From eco.exe: camera `0x672a60`, placing `0x671b90`, each frame `0x671300` and `0x6734b0`, turning `0x9014c0` and
 //! `0x931770`, picking `0x8e6010`, `0x519070` and `0x50b300`, drawing `0x671160` and `0x6730e0`.
 
-use crate::character::{Character, Wardrobe};
+use crate::character::{Cast, Character};
 use crate::look::Motions;
 use crate::net::invalid;
+use crate::online::Dressed;
 use crate::select_ui::Pose;
-use eco_protocol::login;
 use eco_render::{Drawable, Renderer, outline_width};
 use glam::camera::lh::{proj::directx, view::look_at_mat4};
 use glam::{Mat4, Quat, Vec3};
 use std::io::Result;
 
 const SLOTS: usize = 4;
-const ROOM: &str = "C_SEL_ROOM.TXT";
+pub const ROOM: &str = "C_SEL_ROOM.TXT";
 const ANGLE: f32 = 45.0;
 const EYE: Vec3 = Vec3::new(0.0, 175.0, -650.0);
 /// Units per second.
 const WALK_SPEED: f32 = 200.0;
 /// Motions of the figure in an empty slot: selected and not.
-const EMPTY_MOTIONS: [&str; 2] = ["113", "135"];
+pub const EMPTY_MOTIONS: [&str; 2] = ["113", "135"];
 /// A character cannot be seen for this long after it is loaded: it fades in for 0.7 seconds, and this screen does not
 /// draw those that are not all there (`0x8fa2d0`, `0x8ea090`).
 const UNSEEN: f32 = 0.7 * 0.99;
@@ -171,26 +171,21 @@ pub struct SelectScreen {
 }
 
 impl SelectScreen {
-    /// `looks` are the account's characters, each with the item ids it wears; the one in slot `selected` is
-    /// in front.
-    pub fn load(
-        wardrobe: &mut Wardrobe,
-        looks: &[(login::Character, Vec<u32>)],
-        selected: usize,
-        renderer: &Renderer,
-    ) -> Result<Self> {
-        let room = wardrobe.room(ROOM)?;
+    /// The account's characters by slot, each with the item ids it wears.
+    pub fn slots(looks: &[Dressed]) -> Vec<Option<Dressed>> {
+        let of = |i| looks.iter().find(|(look, _)| look.slot == i).cloned();
+        (0..SLOTS).map(of).collect()
+    }
+
+    /// `cast`: the room and [`Self::slots`]. The one in slot `selected` is in front.
+    pub fn new(cast: Cast, selected: usize, renderer: &Renderer) -> Result<Self> {
+        let room = cast
+            .room
+            .ok_or_else(|| invalid(format!("{ROOM}: tidak ada")))?;
         let stand = Point::of(&room, "stand_point")?;
         let mut slots = [const { None }; SLOTS];
-        for (i, slot) in slots.iter_mut().enumerate() {
-            let look = looks.iter().find(|(look, _)| look.slot == i);
-            let loaded = match look {
-                Some((look, worn)) => wardrobe
-                    .dress(look, worn)
-                    .map(|(character, motions)| (character, Some(motions))),
-                None => wardrobe.empty_slot(&EMPTY_MOTIONS).map(|c| (c, None)),
-            };
-            let (mut character, motions) = match loaded {
+        for (i, (slot, loaded)) in slots.iter_mut().zip(cast.figures).enumerate() {
+            let (character, motions) = match loaded {
                 Ok(loaded) => loaded,
                 Err(e) => {
                     eprintln!("Slot {i} tidak bisa digambar: {e}");
@@ -206,7 +201,6 @@ impl SelectScreen {
             } else {
                 home
             };
-            character.stand_in_box(look.is_some_and(|(look, _)| look.race == 1));
             *slot = Some(Slot {
                 drawables: character.upload(renderer),
                 character,
@@ -284,6 +278,7 @@ impl SelectScreen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::character::Wardrobe;
 
     /// Where a point is in a window of 1024x768, traced by hand from the client's matrices.
     #[test]

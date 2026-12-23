@@ -52,7 +52,6 @@ pub fn window(page: &[Row], letters: usize, name: &str, ends: (bool, bool), font
         bare: true,
         whole: true,
         above: true,
-        locked: true,
         art,
         controls,
         ..Default::default()

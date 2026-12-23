@@ -3,15 +3,13 @@
 //! From eco.exe: camera `0x664460`, places `0x6606b0`, looks `0x663910` and `0x663850`, motions `0x6635c0`, turning
 //! `0x6641d0` and `0x663480`, picking `0x663680`, shadows `0x6626e0`, drawing `0x65f880`.
 
-use crate::character::{Character, Wardrobe};
+use crate::character::{Cast, Character};
 use crate::select::{DISTANCE, projection, ray, shadow_view};
-use eco_protocol::login;
 use eco_render::{Drawable, Renderer, outline_width};
 use glam::camera::lh::proj::directx;
 use glam::{Mat4, Quat, Vec3};
-use std::io::Result;
 
-const ROOM: &str = "C_MAK_ROOM.TXT";
+pub const ROOM: &str = "C_MAK_ROOM.TXT";
 const ANGLE: f32 = 30.0;
 /// Between two races next to each other.
 const APART: f32 = 100.0;
@@ -56,40 +54,36 @@ fn view(zoom: f32) -> Mat4 {
 }
 
 impl CreateScreen {
-    pub fn open(wardrobe: &mut Wardrobe, renderer: &Renderer) -> Result<Self> {
-        let model = wardrobe.room(ROOM)?;
-        let room = model.upload(renderer);
-        model.place(renderer, &room, Mat4::IDENTITY, 1.0);
-        Ok(Self {
-            room,
+    pub fn new() -> Self {
+        Self {
+            room: Vec::new(),
             figures: Vec::new(),
             zoom: 1.0,
-        })
+        }
     }
 
-    /// Shows these looks, each with the item ids it wears. `fresh`: nothing stays of how the last ones were turned and
-    /// of the zoom.
-    pub fn show(
-        &mut self,
-        wardrobe: &mut Wardrobe,
-        looks: &[(login::Character, Vec<u32>)],
-        fresh: bool,
-        chosen: usize,
-        renderer: &Renderer,
-    ) {
+    /// Whether the room is still to come.
+    pub fn empty(&self) -> bool {
+        self.room.is_empty()
+    }
+
+    /// Shows who has come. `fresh`: nothing stays of how the last ones were turned and of the zoom.
+    pub fn show(&mut self, cast: Cast, fresh: bool, chosen: usize, renderer: &Renderer) {
+        if let Some(model) = cast.room {
+            self.room = model.upload(renderer);
+            model.place(renderer, &self.room, Mat4::IDENTITY, 1.0);
+        }
         if fresh {
             self.zoom = 1.0;
         }
-        let first = -APART * (looks.len() as f32 - 1.0) / 2.0;
-        let figures = looks.iter().enumerate().map(|(i, (look, worn))| {
-            let model = wardrobe
-                .dress(look, worn)
+        let first = -APART * (cast.figures.len() as f32 - 1.0) / 2.0;
+        let figures = cast.figures.into_iter().enumerate().map(|(i, model)| {
+            let model = model
                 .inspect_err(|e| eprintln!("Karakter {i} tidak bisa digambar: {e}"))
                 .ok();
             let before = self.figures.get(i).filter(|_| !fresh);
             Figure {
-                model: model.map(|(mut character, _)| {
-                    character.stand_in_box(look.race == 1);
+                model: model.map(|(character, _)| {
                     let drawables = character.upload(renderer);
                     (character, drawables)
                 }),
@@ -174,6 +168,7 @@ impl CreateScreen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::character::Wardrobe;
 
     /// Computed from the formula of the client, for a window 768 high.
     #[test]

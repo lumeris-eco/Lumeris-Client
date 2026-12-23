@@ -6,16 +6,18 @@
 
 use super::*;
 use crate::balloon::{self, Balloons, Head, Shown};
+use crate::boosts::Boosts;
+use crate::hud::{EMOTION, JOB, JOBS, MODE, ROOM};
 use crate::places::{self, Places};
-use crate::quests::{self, Quests};
+use crate::quests::{self, Quests, Tasks};
 use crate::search::Search;
 use crate::social::{Asked, Circle, Effect, Person};
 use crate::social_ui::{self, Around, SocialUi};
 use crate::words::{PACE, SIT, Word};
 use crate::world_map::{Here, WorldMap};
 use crate::worn::Worn;
-use eco_protocol::quest::{Quest, take_mission};
-use eco_protocol::social::{self, Social};
+use eco_protocol::quest::Quest;
+use eco_protocol::social::{self, Request, Social};
 use winit::keyboard::Key;
 
 const WHISPER_CHAT: i32 = -4;
@@ -23,7 +25,7 @@ const WHISPER_SOUND: u32 = 2070;
 /// Mode of the chat line that whispers.
 const WHISPER: usize = 3;
 /// How high signs are.
-const SIGN_HEIGHT: f32 = 160.0;
+pub(super) const SIGN_HEIGHT: f32 = 160.0;
 
 #[derive(Default)]
 pub struct Company {
@@ -31,14 +33,15 @@ pub struct Company {
     pub circle: Circle,
     pub ui: SocialUi,
     pub worn: Worn,
-    quests: Quests,
+    pub(super) tasks: Tasks,
+    pub(super) quests: Quests,
     pub world: WorldMap,
     /// Questions that wait for the next frame, which knows the letters.
     asked: Vec<Asked>,
     /// Whispers that open a window, for the same reason.
     whispers: Vec<(String, String)>,
     /// From the settings.
-    shown: Shown,
+    pub shown: Shown,
     /// The right button came up where it went down.
     pub clicked: bool,
     /// A row of the menu that was asked for with words.
@@ -46,6 +49,7 @@ pub struct Company {
     /// The own emotion that was shown last.
     emotion: Option<u32>,
     pub search: Search,
+    pub boosts: Boosts,
 }
 
 impl Company {
@@ -64,13 +68,21 @@ impl Company {
         self.balloons.say(actor, text, color, self.shown.letter);
     }
 
+    pub fn shop_of(&self, actor: u32) -> Option<&str> {
+        self.balloons.shop_of(actor)
+    }
+
     /// What is also of use here.
     pub fn overhear(&mut self, news: &News, own: u32) {
         match news {
             News::Info(info) => {
-                self.balloons.sign(info.actor, info.sign.clone());
+                // Whoever is blocked says nothing over the head either (`0x851c60`).
+                let heard = !self.circle.bonds.blocks(&info.character.name);
+                let shown = |text: &String| if heard { text.clone() } else { String::new() };
                 let (button, title) = &info.shop;
-                self.balloons.shop(info.actor, *button, title.clone());
+                self.balloons.sign(info.actor, shown(&info.sign));
+                self.balloons.shop(info.actor, *button, shown(title));
+                self.circle.bonds.see(info.person, info.standing, info.bond);
             }
             News::Me(me) => self.circle.me = me.person,
             News::Vanish(actor) if *actor != own => {
@@ -85,7 +97,10 @@ impl Field {
     /// Something about other players.
     pub(super) fn hear_social(&mut self, social: Social, tables: &Tables) -> Vec<Action> {
         match social {
-            Social::Sign { actor, text } => {
+            Social::Sign { actor, mut text } => {
+                if self.is_blocked(actor) {
+                    text.clear();
+                }
                 if !self.hud.forbids(&text) {
                     self.company.balloons.sign(actor, text);
                 }
@@ -95,7 +110,7 @@ impl Field {
                 button,
                 title,
             } => {
-                let title = if self.hud.forbids(&title) {
+                let title = if self.hud.forbids(&title) || self.is_blocked(actor) {
                     String::new()
                 } else {
                     title
@@ -126,7 +141,8 @@ impl Field {
                     }
                 }
             }
-            Social::Whisper { ref text, .. } if self.hud.forbids(text) => {}
+            Social::Whisper { ref name, ref text }
+                if self.hud.forbids(text) || self.company.circle.bonds.blocks(name) => {}
             Social::Found { result: 0, person } => {
                 let deed = self.company.ui.found(person);
                 return match deed {
@@ -158,15 +174,19 @@ impl Field {
         Vec::new()
     }
 
+    pub(super) fn is_blocked(&self, actor: u32) -> bool {
+        let someone = self.others.get(&actor);
+        someone.is_some_and(|(_, a)| self.company.circle.bonds.blocks(&a.name))
+    }
+
     pub(super) fn hear_quest(&mut self, quest: Quest, tables: &Tables) -> Vec<Action> {
-        let Some(quest) = self.company.quests.hear(quest) else {
+        self.company.quests.hear(&quest);
+        let Some(quest) = self.company.tasks.hear(quest) else {
             return Vec::new();
         };
-        // TODO: without the windows of missions none is chosen, or the script would wait for ever (`0x7a9260`).
-        if let Quest::Missions(..) = quest {
-            self.not_here(self.texts.clone().get("GAME_MISSIONLISTWND_TITLE"));
-            return vec![Action::Send(take_mission(None))];
-        }
+        let Some(quest) = self.journey.missions.hear(quest) else {
+            return Vec::new();
+        };
         if let Quest::Monsters(ids) = quest {
             if ids.is_empty() {
                 self.message = Some(self.texts.get("GAME_MOBSEARCH_LIST_ERR").to_owned());
@@ -182,10 +202,26 @@ impl Field {
         Vec::new()
     }
 
-    pub(super) fn use_quests(&mut self, command: Command, tables: &Tables) -> Vec<Action> {
+    pub(super) fn use_quests(
+        &mut self,
+        command: Command,
+        tables: &Tables,
+        text: &Text,
+    ) -> Vec<Action> {
+        if command.1 == quests::AUTORUN {
+            return self.go_to_quest(tables, text);
+        }
+        if let Some(n @ 0..3) = command.1.checked_sub(quests::NOTES) {
+            let task = self.company.quests.shown(&self.company.tasks);
+            let monster = task.map(|task| task.things[usize::from(n)]);
+            if let Some(monster) = monster {
+                self.journey.note.look_up(1, monster);
+            }
+            return Vec::new();
+        }
         let desktop = &mut self.desktop;
-        let quests = &mut self.company.quests;
-        match quests.command(command, desktop, &tables.quests) {
+        let Company { quests, tasks, .. } = &mut self.company;
+        match quests.command(command, tasks, desktop, &tables.quests) {
             Some(quests::Deed::Send(packet)) => vec![Action::Send(packet)],
             Some(quests::Deed::World) => {
                 self.open_world();
@@ -205,7 +241,8 @@ impl Field {
             places::STATUS,
         ];
         let open = open.map(|id| places.was_open(id).then_some(id));
-        self.desktop.places = places;
+        self.doll.grow(places.folds.equipment);
+        self.desktop.remember(places);
         for id in open.into_iter().flatten() {
             match id {
                 places::SKILLS => self.book.toggle(&mut self.desktop, &self.texts),
@@ -217,8 +254,8 @@ impl Field {
         self.desktop.leave();
     }
 
-    fn open_world(&mut self) {
-        let (map, has_map) = (self.map, self.hud.has_map());
+    pub(super) fn open_world(&mut self) {
+        let (map, has_map) = (self.map, self.can_open_world());
         let (desktop, texts) = (&mut self.desktop, &self.texts);
         self.company.world.toggle(map, has_map, desktop, texts);
     }
@@ -260,7 +297,7 @@ impl Field {
     }
 
     /// Who is under the mouse, the own character too; others also by their sign.
-    fn people_under_mouse(&self) -> Vec<u32> {
+    pub(super) fn people_under_mouse(&self) -> Vec<u32> {
         let Some(place) = &self.place else {
             return Vec::new();
         };
@@ -286,6 +323,8 @@ impl Field {
         text: &Text,
     ) -> Vec<Action> {
         let Some(word) = tables.words.meaning(line) else {
+            // What looks like a command and is none is said aloud (`0x7560a0`).
+            let mode = if line.starts_with('/') { 0 } else { mode };
             return self.tell(mode, line).into_iter().collect();
         };
         let send = |packet: Vec<u8>| vec![Action::Send(packet)];
@@ -339,33 +378,55 @@ impl Field {
                 let packet = place.player.turn((to & 7) * 45, &place.land.map);
                 return packet.map(Action::Send).into_iter().collect();
             }
-            Word::Mode(mode) => self.hud.mode = mode,
+            Word::Skill(name, level) => return self.use_named_skill(&name, level),
+            Word::Item(name) => self.use_named_item(&name, tables),
+            Word::Mode(mode) => self.hud.chat.mode = mode,
+            Word::Job(job) => (self.hud.chat.mode, self.hud.chat.job) = (JOB, job),
             Word::Map => self.hud.next_map(&mut self.desktop),
             Word::Page(page) => self.bar.turn(page),
-            Word::Skill => {
-                let name = line
-                    .split_once(' ')
-                    .and_then(|(_, rest)| rest.rsplit_once(' '));
-                let wanted = name.and_then(|(name, level)| Some((name, level.parse::<u8>().ok()?)));
-                let skill = wanted.and_then(|(name, level)| {
-                    let mut all = self.skills.iter();
-                    all.find(|(id, s)| id.1 == level && s.name == name && self.book.knows(id.0))
-                });
-                if let Some((&(id, level), _)) = skill {
-                    let packets = self.use_skill(id, level);
-                    return packets.into_iter().map(Action::Send).collect();
-                }
-            }
+            Word::Order(mode) => return self.order_partner(mode, tables),
+            Word::Together(n) => return self.move_together(n, tables),
+            Word::Wait(n) => return self.ask_to_wait(n, tables),
+            Word::Special(motion, repeat) => return self.move_specially(motion, repeat),
             Word::Values | Word::Nothing => self.not_here(line),
         }
         Vec::new()
     }
 
-    fn not_here(&mut self, what: &str) {
+    pub(super) fn not_here(&mut self, what: &str) {
         self.notice(format!("{what}: not in this client yet"));
     }
 
+    /// What the buttons of the chat line open besides (`0x755930`). The line keeps the keys.
+    pub(super) fn line_button(&mut self, control: u16, text: &Text) {
+        const WHISPERS: u16 = MODE + WHISPER as u16;
+        const ROOMS: u16 = MODE + ROOM as u16;
+        const JOB_CHAT: u16 = MODE + JOB as u16;
+        match control {
+            EMOTION => {
+                let (ui, desktop) = (&mut self.company.ui, &mut self.desktop);
+                return ui.toggle_emotions(desktop, &self.texts);
+            }
+            WHISPERS => self.with_ui(text, |ui, around| {
+                ui.talk("", around.desktop, around.texts, around.text);
+            }),
+            // TODO: no chat rooms and no job chat, open their windows here once those are there.
+            ROOMS => self.not_here("Chat Room"),
+            JOB_CHAT | JOBS => {
+                let name = self.texts.get("GAME_JOBCHAT_LOG_TITLE").to_owned();
+                self.not_here(&name);
+            }
+            _ => return,
+        }
+        self.hud.begin(&mut self.desktop);
+    }
+
     fn tell(&mut self, mode: usize, line: &str) -> Option<Action> {
+        if mode == JOB {
+            let name = self.texts.get("GAME_JOBCHAT_LOG_TITLE").to_owned();
+            self.not_here(&name);
+            return None;
+        }
         if mode != WHISPER {
             let audience = [Audience::Near, Audience::Party, Audience::Ring][mode.min(2)];
             return map::say(audience, line).map(Action::Send);
@@ -390,20 +451,25 @@ impl Field {
         match key {
             Key::Named(NamedKey::Insert) => Some(vec![Action::Send(social::SIT.to_vec())]),
             Key::Character(c) if control != alt => {
-                let line = tables.words.key(alt, c.chars().next()?)?;
-                Some(self.say(0, line, tables, text))
+                let line = self.macros.key(alt, c.chars().next()?)?.to_owned();
+                Some(self.say(0, &line, tables, text))
             }
             _ => None,
         }
     }
 
     /// A row of the menu at the bottom that is about other players, or that is not there yet.
-    pub(super) fn open_row(&mut self, row: u16, text: &Text) {
+    pub(super) fn open_row(&mut self, row: u16, tables: &Tables, text: &Text) {
+        let Some(row) = self.open_journey(row, tables) else {
+            return;
+        };
         if let Some(tab) = social_ui::tab_of(row) {
             let desktop = &mut self.desktop;
             self.company.ui.toggle(tab, desktop, &self.texts);
         } else if row == menu::QUEST {
             self.company.quests.toggle(&mut self.desktop);
+        } else if row == menu::STATE_ICONS {
+            (self.wars.icons).toggle(&mut self.desktop, &self.texts, text);
         } else if row == menu::WORLD_MAP {
             self.open_world();
         } else if row == menu::ALLOWED {
@@ -415,7 +481,11 @@ impl Field {
         }
     }
 
-    fn with_ui<T>(&mut self, text: &Text, f: impl FnOnce(&mut SocialUi, &mut Around) -> T) -> T {
+    pub(super) fn with_ui<T>(
+        &mut self,
+        text: &Text,
+        f: impl FnOnce(&mut SocialUi, &mut Around) -> T,
+    ) -> T {
         let Company { circle, ui, .. } = &mut self.company;
         let (desktop, texts) = (&mut self.desktop, &*self.texts);
         let mut around = Around {
@@ -454,20 +524,62 @@ impl Field {
                 social_ui::Deed::Send(packet) => actions.push(Action::Send(packet)),
                 social_ui::Deed::Login(packet) => actions.push(Action::Login(packet)),
                 social_ui::Deed::Line(line) => self.notice(line),
-                social_ui::Deed::Menu(actor) => self.menu_of(actor, text),
+                social_ui::Deed::Circle(change) => self.company.circle.apply(change),
+                social_ui::Deed::Menu(actor) => self.menu_of(actor, tables, text),
+                social_ui::Deed::Possess(row) => actions.extend(self.possess(row, text)),
+                social_ui::Deed::Row(row) => {
+                    if let Some(row) = self.open_journey(row, tables) {
+                        actions.extend(self.open_partner(row, tables, text).into_iter().flatten());
+                    }
+                }
+                social_ui::Deed::OwnShop => {
+                    let deed = self.stalls.toggle(&mut self.desktop);
+                    actions.extend(self.manage([deed], tables));
+                }
+                social_ui::Deed::Golem(golem) => {
+                    actions.extend(self.visit_golem(golem).into_iter().map(Action::Send));
+                }
+                social_ui::Deed::Journey(menu @ (garden::MENU | garden::SEATS), row) => {
+                    let packets = self.choose_for_piece(menu, row, tables, text);
+                    actions.extend(packets.map(Action::Send));
+                }
+                social_ui::Deed::Journey(menu, row) => self.chosen(menu, row, tables),
+                social_ui::Deed::Macro(pick) => self.pick_macro(pick, tables, text),
                 social_ui::Deed::Run(line) => actions.extend(self.say(0, &line, tables, text)),
             }
         }
         actions
     }
 
-    fn menu_of(&mut self, actor: u32, text: &Text) {
+    /// A menu whose rows come back in [`Self::chosen`].
+    pub(super) fn choose_from(&mut self, id: u16, rows: Vec<(String, u32)>, text: &Text) {
+        let row = |(name, n)| (name, crate::text::BROWN, social_ui::Choice::Journey(id, n));
+        let rows = rows.into_iter().map(row).collect();
+        let desktop = &mut self.desktop;
+        self.company.ui.open_menu(rows, desktop, text);
+    }
+
+    pub(super) fn has_sign(&self) -> bool {
+        self.company.balloons.has_sign(self.id)
+    }
+
+    fn menu_of(&mut self, actor: u32, tables: &Tables, text: &Text) {
+        self.company.circle.bonds.own = (self.me.job, self.me.levels.level);
+        self.company.circle.stance = self.stance(actor);
         if actor == self.id {
-            let has_sign = self.company.balloons.has_sign(actor);
-            self.with_ui(text, |ui, around| ui.own_menu(has_sign, around));
+            let rides = self.rides(tables).then_some(actor);
+            // Merchants only.
+            let sells = matches!(self.me.job, 0x6F | 0x71 | 0x73 | 0x75);
+            let walks = journey::on_map(self.map, tables);
+            let has = (self.has_sign(), sells, walks);
+            let form = self.other_form();
+            self.with_ui(text, |ui, around| ui.own_menu(has, rides, form, around));
+        } else if self.pets.knows(actor) {
+            self.pet_menu(actor, text);
         } else if let Some((_, someone)) = self.others.get(&actor) {
             let who = (actor, someone.person, someone.name.clone());
-            let in_groups = (!someone.party.is_empty(), !someone.ring.is_empty());
+            let shop = self.company.shop_of(actor).is_some() && self.may_deal();
+            let in_groups = (!someone.party.is_empty(), !someone.ring.is_empty(), shop);
             self.with_ui(text, |ui, around| ui.menu_of(who, in_groups, around));
         }
     }
@@ -476,26 +588,56 @@ impl Field {
     pub(super) fn update_company(&mut self, dt: f32, tables: &Tables, text: &Text) -> Vec<Action> {
         self.company.balloons.update(dt);
         self.company.world.update(dt);
+        let mut actions = Vec::new();
         for asked in std::mem::take(&mut self.company.asked) {
+            // Who is blocked is refused at once.
+            let circle = &mut self.company.circle;
+            if circle.bonds.blocks(&asked.name) {
+                circle.trading &= asked.what != Request::Trade;
+                let packet = social::reply(asked.what, asked.person, false);
+                actions.push(match asked.what {
+                    Request::Friend => Action::Login(packet),
+                    _ => Action::Send(packet),
+                });
+                continue;
+            }
             let (ui, desktop) = (&mut self.company.ui, &mut self.desktop);
             ui.asked(&asked, desktop, &self.texts, text);
         }
-        let mut actions = Vec::new();
+        for asked in std::mem::take(&mut self.company.circle.bonds.asked) {
+            self.with_ui(text, |ui, around| ui.asked_for_bond(asked, around));
+        }
         for (name, line) in std::mem::take(&mut self.company.whispers) {
-            // `0x813890`; the client plays it at half the volume.
+            // `0x813890`
             if self.with_ui(text, |ui, around| ui.whispered_first(&name, &line, around)) {
-                actions.push(Action::Sound(WHISPER_SOUND));
+                let half = Level {
+                    own: 0.5,
+                    ..Level::FULL
+                };
+                actions.push(Action::Heard(WHISPER_SOUND, half));
             } else {
                 self.hud.log(WHISPER_CHAT, &name, &line);
             }
         }
         if std::mem::take(&mut self.company.clicked) && !self.event.busy() {
-            if self.desktop.covered() {
+            if let Some(id) = garden_ui::listed(&self.garden.pieces, &mut self.desktop) {
+                self.menu_of_piece(id, tables, text);
+            } else if self.desktop.covered() {
                 self.with_ui(text, |ui, around| ui.right_click(around));
             } else {
-                match self.people_under_mouse()[..] {
-                    [] => {}
-                    [one] => self.menu_of(one, text),
+                let mut under = self.people_under_mouse();
+                under.extend(self.pets_under_mouse());
+                match under[..] {
+                    [] => {
+                        let golem = self.golem_under_mouse();
+                        let row = golem.and_then(|id| self.golems.all.get(&id)?.row());
+                        if let Some((id, row)) = golem.zip(row) {
+                            self.with_ui(text, |ui, around| ui.golem_menu(id, row, around));
+                        } else if !self.furniture_menu(tables, text) {
+                            self.guide_menu(text);
+                        }
+                    }
+                    [one] => self.menu_of(one, tables, text),
                     ref several => {
                         let name = |id: &u32| match self.others.get(id) {
                             Some((_, someone)) => (*id, someone.name.clone()),
@@ -515,6 +657,7 @@ impl Field {
     /// What is said and written over heads. Under the windows.
     pub(super) fn draw_heads(&mut self, painter: &mut Painter, options: &Options) {
         self.company.shown = options.over_heads();
+        self.macros.edits = options.edits();
         let shown = self.company.shown;
         let Some(place) = &self.place else { return };
         let map = &place.land.map;
@@ -525,19 +668,21 @@ impl Field {
         let mut heads = Vec::new();
         for (&actor, walker, someone) in others.chain(own) {
             // Whoever is too far away has no name either.
-            let Some(height) = someone.label() else {
+            let Some(height) = someone.head() else {
                 continue;
             };
             let feet = walker.position(map);
-            let at = |height| {
-                let at = self.project(feet + Vec3::Y * height)?;
+            let at = |place| {
+                let at = self.project(feet + place)?;
                 Some((at.x as i32, at.y as i32))
             };
+            let signs = someone.seat.is_none();
             heads.push(Head {
                 actor,
                 away: eye.distance(feet),
-                name: at(height),
-                sign: at(SIGN_HEIGHT),
+                name: at(self.mouth(actor, someone, feet, height)),
+                sign: signs.then(|| at(Vec3::Y * SIGN_HEIGHT)).flatten(),
+                seat: someone.seat.map(|s| s.place),
             });
         }
         heads.sort_by(|a, b| b.away.total_cmp(&a.away));
@@ -545,6 +690,8 @@ impl Field {
         let lit = one_only.then(|| self.people_under_mouse().first().copied());
         let balloons = &mut self.company.balloons;
         balloons.draw(painter, &heads, shown, lit.flatten());
+        self.draw_objects(painter, options);
+        self.draw_golems(painter, options.named("GolemShopComment") != 0);
     }
 
     pub(super) fn draw_banners(&self, painter: &mut Painter) {
@@ -555,13 +702,14 @@ impl Field {
     /// Fills the windows just before they are drawn.
     pub(super) fn prepare_company(&mut self, painter: &mut Painter, tables: &Tables) {
         let Some(place) = &self.place else { return };
-        let own = &self.hud.own;
+        let own = &self.me;
         let (job, cell) = (own.job as i32, place.player.walker.cell());
         let wearer = self.wearer();
         let Company {
             circle,
             ui,
             worn,
+            tasks,
             quests,
             world,
             search,
@@ -575,14 +723,27 @@ impl Field {
             map: self.map,
             job,
             level: own.levels.level,
-            job_level: own.levels.job(own.job, own.joint),
+            job_level: own.job_level(),
             ..Default::default()
         };
+        let words = |someone: &Actor| std::array::from_fn(|i| someone.fight.words[i]);
         let seen = |actor: u32| {
+            if actor == self.id {
+                return Some((
+                    own.name.clone(),
+                    own.points[0],
+                    own.most[0],
+                    words(&self.own),
+                ));
+            }
             let (_, someone) = self.others.get(&actor)?;
             let fight = &someone.fight;
-            let words = std::array::from_fn(|i| fight.words[i]);
-            Some((someone.name.clone(), fight.points[0], fight.most[0], words))
+            Some((
+                someone.name.clone(),
+                fight.points[0],
+                fight.most[0],
+                words(someone),
+            ))
         };
         let (desktop, texts) = (&mut self.desktop, &self.texts);
         let given = (&tables.words, &**texts, &self.loader);
@@ -597,7 +758,7 @@ impl Field {
         };
         worn.prepare(desktop, &mut shelf);
         let stock = &mut self.stock;
-        quests.prepare(me.level, stock, desktop, all, &painter.small);
+        quests.prepare(tasks, me.level, stock, desktop, all, &painter.small);
         let party = circle.members.iter();
         let party = party.filter(|p| p.map == self.map && p.id != circle.me);
         let party = party.map(|p| (p.index, p.name.clone(), p.cell));
@@ -608,7 +769,7 @@ impl Field {
             degrees: place.player.walker.degrees(),
         };
         search.prepare(desktop);
-        world.prepare(quests.shown(), &here, desktop, all, painter);
+        world.prepare(quests.shown(tasks), &here, desktop, all, painter);
         ui.prepare(circle, (&me, shown.party), desktop, given, painter, seen);
     }
 }

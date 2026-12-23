@@ -5,7 +5,7 @@
 
 use crate::info::Texts;
 use crate::options::{Kind as Row, Options, PRESETS, Place, RESOLUTION, TABS, Values};
-use crate::ui::{CLOSE, Control, Desktop, Kind, Sheet, Sprite, Window};
+use crate::ui::{CLOSE, Control, Desktop, Kind, Sheet, Sprite, Window, caption};
 use std::rc::Rc;
 
 pub const WINDOW: u16 = 0x334;
@@ -179,7 +179,6 @@ impl OptionsUi {
             size: (460, 350),
             title: Some(self.texts.get("GAME_SYS_TITLE").to_owned()),
             icon: true,
-            mascot: true,
             controls: self.controls(),
             // Nothing in it has the keys at first.
             focus: usize::MAX,
@@ -210,8 +209,7 @@ impl OptionsUi {
         controls.push(control(0, [0, 62, 459, 78], line));
         let selected = controls.remove(self.tab);
         controls.push(selected);
-        let cross = Control::button(CLOSE, [432, -13, 24, 24], Sheet::Title, (208, 28));
-        controls.push(cross.looks([0, 1, 0, 3, 0]));
+        controls.push(caption(CLOSE, 460, 0, false));
         let button = |id, x, at| Control::button(id, [x, 324, 56, 16], Sheet::Buttons, at);
         controls.extend([
             button(OK, 125, (0, 0)),

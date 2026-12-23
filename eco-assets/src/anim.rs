@@ -74,6 +74,16 @@ fn clip(b: &Block) -> Option<Clip> {
 }
 
 impl Clip {
+    /// Moves nothing: what the client plays from a file without an animation (`0x52d950` calls that a success).
+    pub fn empty() -> Self {
+        Self {
+            bones: Vec::new(),
+            times: vec![0.0],
+            keys: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+
     /// Time of the last key.
     pub fn end(&self) -> f32 {
         self.times[self.times.len() - 1]

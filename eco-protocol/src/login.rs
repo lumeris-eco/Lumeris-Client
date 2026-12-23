@@ -112,6 +112,19 @@ pub fn login(
     Some(p)
 }
 
+/// A text with its closing NUL, behind its length, which takes five bytes from 0xFD on (`0x40db9e`, `0x40d7a6`).
+pub(crate) fn put_text(p: &mut Vec<u8>, text: &str) {
+    let length = text.len() + 1;
+    match length {
+        ..0xFD => p.push(length as u8),
+        _ => {
+            p.push(0xFD);
+            p.extend((length as u32).to_be_bytes());
+        }
+    }
+    p.extend(text.bytes().chain([0]));
+}
+
 /// Reads a packet body in order. The packet is already complete, so running out of bytes is a bad packet.
 pub(crate) struct Body<'a>(pub(crate) &'a [u8]);
 
@@ -234,6 +247,8 @@ pub struct Character {
     /// First job, both second jobs, third job.
     pub job_levels: [u32; 4],
     pub quests_left: u32,
+    /// Row of `motion_wait.csv`: whose way to stand and move it has. 0 its own.
+    pub wait: u16,
 }
 
 /// 0x0028: the account's characters; empty slots are left out.
@@ -261,6 +276,7 @@ pub fn parse_char_list(packet: &[u8]) -> Result<Vec<Character>, DecodeError> {
             };
             let race = get(0)?;
             Ok(Character {
+                wait: 0,
                 slot,
                 name,
                 race,
@@ -528,6 +544,7 @@ mod tests {
             level: 141,
             job_levels: [151, 171, 181, 191],
             quests_left: 161,
+            wait: 0,
         };
         assert_eq!(parse_char_list(&p), Ok(vec![emi]));
         for n in 0..p.len() {

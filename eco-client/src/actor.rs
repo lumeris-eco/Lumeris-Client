@@ -4,23 +4,30 @@
 //! `0x867540`, labels `0x8dec20` and `0x8fdc60`, their colours `0x8e4770`, who is near `0x8fa2d0`.
 
 mod moves;
+pub mod ride;
 
-use crate::character::{Character, Wardrobe};
+use crate::airship;
+use crate::character::{Cast, Character, Wardrobe};
 use crate::effect::{Art, Files};
 use crate::fight::{self, Fighter};
 use crate::gallery::Picture;
+use crate::loading::{Curtain, Wanted};
 use crate::look::{REST, RUN, STAND, Tables, WALK, motion};
 use crate::numbers;
-use crate::scenery::Land;
+use crate::online::Dressed;
+use crate::scenery::{Air, Land};
+use crate::solid::Solid;
 use crate::walk::{Gait, Walker};
 use eco_assets::archive::Archive;
 use eco_assets::spr::parse_sprite;
 use eco_assets::ssp::{Skills, parse_skills};
-use eco_assets::tex::{Texture, parse_png, parse_texture};
+use eco_assets::tex::{Texture, parse_bmp, parse_png, parse_texture};
 use eco_protocol::login;
 use eco_protocol::map::Outfit;
+use eco_protocol::possession::Seat;
 use eco_render::{Drawable, Renderer};
 use glam::{Mat4, Quat, Vec3};
+use std::collections::VecDeque;
 use std::io::{Error, Result};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -44,12 +51,15 @@ pub enum Body {
     Person(Box<login::Character>, Outfit),
     /// By its number in the picture tables.
     Creature(u32),
+    /// By the name of its model.
+    Thing(String),
 }
 
 /// What the loading thread has to do. Figures have a ticket, so that one that comes too late is noticed.
 enum Order {
     Land(u32),
-    Figure(u32, Body, Vec<&'static str>),
+    /// The last is [`Actor::first`].
+    Figure(u32, Body, Vec<&'static str>, bool),
     /// The large picture of an NPC, by its file.
     Portrait(u32, String),
     Picture(Picture),
@@ -65,6 +75,32 @@ enum Order {
     Emblem(String),
     /// The picture of a world.
     Continent(u32),
+    /// Another sky, or else other weather, for a map, by its number.
+    Air(u32, bool, u8),
+    /// What a flying garden is made of.
+    Ship(u32, airship::Parts, airship::Side),
+    Screen(
+        Option<&'static str>,
+        Vec<Option<Dressed>>,
+        Sender<Result<Cast>>,
+    ),
+    Curtain(Wanted, Sender<Curtain>),
+}
+
+impl Order {
+    /// The monsters of a full map take seconds: the map and what the player looks at go before them.
+    fn turn(&self) -> u8 {
+        match self {
+            Self::Land(_) => 0,
+            Self::Icon(_) | Self::Skill(_) | Self::Emblem(_) => 1,
+            Self::Picture(_) | Self::Portrait(..) | Self::Continent(_) | Self::Screen(..) => 1,
+            Self::Figure(.., true) => 2,
+            Self::Effect(_) | Self::Fights | Self::Air(..) | Self::Ship(..) | Self::Curtain(..) => {
+                3
+            }
+            Self::Figure(.., false) => 4,
+        }
+    }
 }
 
 pub enum Loaded {
@@ -78,6 +114,8 @@ pub enum Loaded {
     Skill(u16, Option<Texture>),
     Emblem(String, Option<Texture>),
     Continent(u32, Option<Texture>),
+    Air(u32, Air),
+    Ship(u32, Vec<(usize, Character)>),
 }
 
 /// The thread that reads maps and figures while the screen goes on.
@@ -94,14 +132,26 @@ fn work(data: PathBuf, orders: Receiver<Order>, loaded: Sender<Loaded>) {
         .ok();
     let mut icons = Archive::open(&data.join("sprite/item/item")).ok();
     let mut emblems = Archive::open(&data.join("sprite/skillicon/skillicon")).ok();
-    for order in orders {
+    let mut chips = Archive::open(&data.join("sprite/chip/chip")).ok();
+    let mut cards = Archive::open(&data.join("sprite/iriscard/iriscard")).ok();
+    let mut waiting = VecDeque::new();
+    loop {
+        if waiting.is_empty() {
+            waiting.extend(orders.recv());
+        }
+        waiting.extend(orders.try_iter());
+        let next = (0..waiting.len()).min_by_key(|&n| waiting[n].turn());
+        let Some(order) = next.and_then(|n| waiting.remove(n)) else {
+            return;
+        };
         let done = match order {
             Order::Land(id) => Loaded::Land(id, Land::load(&data, id).map(Box::new)),
-            Order::Figure(ticket, body, motions) => {
+            Order::Figure(ticket, body, motions, _) => {
                 let figure = match (&mut wardrobe, &body) {
                     (Err(e), _) => Err(Error::other(e.to_string())),
                     (Ok(w), Body::Person(look, outfit)) => w.person(look, outfit, &motions),
                     (Ok(w), Body::Creature(pict)) => w.creature(*pict, &motions),
+                    (Ok(w), Body::Thing(name)) => w.model(&format!("{name}.TXT"), 0, &motions, ""),
                 };
                 Loaded::Figure(ticket, figure)
             }
@@ -116,8 +166,40 @@ fn work(data: PathBuf, orders: Receiver<Order>, loaded: Sender<Loaded>) {
                 Loaded::Picture(which, picture.ok())
             }
             Order::Emblem(file) => {
-                let bytes = emblems.as_mut().and_then(|a| a.read(&file).ok().flatten());
-                Loaded::Emblem(file, bytes.and_then(|b| parse_texture(&b)))
+                let mut find = |name: &str| {
+                    let archives = [&mut emblems, &mut chips, &mut cards];
+                    let mut found = archives.into_iter().flatten();
+                    found.find_map(|a| a.read(name).ok().flatten())
+                };
+                // A few cards have none of their own.
+                let other = file.ends_with("iris_s.png").then_some("10000000iris_s.png");
+                let bytes = find(&file).or_else(|| find(other?));
+                // Some are beside the archives. The names are all from the client's own files.
+                let bytes = bytes.or_else(|| std::fs::read(data.join("sprite").join(&file)).ok());
+                let parse = |b: Vec<u8>| parse_bmp(&b).or(parse_png(&b)).or(parse_texture(&b));
+                Loaded::Emblem(file, bytes.and_then(parse))
+            }
+            Order::Air(map, sky, number) => match Air::load(&data, map, sky, number) {
+                Ok(Some(air)) => Loaded::Air(map, air),
+                Ok(None) => continue,
+                Err(e) => {
+                    eprintln!("Cuaca: {e}");
+                    continue;
+                }
+            },
+            Order::Ship(ticket, parts, side) => {
+                let models = wardrobe.as_mut().map(|w| airship::load(w, &parts, side));
+                Loaded::Ship(ticket, models.unwrap_or_default())
+            }
+            // Nobody may want them any more.
+            Order::Screen(room, looks, back) => {
+                let wardrobe = wardrobe.as_mut().map_err(|e| Error::other(e.to_string()));
+                let _ = back.send(wardrobe.and_then(|w| w.cast(room, &looks)));
+                continue;
+            }
+            Order::Curtain(wanted, back) => {
+                let _ = back.send(wanted.load(wardrobe.as_mut().ok()));
+                continue;
             }
             Order::Continent(world) => Loaded::Continent(world, continent(&data, world)),
             Order::Icon(id) => Loaded::Icon(id, icons.as_mut().and_then(|a| icon(a, id))),
@@ -201,8 +283,29 @@ impl Loader {
         let _ = self.orders.send(Order::Continent(world));
     }
 
+    pub fn air(&self, map: u32, sky: bool, number: u8) {
+        let _ = self.orders.send(Order::Air(map, sky, number));
+    }
+
     pub fn portrait(&self, npc: u32, file: &str) {
         let _ = self.orders.send(Order::Portrait(npc, file.to_owned()));
+    }
+
+    /// Who stands in a screen before the map, and its room if it has none yet. None is nobody.
+    pub fn screen(
+        &self,
+        room: Option<&'static str>,
+        looks: Vec<Option<Dressed>>,
+    ) -> Receiver<Result<Cast>> {
+        let (back, cast) = channel();
+        let _ = self.orders.send(Order::Screen(room, looks, back));
+        cast
+    }
+
+    pub fn curtain(&self, wanted: Wanted) -> Receiver<Curtain> {
+        let (back, curtain) = channel();
+        let _ = self.orders.send(Order::Curtain(wanted, back));
+        curtain
     }
 
     pub fn start(data: PathBuf) -> Self {
@@ -221,9 +324,16 @@ impl Loader {
         let _ = self.orders.send(Order::Land(id));
     }
 
-    fn figure(&mut self, body: Body, motions: Vec<&'static str>) -> u32 {
+    pub fn ship(&mut self, parts: airship::Parts, side: airship::Side) -> u32 {
         self.tickets += 1;
-        let _ = self.orders.send(Order::Figure(self.tickets, body, motions));
+        let _ = self.orders.send(Order::Ship(self.tickets, parts, side));
+        self.tickets
+    }
+
+    fn figure(&mut self, body: Body, motions: Vec<&'static str>, first: bool) -> u32 {
+        self.tickets += 1;
+        let order = Order::Figure(self.tickets, body, motions, first);
+        let _ = self.orders.send(order);
         self.tickets
     }
 }
@@ -233,6 +343,8 @@ pub enum Kind {
     Player,
     Pet,
     Npc,
+    /// Of a flying garden. Its name shows under the mouse only.
+    Furniture,
     /// The colour of its name, if it does not depend on its level.
     Monster {
         level: u32,
@@ -270,6 +382,8 @@ pub struct Actor {
     alpha: f32,
     /// Near enough to the player to be seen.
     near: bool,
+    /// The player looks at it, so it is loaded before the others.
+    pub first: bool,
     /// None until the server has told.
     pub body: Option<Body>,
     /// The motions that were asked for with `ticket`.
@@ -283,6 +397,23 @@ pub struct Actor {
     /// It was on its way in the last frame.
     walks: bool,
     pub fight: Fighter,
+    pub camp: eco_protocol::war::Camp,
+    /// In whom it sits.
+    pub seat: Option<Seat>,
+    /// It is out of sight in there, or its player is (`0x903000`).
+    pub unseen: bool,
+    /// Half there: what possesses something of its own, and its pet (`0x8e9c10`, `0x8ea590`).
+    pub veiled: bool,
+    /// Where it sits in sight, on what its host rides.
+    pub perch: Option<ride::Perch>,
+    /// All of it is black, as nobody knows what it looks like.
+    pub black: bool,
+    /// What it rides. That has the same place and does the same.
+    pub mount: Option<Box<Actor>>,
+    /// Of a mount: its rider is not drawn (`0x8fe510`).
+    pub hides_rider: bool,
+    /// Not drawn, whatever else is known.
+    pub hidden: bool,
 }
 
 impl Actor {
@@ -302,6 +433,7 @@ impl Actor {
             solid: 1.0,
             alpha: 0.0,
             near: true,
+            first: false,
             body: None,
             motions: Vec::new(),
             ticket: 0,
@@ -311,6 +443,15 @@ impl Actor {
             special: None,
             walks: false,
             fight: Fighter::default(),
+            camp: Default::default(),
+            seat: None,
+            unseen: false,
+            veiled: false,
+            perch: None,
+            black: false,
+            mount: None,
+            hides_rider: false,
+            hidden: false,
         }
     }
 
@@ -342,7 +483,7 @@ impl Actor {
         if self.body.as_ref() == Some(&body) && self.motions == motions {
             return;
         }
-        self.ticket = loader.figure(body.clone(), motions.clone());
+        self.ticket = loader.figure(body.clone(), motions.clone(), self.first);
         self.waiting = true;
         (self.body, self.motions) = (Some(body), motions);
     }
@@ -361,6 +502,9 @@ impl Actor {
             return;
         }
         self.settle();
+        if let Some(mount) = &mut self.mount {
+            mount.perform(number, repeat, speed, walks, tables, loader);
+        }
         let speed = if speed < 1 { 10 } else { speed };
         self.special = Some(Special {
             motion: motion(number),
@@ -395,6 +539,11 @@ impl Actor {
         self.waiting
     }
 
+    /// Whether it has a figure.
+    pub fn built(&self) -> bool {
+        self.figure.is_some()
+    }
+
     /// Takes the figure if it is the last one that was asked for, or else gives it back.
     pub fn arrive(
         &mut self,
@@ -403,14 +552,21 @@ impl Actor {
         renderer: &Renderer,
     ) -> Option<Result<Character>> {
         if !self.waiting || self.ticket != ticket {
-            return Some(figure);
+            return match &mut self.mount {
+                Some(mount) => mount.arrive(ticket, figure, renderer),
+                None => Some(figure),
+            };
         }
         self.waiting = false;
         match figure {
             Ok(mut character) => {
                 let titania = matches!(&self.body, Some(Body::Person(look, _)) if look.race == 1);
                 character.stand_in_box(titania);
+                if self.black {
+                    character.blacken();
+                }
                 let drawables = character.upload(renderer);
+                self.fight.tints.fresh();
                 let effects = character.effects();
                 let before = self.figure.replace((character, drawables));
                 // With other clips it is still the same figure, whose effects go on.
@@ -436,6 +592,10 @@ impl Actor {
         range: i32,
         tables: &Tables,
     ) -> Vec<u32> {
+        let mount = self.mount.as_mut();
+        let mut sounds = mount.map_or_else(Vec::new, |mount| {
+            mount.update(dt, walker, away, range, tables)
+        });
         let near = away <= range;
         if near && !self.near {
             self.appear();
@@ -445,19 +605,25 @@ impl Actor {
             true => (self.alpha - dt / APPEAR_SECONDS).max(0.0),
             false => (self.alpha + dt / APPEAR_SECONDS).min(self.solid),
         };
-        let gait = walker.gait.map(|gait| match gait {
+        let gait = self.perch.map_or(walker.gait, |perch| perch.gait);
+        let gait = gait.map(|gait| match gait {
             Gait::Walk => WALK,
             Gait::Run => RUN,
         });
+        let slid = self.fight.slides && gait.is_none();
         self.walks = gait.is_some();
-        if self.walks && !self.stays() {
+        if slid {
+            self.fight.slides = false;
+            self.stand();
+        }
+        if self.walks && !self.stays() && !self.fight.slides {
             self.special = None;
         }
         self.go_on(tables);
         let ready = self.fight.ready;
         let stand = self.fight.stands();
         let Some((character, _)) = &mut self.figure else {
-            return Vec::new();
+            return sounds;
         };
         if let Some(Special { motion, repeat, .. }) = self.special
             && !repeat
@@ -497,9 +663,21 @@ impl Actor {
             true => character.play_once(next, fade),
             false => character.play(next, fade),
         }
-        let sounds = character.advance(dt * rate);
+        sounds.extend(character.advance(dt * rate));
         self.fight.struck |= character.struck && self.fight.holds();
+        if self.fight.holds() {
+            self.fight.flings += character.flung;
+        }
         sounds
+    }
+
+    /// On the ground, or where a mount has its seat (`0x9014c0`).
+    fn root(&self, position: Vec3, rotation: Quat) -> Mat4 {
+        let mount = self.mount.as_ref();
+        let seat = mount.and_then(|m| m.bone(position, rotation, b"s_chara"));
+        let seat = self.perch.map(|perch| perch.seat).or(seat);
+        let ground = || Mat4::from_rotation_translation(rotation, position);
+        seat.unwrap_or_else(ground) * Mat4::from_scale(Vec3::splat(self.scale))
     }
 
     /// Puts it where it is, and gives what to draw and whether it is see-through.
@@ -509,11 +687,18 @@ impl Actor {
         position: Vec3,
         rotation: Quat,
     ) -> Option<(&[Drawable], bool)> {
+        // A rider shows when there is something to sit on.
+        let rides = self.mount.as_ref();
+        let gone = self.hidden || self.unseen || self.fight.unseen();
+        if gone || rides.is_some_and(|m| m.hides_rider || m.waiting) {
+            return None;
+        }
         let (character, drawables) = self.figure.as_ref().filter(|_| self.near)?;
-        let scale = Vec3::splat(self.scale);
-        let root = Mat4::from_scale_rotation_translation(scale, rotation, position);
-        character.place(renderer, drawables, root, self.alpha);
-        Some((drawables, self.alpha < 1.0))
+        let alpha = self.alpha * if self.veiled { 0.5 } else { 1.0 };
+        let root = self.root(position, rotation);
+        character.place(renderer, drawables, root, alpha);
+        self.fight.tints.paint(renderer, character, drawables);
+        Some((drawables, alpha < 1.0))
     }
 
     /// The effects of its models, as if it had just come.
@@ -535,37 +720,64 @@ impl Actor {
 
     /// A point on it, see [`Character::bone`].
     pub fn bone(&self, position: Vec3, rotation: Quat, name: &[u8]) -> Option<Mat4> {
-        let scale = Vec3::splat(self.scale);
-        let root = Mat4::from_scale_rotation_translation(scale, rotation, position);
+        let root = self.root(position, rotation);
         self.figure.as_ref()?.0.bone(root, name)
+    }
+
+    /// Its boxes, for whoever would walk through it.
+    pub fn solids(&self, position: Vec3, rotation: Quat) -> Vec<Solid> {
+        let root = self.root(position, rotation);
+        let boxes = self.figure.iter().flat_map(|(c, _)| &c.boxes);
+        boxes.map(|b| Solid::new(b, root)).collect()
     }
 
     /// Whether the mouse can take it at `position` on the line from `eye` along `direction`.
     pub fn hit(&self, position: Vec3, rotation: Quat, eye: Vec3, direction: Vec3) -> bool {
-        let Some((character, _)) = self.figure.as_ref().filter(|_| self.near) else {
+        let taken = !self.near || self.unseen || self.perch.is_some();
+        let Some((character, _)) = self.figure.as_ref().filter(|_| !taken) else {
             return false;
         };
-        let scale = Vec3::splat(self.scale);
-        let root = Mat4::from_scale_rotation_translation(scale, rotation, position);
+        let root = self.root(position, rotation);
         character.hit(root, eye, direction)
     }
 
     /// How far above its feet the label is. None if it has no label now.
     pub fn label(&self) -> Option<f32> {
-        if self.nameless || !self.near {
+        self.head().filter(|_| !self.apart())
+    }
+
+    /// Whether it possesses, or its player does: it has no label, and nothing is heard of it (`0x8dec20`, `0x900480`).
+    pub fn apart(&self) -> bool {
+        self.seat.is_some() || self.unseen || self.veiled
+    }
+
+    /// Whether it shows what only characters have around them (`0x8fe690`).
+    pub fn personal(&self) -> bool {
+        let covered = self.mount.as_ref().is_some_and(|m| m.hides_rider);
+        self.kind == Kind::Player && !self.apart() && !covered
+    }
+
+    /// The same also for whoever possesses, which has no label but may speak.
+    pub fn head(&self) -> Option<f32> {
+        if self.nameless || !self.near || self.hidden {
             return None;
         }
         let (character, _) = self.figure.as_ref()?;
         let b = character.boxes.first()?;
         let half: f32 = (0..3).map(|i| (b.axes[i][1] * b.size[i] / 2.0).abs()).sum();
-        Some((b.center[1] + half) * self.scale + ABOVE)
+        // `0x8f9620`
+        let half = half * if self.seat.is_some() { 0.3 } else { 1.0 };
+        let saddle = self.mount.as_ref();
+        let saddle = saddle.and_then(|m| m.bone(Vec3::ZERO, Quat::IDENTITY, b"s_chara"));
+        let saddle = saddle.map_or(0.0, |saddle| saddle.w_axis.y);
+        Some(saddle + (b.center[1] + half) * self.scale + ABOVE)
     }
 
-    /// `level` of the player.
+    /// `level` of the player. Those of players and pets are in [`crate::arena::color`].
     pub fn color(&self, level: u32) -> u32 {
         match self.kind {
             Kind::Player | Kind::Pet => WHITE,
-            Kind::Npc => NPC,
+            Kind::Npc | Kind::Furniture => NPC,
             Kind::Monster { color: Some(c), .. } => c,
             Kind::Monster { level: own, .. } if own >= level + 5 => STRONG,
             Kind::Monster { level: own, .. } if own + 5 <= level => WEAK,
@@ -697,5 +909,20 @@ mod tests {
         }
         assert_eq!(wardrobe.tables.act(0, RUN), "122");
         assert_eq!(wardrobe.tables.act(3, REST), "364");
+    }
+
+    #[test]
+    fn what_the_player_looks_at_is_loaded_first() {
+        let figure = |ticket, first| Order::Figure(ticket, Body::Creature(1), vec![], first);
+        let orders = [
+            figure(1, false),
+            Order::Effect(1),
+            figure(2, true),
+            Order::Icon(1),
+            Order::Land(1),
+            Order::Icon(2),
+        ];
+        let turns = orders.iter().map(Order::turn);
+        assert_eq!(turns.collect::<Vec<_>>(), [4, 3, 2, 1, 0, 1]);
     }
 }

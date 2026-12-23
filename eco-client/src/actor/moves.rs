@@ -78,6 +78,10 @@ impl Actor {
         if self.holds() || !(force || ended || fight::rank(what) <= running) {
             return false;
         }
+        // Whoever rides does it from its own row, the mount from the first one (`0x903ba0`).
+        if let Some(mount) = &mut self.mount {
+            mount.act(what, 0, repeat, true, tables, loader);
+        }
         let delay = self.fight.blows.front().map_or(0, |blow| blow.delay);
         self.settle();
         self.special = Some(Special {
@@ -112,6 +116,7 @@ impl Actor {
 
     /// Every motion that starts ends what held the one before (`0x8feab0`).
     pub(super) fn settle(&mut self) {
+        self.fight.slides = false;
         self.fight.swing = Swing::None;
         if self.fight.state == State::Uses {
             self.fight.state = State::Free;
@@ -120,10 +125,21 @@ impl Actor {
 
     /// Stands at once, if it does something of a fight.
     pub fn stand(&mut self) {
+        if let Some(mount) = &mut self.mount {
+            mount.stand();
+        }
         if self.special.is_some_and(|s| s.code != 0) {
             self.special = None;
             self.settle();
         }
+    }
+
+    /// Ends a motion that repeats.
+    pub fn rest(&mut self) {
+        if let Some(mount) = &mut self.mount {
+            mount.rest();
+        }
+        self.special = self.special.filter(|s| s.code != 0 || !s.repeat);
     }
 
     /// Whether walking does not end what it does.
@@ -206,7 +222,7 @@ mod tests {
     use crate::character::Wardrobe;
     use crate::fight::{DEAD, FALL, HURT, READY, SWINGS};
     use crate::scenery::Land;
-    use crate::walk::Walker;
+    use crate::walk::{Gait, Walker};
     use eco_protocol::map::Spot;
     use std::path::Path;
 
@@ -279,5 +295,20 @@ mod tests {
         actor.become_so([0; 12], &tables, &mut loader);
         go(&mut actor, 5.0);
         assert!(actor.special.is_none() && actor.visible());
+
+        // What slides goes on on the way, and ends there.
+        let clip = tables.act(actor.set, fight::USE);
+        assert!(actor.start(fight::USE, clip, true, true, &tables, &mut loader));
+        actor.fight.slides = true;
+        let mut walker = walker.clone();
+        walker.go(land.map.centre((142, 136)).into(), Some(Gait::Run), None);
+        walker.rush = 5.0;
+        actor.update(0.1, &walker, 0, 9, &tables);
+        assert!(actor.special.is_some_and(|s| s.code == fight::USE));
+        walker.update(0.1, &land.map);
+        assert!(walker.gait.is_some());
+        walker.update(0.1, &land.map);
+        actor.update(0.1, &walker, 0, 9, &tables);
+        assert!(walker.gait.is_none() && actor.special.is_none());
     }
 }

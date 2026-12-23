@@ -3,8 +3,10 @@
 //! From eco.exe: a line `0x88ab40` with its table `0xcd1018`, sitting down `0x81ace0`, motions `0x81ab30`, emotions `0x81aac0` and `0x8c2a80`,
 //! keys `0x763470` and `0x91aa50`, their tables `0x961740` and `0x761280`.
 
+use crate::info::Texts;
 use crate::look::{cell, number};
 use crate::menu;
+use crate::waits::{self, Wait};
 use eco_assets::archive::Archive;
 use eco_assets::table::parse_table;
 use std::collections::HashMap;
@@ -16,9 +18,9 @@ pub const SIT: u16 = 135;
 /// Walks instead of running, or runs again.
 pub const PACE: u16 = 1000;
 
+#[derive(Default)]
 pub struct Gesture {
     pub id: u32,
-    pub motion: bool,
     pub name: String,
     words: [String; 2],
     pub repeat: bool,
@@ -29,7 +31,7 @@ pub struct Gesture {
     pub tab: i32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Word {
     /// The same as this row of the menu.
     Menu(u16),
@@ -43,24 +45,39 @@ pub enum Word {
     Face(i32),
     /// Writes to everybody near, the party or the ring from now on.
     Mode(usize),
+    /// A page of the shortcut bar.
+    Page(usize),
+    /// By their names.
+    Skill(String, u8),
+    Item(String),
+    /// The same for the job chat of this number.
+    Job(usize),
     /// The window with the own values.
     Values,
     /// The small map: small, large, closed.
     Map,
-    /// Another page of the shortcut bar, or back from it.
-    Page(usize),
-    /// Uses a skill: its name and the level follow.
-    Skill,
+    /// What the own partner does from now on.
+    Order(u8),
+    /// A motion with the own partner, from 0.
+    Together(u32),
+    /// The way to stand in this row of [`Words::waits`].
+    Wait(usize),
+    /// A motion that needs the secure login, and whether it goes on.
+    Special(u16, bool),
     /// Known, but what it does is not here.
     Nothing,
 }
+
+/// By Alt instead of Ctrl, and the key.
+pub type Keys = HashMap<(bool, char), String>;
 
 #[derive(Default)]
 pub struct Words {
     pub emotions: Vec<Gesture>,
     pub motions: Vec<Gesture>,
-    /// By Alt instead of Ctrl, and the key.
-    keys: HashMap<(bool, char), String>,
+    pub waits: Vec<Wait>,
+    /// Those of a new character.
+    pub keys: Keys,
 }
 
 const WINDOWS: [(&str, u16); 20] = [
@@ -72,7 +89,7 @@ const WINDOWS: [(&str, u16); 20] = [
     ("/ui_quest", menu::QUEST),
     ("/ui_commentlist", 0x07),
     ("/ui_comment", 0x07),
-    ("/ui_macro", 0x0A),
+    ("/ui_macro", menu::MACROS),
     ("/ui_system", menu::OPTIONS),
     ("/help", 0x0C),
     ("/ui_party", menu::PARTY),
@@ -86,13 +103,11 @@ const WINDOWS: [(&str, u16); 20] = [
     ("/ui_title", 0x2F),
 ];
 
-/// TODO: known to the client and swallowed here, give each its meaning with what it belongs to: skills and items,
-/// the camera, the settings, chat rooms, videos.
-const LATER: [&str; 30] = [
+/// TODO: known to the client and swallowed here, give each its meaning with what it belongs to: the camera, the settings, chat rooms, videos.
+const LATER: [&str; 21] = [
     "/ui_snap",
     "/ui_default",
     "/scrshot",
-    "/useitem",
     "/setrenderrange",
     "/shadowtype",
     "/outlinetype",
@@ -102,7 +117,6 @@ const LATER: [&str; 30] = [
     "/ssmode",
     "/chatroomtitle",
     "/chatroomtext",
-    "/simple_ai",
     "/view_mode_change",
     "/camera_move",
     "/satelite",
@@ -112,13 +126,6 @@ const LATER: [&str; 30] = [
     "/vc_play",
     "/vc_stop",
     "/vc_end",
-    "/chat_c",
-    "/chat_m",
-    "/chat_nv",
-    "/chat_ft",
-    "/chat_su",
-    "/chat_bp",
-    "/chat_dem",
 ];
 
 fn gestures(rows: &[Vec<String>], first: usize, repeats: bool) -> Vec<Gesture> {
@@ -127,7 +134,6 @@ fn gestures(rows: &[Vec<String>], first: usize, repeats: bool) -> Vec<Gesture> {
     let rows = rows.iter().filter(|r| number(r, first + 1) > 0);
     let gesture = |r: &Vec<String>| Gesture {
         id: number(r, first + 1),
-        motion: repeats,
         name: cell(r, first + 2).to_owned(),
         repeat: repeats && number(r, first + 3) != 0,
         words: [4, 5].map(|i| cell(r, first + i).to_owned()),
@@ -139,20 +145,22 @@ fn gestures(rows: &[Vec<String>], first: usize, repeats: bool) -> Vec<Gesture> {
 }
 
 /// `<CODE KEY="A">/word</CODE>` below `<ALT>` and `<CTR>`.
-fn keys(file: &str) -> HashMap<(bool, char), String> {
+pub fn keys(file: &str) -> Keys {
     let mut keys = HashMap::new();
     let mut alt = None;
     for line in file.lines().map(str::trim) {
         match line {
             "<ALT>" => alt = Some(true),
             "<CTR>" => alt = Some(false),
+            // The bar is after it, in the same form.
+            "</MacroCode>" => break,
             _ => {
                 let key = line.strip_prefix("<CODE KEY=\"");
                 let key = key.and_then(|l| l.strip_suffix("</CODE>"));
                 if let Some((key, text)) = key.and_then(|l| l.split_once("\">"))
                     && let Some((alt, key)) = alt.zip(key.chars().next())
                 {
-                    keys.insert((alt, key), text.to_owned());
+                    keys.insert((alt, key), unescape(text));
                 }
             }
         }
@@ -160,14 +168,35 @@ fn keys(file: &str) -> HashMap<(bool, char), String> {
     keys
 }
 
+/// The motions with the partner have these numbers in the emotion window (`0x8c2fd0`).
+pub const TOGETHER: u32 = 20_000;
+
+/// `&` comes last, or it would make others.
+pub fn unescape(text: &str) -> String {
+    let text = text.replace("&lt;", "<").replace("&gt;", ">");
+    text.replace("&quot;", "\"").replace("&amp;", "&")
+}
+
 impl Words {
     pub fn open(data: &Path) -> Result<Self> {
         let mut archive = Archive::open(&data.join("xls/table"))?;
         let mut read = |name: &str| archive.read(name).map(Option::unwrap_or_default);
+        let together = (0..5).map(|n| {
+            let words = [format!("/combi{}", n + 1), String::new()];
+            Gesture::new(TOGETHER + n, "", words, false)
+        });
+        let (waits, waiting) = waits::read(&parse_table(&read("motion_wait.csv")?));
+        let motions = gestures(&parse_table(&read("motion.csv")?), 1, true);
         Ok(Self {
             emotions: gestures(&parse_table(&read("emotion.csv")?), 0, false),
-            motions: gestures(&parse_table(&read("motion.csv")?), 1, true),
-            // TODO: those that the player has changed are in config/Chara1.xml, read that with the macro window.
+            // They stand before the others.
+            motions: waiting
+                .into_iter()
+                .chain(together)
+                .chain(waits::special())
+                .chain(motions)
+                .collect(),
+            waits,
             keys: keys(&String::from_utf8_lossy(&read("defaultmacro.csv")?)),
         })
     }
@@ -188,11 +217,30 @@ impl Words {
             "/ui_sc_def" => Some(Word::Page(0)),
             "/ui_sc_alt" => Some(Word::Page(1)),
             "/ui_sc_ctrl" => Some(Word::Page(2)),
-            "/useskill" => Some(Word::Skill),
+            // The client cuts at every space, so that it finds no name of two words (`0x888760`, `0x888930`).
+            "/useskill" => {
+                let level = rest
+                    .rsplit_once(' ')
+                    .and_then(|(name, n)| Some((name, n.parse().ok()?)));
+                let (name, level) = level.unwrap_or((rest, 1));
+                Some(Word::Skill(name.to_owned(), level))
+            }
+            "/useitem" => {
+                let name = rest.strip_prefix("body ").unwrap_or(rest);
+                Some(Word::Item(name.to_owned()))
+            }
             "/chat_o" => Some(Word::Mode(0)),
             "/chat_p" => Some(Word::Mode(1)),
             "/chat_r" => Some(Word::Mode(2)),
             "/chat_w" => Some(Word::Mode(3)),
+            "/simple_ai" => Some(rest.trim().parse().map_or(Word::Nothing, Word::Order)),
+            "/chat_c" => Some(Word::Mode(4)),
+            "/chat_m" => Some(Word::Mode(5)),
+            "/chat_nv" => Some(Word::Job(0)),
+            "/chat_ft" => Some(Word::Job(1)),
+            "/chat_su" => Some(Word::Job(2)),
+            "/chat_bp" => Some(Word::Job(3)),
+            "/chat_dem" => Some(Word::Job(4)),
             "/dir" => Some(match rest.trim() {
                 "R" => Word::Turn(1),
                 "L" => Word::Turn(-1),
@@ -201,6 +249,16 @@ impl Words {
             _ if LATER.contains(&word) => Some(Word::Nothing),
             _ => None,
         };
+        // The second one has a wide digit.
+        let digit = word.strip_prefix("/combi").and_then(|n| n.parse().ok());
+        let wide = word.strip_prefix("/partnermotion").and_then(|n| {
+            let mut digits = n.chars();
+            let digit = (digits.next()? as u32).checked_sub('\u{FF10}' as u32)?;
+            digits.next().is_none().then_some(digit)
+        });
+        if let Some(n @ 1..=5) = digit.or(wide) {
+            return Some(Word::Together(n - 1));
+        }
         if direct.is_some() {
             return direct;
         }
@@ -211,29 +269,54 @@ impl Words {
         if let Some((id, _)) = find(&self.emotions) {
             return Some(Word::Emotion(id));
         }
-        find(&self.motions).map(|(id, repeat)| Word::Motion(id as u16, repeat))
+        let (id, repeat) = find(&self.motions)?;
+        if let Some((motion, repeat)) = waits::motion(id) {
+            return Some(Word::Special(motion, repeat));
+        }
+        let wait = id.checked_sub(waits::FIRST).map(|n| n as usize);
+        let wait = wait.filter(|n| *n < self.waits.len());
+        Some(wait.map_or(Word::Motion(id as u16, repeat), Word::Wait))
     }
 
-    /// The gesture in a slot.
-    pub fn gesture(&self, key: u32) -> Option<&Gesture> {
-        let mut all = self.emotions.iter().chain(&self.motions);
-        all.find(|g| g.key() == key)
+    /// Whose way to stand a row of the table stands for.
+    pub fn waiting(&self, row: u16) -> Option<u32> {
+        let found = self.waits.iter().find(|w| w.row == row);
+        found.map(|w| w.race)
     }
 
-    /// What a key stands for with Alt, or with Ctrl.
-    pub fn key(&self, alt: bool, key: char) -> Option<&str> {
-        let text = self.keys.get(&(alt, key.to_ascii_uppercase()))?;
-        (!text.is_empty()).then_some(text)
+    /// An emotion or a motion; their numbers are not the same.
+    pub fn gesture(&self, id: u32) -> Option<&Gesture> {
+        self.emotions
+            .iter()
+            .chain(&self.motions)
+            .find(|g| g.id == id)
     }
 }
 
-/// In the number of a motion in a slot, see [`Gesture::key`].
-const MOTION: u32 = 1 << 31;
-
 impl Gesture {
-    /// What it is called in a slot.
-    pub fn key(&self) -> u32 {
-        self.id | if self.motion { MOTION } else { 0 }
+    pub fn new(id: u32, name: &str, words: [String; 2], repeat: bool) -> Self {
+        Self {
+            id,
+            name: name.to_owned(),
+            words,
+            repeat,
+            ..Default::default()
+        }
+    }
+
+    /// Those with the partner are only numbered (`0x8c2fd0`).
+    pub fn title(&self, texts: &Texts) -> String {
+        match (self.id.checked_sub(TOGETHER), waits::motion(self.id)) {
+            (Some(n @ 0..5), _) => {
+                let title = texts.get("GAME_PARTNERMOTION_CMD");
+                title.replace("%d", &(n + 1).to_string())
+            }
+            (_, Some(_)) => {
+                let n = self.id - waits::SPECIAL;
+                texts.get(&format!("GAME_OTPMOTION{n}_CMD")).to_owned()
+            }
+            _ => self.name.clone(),
+        }
     }
 
     pub fn word(&self) -> &str {
@@ -255,15 +338,40 @@ mod tests {
         assert_eq!(meaning("/bye now"), Some(Word::Motion(113, true)));
         assert_eq!(meaning("/move"), Some(Word::Motion(PACE, false)));
         assert_eq!(meaning("/dir L"), Some(Word::Turn(-1)));
-        assert_eq!(meaning("/ui_sc_ctrl"), Some(Word::Page(2)));
-        let bye = words.motions.iter().find(|g| g.id == 113).unwrap();
-        assert_eq!(words.gesture(bye.key()).unwrap().word(), "/bye");
+        assert_eq!(words.gesture(113).unwrap().word(), "/bye");
+        assert_eq!(meaning("/simple_ai 2"), Some(Word::Order(2)));
+        assert_eq!(meaning("/combi1"), Some(Word::Together(0)));
+        assert_eq!(meaning("/partnermotion\u{FF15}"), Some(Word::Together(4)));
+        assert_eq!(meaning("/combi6"), None);
         // Case counts, and so does the whole word; anything else is for the server.
         assert_eq!((meaning("/Sit"), meaning("/sitt")), (None, None));
         assert_eq!((meaning("!go"), meaning("Hi /sit")), (None, None));
-        assert_eq!(words.key(false, 's'), Some("/ui_skill"));
-        assert_eq!(words.key(true, '6'), Some("/sit"));
-        assert_eq!(words.key(false, '9'), None);
+        assert_eq!(words.keys[&(false, 'S')], "/ui_skill");
+        assert_eq!(words.keys[&(true, '6')], "/sit");
+        assert_eq!(words.gesture(4504).unwrap().word(), "/*smile");
+        let same = |g: &Gesture| words.motions.iter().any(|m| m.id == g.id);
+        assert!(!words.emotions.iter().any(same));
+        assert_eq!(
+            meaning("/useskill Fire Bolt 3"),
+            Some(Word::Skill("Fire Bolt".into(), 3))
+        );
+        assert_eq!(
+            meaning("/useskill Heal"),
+            Some(Word::Skill("Heal".into(), 1))
+        );
+        assert_eq!(
+            meaning("/useitem body Red Apple"),
+            Some(Word::Item("Red Apple".into()))
+        );
+        assert_eq!(meaning("/ui_sc_ctrl"), Some(Word::Page(2)));
+        // Behind the four waiting motions.
+        let first = words.motions.iter().skip(4);
+        let first = first.map(|g| (g.id, meaning(g.word())));
+        let together = (0..5).map(|n| (TOGETHER + n, Some(Word::Together(n))));
+        assert!(first.take(5).eq(together));
+        // They can be on the shortcut bar as well.
+        let second = words.gesture(TOGETHER + 1).unwrap();
+        assert_eq!(second.word(), "/combi2");
         let hidden = words.emotions.iter().filter(|g| g.tab < 0).count();
         assert_eq!((words.emotions.len() > 40, hidden), (true, 1));
         assert!(words.emotions.iter().any(|g| g.learnt && !g.how.is_empty()));

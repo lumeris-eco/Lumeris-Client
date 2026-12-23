@@ -3,101 +3,184 @@
 //! From eco.exe: the window `0x6bc5d0`, its two sizes `0x6c0920`, the camera `0x6bd7ec` and `0x6bfcd0`, turning `0x6bffd0`, drawing
 //! `0x6bee40`, elements `0x6c0f10`.
 //!
-//! Not here: the buttons for emotions, signs, looks, another book and rebirth, and what a machine wears.
+//! Not here: another book and rebirth, whose buttons only show for those who have them.
 
-use crate::actor::{Actor, Kind as ActorKind, Loader};
+use crate::actor::{Actor, Body, Loader};
+use crate::figure::{Canvas, Figure};
 use crate::info::Texts;
 use crate::look::Tables;
+use crate::machine::{self, Machine};
 use crate::stock::EQUIPMENT;
 use crate::text::BROWN;
-use crate::ui::{Art, Control, Desktop, Font, Kind, Painter, Sheet, Sprite};
+use crate::ui::{Art, Control, Desktop, Font, Kind, Painter, SIZE, Sheet, Sprite, caption};
 use crate::values::Values;
-use crate::walk::Walker;
 use eco_assets::map::Map;
-use eco_protocol::map::Spot;
-use eco_render::ui::TextureId;
-use eco_render::{Renderer, outline_width};
+use eco_render::Renderer;
 use glam::camera::lh::proj::directx;
-use glam::{Mat4, Quat, Vec3};
-use std::f32::consts::{FRAC_PI_4, PI};
+use glam::{Mat4, Vec3};
+use std::f32::consts::FRAC_PI_8;
 
-const SIZE: u16 = 4;
 const RESET: u16 = 0x60;
 const MOTION: u16 = 0x61;
 const NEARER: u16 = 0x62;
 const FARTHER: u16 = 0x63;
+/// They are no business of the figure (`0x6beae0`).
+pub const EMOTIONS: u16 = 0x196E;
+pub const SIGN: u16 = 0x196F;
+pub const LOOKS: u16 = 0x197D;
 
 /// The small window, and how much the large one adds.
 const SMALL: (i32, i32) = (148, 308);
 const MORE: (i32, i32) = (210, 80);
 /// The figure is drawn here, and the middle of that is shown.
-const CANVAS: u32 = 256;
-const SHOWN: [i32; 4] = [10, 25, 210, 275];
-const ZOOM: f32 = 0.3;
+pub const CANVAS: (i32, i32) = (256, 256);
+pub const SHOWN: [i32; 4] = [10, 25, 210, 275];
+pub const ZOOM: f32 = 0.3;
+/// The figure is never looked at from below.
+pub const LEAST: f32 = 0.017_453_292;
 /// Columns of the motion table that the button goes through (`0xae5858`).
-const MOTIONS: [usize; 17] = [1, 2, 3, 4, 5, 6, 7, 9, 12, 13, 14, 15, 17, 18, 19, 20, 34];
+pub const MOTIONS: [usize; 17] = [1, 2, 3, 4, 5, 6, 7, 9, 12, 13, 14, 15, 17, 18, 19, 20, 34];
 /// The one with the most.
 const BEST: u32 = 0xFF00_9999;
 
 pub struct Doll {
     large: bool,
-    actor: Actor,
-    canvas: Option<(TextureId, wgpu::Texture)>,
+    /// It sticks to the right side of another window, so that it grows to the right.
+    pub sticks: bool,
+    figure: Figure,
+    canvas: Canvas,
     motion: usize,
-    zoom: f32,
+    /// Of a DEM.
+    pub machine: Option<Machine>,
+}
+
+/// How a figure in a window is looked at. The right button turns it (`0x915a10`, `0x8ba310`).
+pub struct View {
+    pub zoom: f32,
     yaw: f32,
+    /// How far it is looked at from above, more than at first.
+    tilt: f32,
     /// Where the mouse was when it last turned the figure.
-    drag: Option<i32>,
-    wheel: f32,
+    drag: Option<(i32, i32)>,
+    pub wheel: f32,
+    /// How far what it looks at is moved, sideways and up.
+    pub pan: (f32, f32),
+}
+
+impl View {
+    pub fn new(zoom: f32) -> Self {
+        Self {
+            zoom,
+            yaw: 0.0,
+            tilt: 0.0,
+            drag: None,
+            wheel: 0.0,
+            pan: (0.0, 0.0),
+        }
+    }
+
+    pub fn press(&mut self, at: (i32, i32)) {
+        self.drag = Some(at);
+    }
+
+    pub fn release(&mut self) {
+        self.drag = None;
+    }
+
+    /// In radians.
+    pub fn spin(&mut self, by: f32) {
+        self.yaw += by;
+    }
+
+    /// In degrees.
+    fn turn(&mut self, (x, y): (f32, f32), (pitch, least, _): (f32, f32, f32)) {
+        self.yaw += x.to_radians();
+        self.tilt = (self.tilt + y.to_radians()).clamp(least - pitch, 1.553_343 - pitch);
+    }
+
+    /// `held`: which way a button zooms. `pitch`: how it is looked at first; `degrees`: by a pixel.
+    pub fn update(
+        &mut self,
+        dt: f32,
+        held: f32,
+        (x, y): (i32, i32),
+        control: bool,
+        (pitch, least, degrees): (f32, f32, f32),
+    ) {
+        let mut zoom = 3.0 * held + 5.0 * std::mem::take(&mut self.wheel);
+        // The mouse is said to be at -1 when it has left the window.
+        if let Some((x0, y0)) = self.drag.filter(|_| x != -1) {
+            let by = |pixels: i32| pixels as f32 * degrees;
+            self.turn((by(x - x0), 0.0), (pitch, least, degrees));
+            if control {
+                zoom -= 2.0 * (y - y0).signum() as f32;
+            } else {
+                self.turn((0.0, by(y - y0)), (pitch, least, degrees));
+            }
+            self.drag = Some((x, y));
+        }
+        self.zoom = (self.zoom + zoom * dt).clamp(0.0, 1.0);
+    }
+
+    /// From one side to the other it sees 45 degrees (`0x8bac80`).
+    pub fn camera(&self, height: f32, pitch: f32, distance: f32, aspect: f32) -> Mat4 {
+        let place = Mat4::from_translation(Vec3::new(self.pan.0, height + self.pan.1, 0.0))
+            * Mat4::from_rotation_y(self.yaw)
+            * Mat4::from_rotation_x(pitch + self.tilt)
+            * Mat4::from_translation(Vec3::new(0.0, 0.0, -distance));
+        let angle = 2.0 * (FRAC_PI_8.tan() / aspect).atan();
+        directx::perspective(angle, aspect, 50.0, 50_000.0) * place.inverse()
+    }
 }
 
 impl Default for Doll {
     fn default() -> Self {
         Self {
             large: false,
-            actor: Actor::new(ActorKind::Player),
+            sticks: false,
+            figure: Figure::new(CANVAS, ZOOM),
             canvas: None,
             motion: 0,
-            zoom: ZOOM,
-            yaw: 0.0,
-            drag: None,
-            wheel: 0.0,
+            machine: None,
         }
     }
 }
 
 /// Titania are looked at from another height.
-fn camera(zoom: f32, yaw: f32, titania: bool) -> Mat4 {
-    let (y, pitch) = if titania {
-        (95.0, 0.0873)
-    } else {
-        (80.0, 0.1745)
-    };
-    let place = Mat4::from_translation(Vec3::new(0.0, y, 0.0))
-        * Mat4::from_rotation_y(yaw)
-        * Mat4::from_rotation_x(pitch)
-        * Mat4::from_translation(Vec3::new(0.0, 0.0, -distance(zoom)));
-    directx::perspective(FRAC_PI_4, 1.0, 50.0, 50_000.0) * place.inverse()
+pub fn aim(titania: bool) -> (f32, f32) {
+    match titania {
+        true => (95.0, 0.0873),
+        false => (80.0, 0.1745),
+    }
 }
 
-fn distance(zoom: f32) -> f32 {
+pub fn distance(zoom: f32) -> f32 {
     150.0 + 200.0 * zoom
 }
 
 impl Doll {
-    /// Whether the mouse is over the figure.
-    fn over(&self, desktop: &mut Desktop) -> bool {
+    /// Whether the mouse is over the figure, or over the one that is so much lower.
+    fn over(&self, lower: i32, desktop: &mut Desktop) -> bool {
         let (x, y) = desktop.cursor;
         if !self.large || desktop.under().is_none_or(|(id, _)| id != EQUIPMENT) {
             return false;
         }
         let at = desktop.window(EQUIPMENT).map_or((0, 0), |w| w.at);
         let [left, top, right, bottom] = SHOWN;
-        (left..right).contains(&(x - at.0)) && (top..bottom).contains(&(y - at.1))
+        (left..right).contains(&(x - at.0)) && (top..bottom).contains(&(y - at.1 - lower))
     }
 
     /// Of the large window.
     pub const WIDTH: i32 = SMALL.0 + MORE.0;
+
+    pub fn is_large(&self) -> bool {
+        self.large
+    }
+
+    /// As it was the last time.
+    pub fn grow(&mut self, large: bool) {
+        self.large = large;
+    }
 
     /// Shows the large window here.
     pub fn stand_at(&mut self, at: (i32, i32), desktop: &mut Desktop) {
@@ -110,16 +193,29 @@ impl Doll {
 
     /// The right button turns the figure.
     pub fn press(&mut self, desktop: &mut Desktop) {
-        self.drag = self.over(desktop).then_some(desktop.cursor.0);
+        if self.over(0, desktop) {
+            self.figure.view.press(desktop.cursor);
+        } else if self.over(machine::LOWER, desktop)
+            && let Some(machine) = &mut self.machine
+        {
+            machine.figure.view.press(desktop.cursor);
+        }
     }
 
     pub fn release(&mut self) {
-        self.drag = None;
+        self.figure.view.release();
+        if let Some(machine) = &mut self.machine {
+            machine.figure.view.release();
+        }
     }
 
     pub fn wheel(&mut self, up: f32, desktop: &mut Desktop) {
-        if self.over(desktop) {
-            self.wheel = up;
+        if self.over(0, desktop) {
+            self.figure.view.wheel = up;
+        } else if self.over(machine::LOWER, desktop)
+            && let Some(machine) = &mut self.machine
+        {
+            machine.figure.view.wheel = up;
         }
     }
 
@@ -127,10 +223,10 @@ impl Doll {
     pub fn command(&mut self, control: u16) -> bool {
         match control {
             SIZE => self.large = !self.large,
-            RESET => (self.zoom, self.yaw) = (ZOOM, 0.0),
+            RESET => self.figure.view = View::new(ZOOM),
             MOTION => self.motion = (self.motion + 1) % MOTIONS.len(),
             NEARER | FARTHER => {}
-            _ => return false,
+            _ => return self.machine.as_mut().is_some_and(|m| m.command(control)),
         }
         true
     }
@@ -142,47 +238,45 @@ impl Doll {
         figure: std::io::Result<crate::character::Character>,
         renderer: &Renderer,
     ) -> Option<std::io::Result<crate::character::Character>> {
-        self.actor.arrive(ticket, figure, renderer)
+        let rest = self.figure.actor.arrive(ticket, figure, renderer)?;
+        match &mut self.machine {
+            Some(machine) => machine.figure.actor.arrive(ticket, rest, renderer),
+            None => Some(rest),
+        }
     }
 
     pub fn update(
         &mut self,
         dt: f32,
         own: &Actor,
+        control: bool,
         map: &Map,
         desktop: &mut Desktop,
-        tables: &Tables,
-        loader: &mut Loader,
+        (tables, loader): (&Tables, &mut Loader),
     ) {
-        let wheel = std::mem::take(&mut self.wheel);
         if !self.large || desktop.window(EQUIPMENT).is_none() {
             return;
         }
         let held = match desktop.pressed() {
-            Some((EQUIPMENT, NEARER)) => -3.0,
-            Some((EQUIPMENT, FARTHER)) => 3.0,
+            Some((EQUIPMENT, NEARER)) => -1.0,
+            Some((EQUIPMENT, FARTHER)) => 1.0,
             _ => 0.0,
         };
-        self.zoom = (self.zoom + (held + 5.0 * wheel) * dt).clamp(0.0, 1.0);
-        let x = desktop.cursor.0;
-        // The mouse is said to be at -1 when it has left the window.
-        if let Some(from) = self.drag.filter(|_| x != -1) {
-            // A guess: as fast as the camera of the map.
-            self.yaw += (x - from) as f32 * 0.2 * PI / 180.0;
-            self.drag = Some(x);
+        let titania = matches!(&own.body, Some(Body::Person(who, _)) if who.race == 1);
+        let limits = (aim(titania).1, LEAST, 0.5);
+        let view = &mut self.figure.view;
+        view.update(dt, held, desktop.cursor, control, limits);
+        // A DEM is shown as a person here, whatever it is now.
+        let person = self.machine.as_ref().map(|m| m.bodies[0].clone());
+        let own = own.body.clone().map(|body| (body, own.set));
+        if let Some((body, set)) = person.or(own) {
+            self.figure.actor.set = set;
+            self.figure.actor.idle = Some(tables.act(set, MOTIONS[self.motion]));
+            self.figure.update(dt, body, map, tables, loader);
         }
-        if let Some(body) = own.body.clone() {
-            self.actor.set = own.set;
-            self.actor.idle = Some(tables.act(own.set, MOTIONS[self.motion]));
-            self.actor.dress(body, tables, loader);
+        if let Some(machine) = &mut self.machine {
+            machine.update(dt, control, map, desktop, (tables, loader));
         }
-        let spot = Spot {
-            cell: (0, 0),
-            direction: 0,
-        };
-        // It stands still, and makes no sound.
-        let still = Walker::new(map, spot);
-        self.actor.update(dt, &still, 0, 1, tables);
     }
 
     /// Draws the figure for the window. To be called before anything else is drawn.
@@ -190,53 +284,63 @@ impl Doll {
         if !self.large {
             return;
         }
-        let canvas = self
-            .canvas
-            .get_or_insert_with(|| painter.ui.canvas(CANVAS, CANVAS));
-        let all = [0, 0, CANVAS as i32, CANVAS as i32];
-        painter.ui.fill(all, 0xFF10_1010);
-        painter.ui.draw(&canvas.1, 1);
-        if let Some((figure, _)) = self.actor.place(renderer, Vec3::ZERO, Quat::IDENTITY) {
-            let view = camera(self.zoom, self.yaw, titania);
-            renderer.draw_figure(&canvas.1, view, outline_width(distance(self.zoom)), figure);
+        let ((height, pitch), distance) = (aim(titania), distance(self.figure.view.zoom));
+        self.figure.draw(
+            (height, pitch, distance),
+            &mut self.canvas,
+            renderer,
+            painter,
+        );
+        if let Some(machine) = &mut self.machine {
+            machine.draw(renderer, painter);
         }
     }
 
     /// Adds its part to the window, which has just been filled.
     pub fn prepare(&self, values: &Values, desktop: &mut Desktop, texts: &Texts) {
+        desktop.places.folds.equipment = self.large;
         let Some(window) = desktop.window(EQUIPMENT) else {
             return;
         };
-        let size = match self.large {
+        let mut size = match self.large {
             true => (Self::WIDTH, SMALL.1 + MORE.1),
             false => SMALL,
         };
+        // The bottom row, and the places for what is worn, are lower for a DEM (`0x6c0920`).
+        let (mut bottom, mut slots) = (0, 0);
+        if self.machine.is_some() {
+            size.1 += if self.large { machine::LOWER } else { 205 };
+            (bottom, slots) = (machine::LOWER, 20);
+        }
         let wider = size.0 - window.size.0;
-        // The right edge stays where it is.
+        // The right edge stays where it is, as a rule.
         if wider != 0 {
-            window.at.0 -= wider;
-            window.size = size;
+            window.at.0 -= if self.sticks { 0 } else { wider };
             for control in window.controls.iter_mut().filter(|c| !is_slot(c)) {
                 control.rect[0] += wider;
                 control.rect[2] += wider;
             }
         }
+        window.size = size;
         window.art.clear();
-        let caption = [size.0 - 28 - 25, -13, 24, 24];
-        let toggle = Control::button(SIZE, caption, Sheet::Title, (208, 124));
-        window.controls.push(toggle.looks([0, 1, 0, 3, 0]));
+        window.controls.push(caption(SIZE, size.0, 1, false));
+        for slot in window.controls.iter_mut().filter(|c| is_slot(c)) {
+            slot.rect[1] += slots;
+            slot.rect[3] += slots;
+        }
         if !self.large {
+            window
+                .art
+                .extend(self.machine.iter().flat_map(|_| machine::labels(texts)));
             return;
         }
         for slot in window.controls.iter_mut().filter(|c| is_slot(c)) {
             slot.rect[0] += MORE.0;
             slot.rect[2] += MORE.0;
         }
-        if let Some((canvas, _)) = &self.canvas {
-            let middle = [28, 3, 228, 253];
-            window
-                .art
-                .push(Art::Picture(*canvas, SHOWN, middle, 0xFFFF_FFFF));
+        window.art.extend(self.figure.art(&self.canvas, SHOWN));
+        if let Some(machine) = &self.machine {
+            machine.prepare(window, texts);
         }
         let small = |at, text: String, color| Art::Text(Font::Small, at, text, color, false);
         for (at, name) in [
@@ -245,7 +349,7 @@ impl Doll {
             ((30, 363), "SHIELD"),
         ] {
             let text = texts.get(&format!("GAME_ELEMENT_WND_{name}")).to_owned();
-            window.art.push(small(at, text, BROWN));
+            window.art.push(small((at.0, at.1 + bottom), text, BROWN));
         }
         let pictures = [
             (48, 244),
@@ -258,9 +362,9 @@ impl Doll {
         ];
         for (x, (u, v)) in (79..).step_by(35).zip(pictures) {
             let picture = Sprite(Sheet::TalkButtons, [u, v, 24, 12]);
-            window.art.push(Art::Sprite(picture, (x, 323)));
+            window.art.push(Art::Sprite(picture, (x, 323 + bottom)));
         }
-        for (row, y) in values.elements.iter().zip([343, 363]) {
+        for (row, y) in values.elements.iter().zip([343 + bottom, 363 + bottom]) {
             let most = row.iter().max();
             let best = row.iter().position(|n| Some(n) == most);
             for (i, (n, x)) in row.iter().zip((88..).step_by(35)).enumerate() {
@@ -278,6 +382,21 @@ impl Doll {
             arrow(NEARER, 157, 186),
             arrow(FARTHER, 185, 144),
         ]);
+        for (id, x, sheet, from, tip) in [
+            (EMOTIONS, 10, Sheet::Part40, (204, 34), "EMOTION"),
+            (SIGN, 37, Sheet::Part40, (229, 34), "SIGN"),
+            (LOOKS, 64, Sheet::Part43, (32, 0), "LOOKCHANGE"),
+        ] {
+            let button =
+                Control::button(id, [x, 278 + bottom, 25, 25], sheet, from).looks([0, 1, 3, 2, 0]);
+            let button = if id == LOOKS { button.across() } else { button };
+            window.controls.push(Control {
+                id: 0,
+                rect: button.rect,
+                kind: Kind::Tip(texts.get(&format!("GAME_EQUIP_{tip}")).to_owned()),
+            });
+            window.controls.push(button);
+        }
     }
 }
 
@@ -292,13 +411,28 @@ mod tests {
     #[test]
     fn the_figure_fits_the_picture() {
         for titania in [false, true] {
-            let view = camera(ZOOM, 0.0, titania);
+            let (height, pitch) = aim(titania);
+            let view = View::new(ZOOM).camera(height, pitch, distance(ZOOM), 1.0);
             let up = |y| view.project_point3(Vec3::new(0.0, y, 0.0)).y;
             // The middle of the body, and the head above it.
             let middle = if titania { 95.0 } else { 80.0 };
             assert!(up(middle).abs() < 0.001);
             assert!((0.3..1.0).contains(&up(140.0)), "{}", up(140.0));
         }
+    }
+
+    #[test]
+    fn the_right_button_turns_the_figure() {
+        let mut view = View::new(ZOOM);
+        view.press((0, 0));
+        view.update(0.1, 0.0, (180, -500), false, (0.1745, LEAST, 0.5));
+        assert!((view.yaw - 4.0 * FRAC_PI_8).abs() < 0.001);
+        assert!((view.tilt - (LEAST - 0.1745)).abs() < 0.001);
+        view.update(0.1, 0.0, (180, -501), true, (0.1745, LEAST, 0.5));
+        assert!((view.zoom - 0.5).abs() < 0.001);
+        view.release();
+        view.update(0.1, -1.0, (0, 0), false, (0.1745, LEAST, 0.5));
+        assert!((view.zoom - 0.2).abs() < 0.001 && view.yaw > 1.5);
     }
 
     #[test]

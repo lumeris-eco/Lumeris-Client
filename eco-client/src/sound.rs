@@ -1,5 +1,5 @@
 //! Sound effects and music. From eco.exe: the lists `0x9b68e0` and `0x9b6500`, starting an effect `0x9a4470`, music
-//! `0x9221e0`, `0x922440` and `0x9cf4d0`, volume `0x9caec0`, the mixer DirectSound.
+//! `0x9221e0`, `0x922440` and `0x9cf4d0`, voices `0x62fa00`, volume `0x9caec0`, the mixer DirectSound.
 //!
 //! Like the client, the game is silent without a sound device or a file, and says nothing in the window.
 
@@ -9,16 +9,18 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use eco_assets::archive::Archive;
 use eco_assets::asf::parse_asf;
 use eco_assets::table::parse_table;
+use eco_assets::vc;
 use eco_assets::wav::{Pcm, parse_wav};
 use eco_assets::wma::decode;
 use eco_protocol::script::Script;
 use glam::Vec3;
 use std::collections::HashMap;
+use std::mem::discriminant;
 use std::path::{Path, PathBuf};
 use std::slice::from_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// Any button, and the cross in a title bar.
 pub const CLICK: u32 = 2010;
@@ -90,12 +92,15 @@ pub enum Owner {
     Effect(Key),
 }
 
+/// Empty until its file is read, and None if that failed.
+type Sample = Arc<OnceLock<Option<Pcm>>>;
+
 struct Voice {
     id: u32,
     owner: Owner,
     level: Level,
     repeat: bool,
-    pcm: Arc<Pcm>,
+    pcm: Sample,
     /// In frames of the sound.
     at: f64,
     /// Times its own rate.
@@ -105,12 +110,12 @@ struct Voice {
 type Key = (u32, usize, usize, u32);
 
 impl Voice {
-    fn new(id: u32, owner: Owner, level: Level, repeat: bool, pcm: Arc<Pcm>) -> Self {
+    fn new(id: u32, owner: Owner, level: Level, repeat: bool, pcm: Sample) -> Self {
         Self {
             id,
             owner,
             level,
-            repeat: repeat && !pcm.samples.is_empty(),
+            repeat,
             pcm,
             at: 0.0,
             pitch: 1.0,
@@ -235,6 +240,13 @@ fn stream(path: PathBuf) -> Receiver<Option<Pcm>> {
     blocks
 }
 
+/// Somebody who speaks. The piece has failed when it is over.
+struct Speech {
+    voice: vc::Voice,
+    stay: bool,
+    piece: Piece,
+}
+
 struct Fade {
     into: bool,
     now: f32,
@@ -347,6 +359,8 @@ struct Mixer {
     /// The piece waits for a jingle.
     held: bool,
     music_gain: f32,
+    speeches: Vec<Speech>,
+    speech_gain: f32,
 }
 
 impl Mixer {
@@ -358,12 +372,19 @@ impl Mixer {
     /// Fills `out`, which has `channels` samples in a frame. The same sound twice is heard twice.
     fn mix(&mut self, out: &mut [f32], channels: usize, rate: u32) {
         out.fill(0.0);
-        for voice in &mut self.voices {
-            let Pcm {
+        self.voices.retain_mut(|voice| {
+            // Its first time it begins as soon as it is read.
+            let Some(pcm) = voice.pcm.get() else {
+                return true;
+            };
+            let Some(Pcm {
                 channels: own,
                 rate: own_rate,
                 samples,
-            } = &*voice.pcm;
+            }) = pcm
+            else {
+                return false;
+            };
             let step = f64::from(*own_rate) / f64::from(rate) * f64::from(voice.pitch);
             let loud = gain(self.volume * voice.level.own);
             let [left, right] = voice.level.sides.map(|side| side * loud);
@@ -386,12 +407,15 @@ impl Mixer {
                 add(frame, [value(0) * left, value(1) * right]);
                 voice.at += step;
             }
-        }
-        self.voices
-            .retain(|v| v.repeat || (v.at as usize) * v.pcm.channels < v.pcm.samples.len());
+            voice.repeat && !samples.is_empty() || (voice.at as usize) * own < samples.len()
+        });
         if let Some(piece) = self.piece.as_mut().filter(|_| !self.held) {
             piece.mix(out, channels, rate, self.music_gain);
         }
+        for speech in &mut self.speeches {
+            speech.piece.mix(out, channels, rate, self.speech_gain);
+        }
+        self.speeches.retain(|s| !s.piece.failed);
         out.iter_mut().for_each(|v| *v = v.clamp(-1.0, 1.0));
     }
 }
@@ -399,6 +423,7 @@ impl Mixer {
 const MUSIC_LIST: &str = "sound_bgm.csv";
 
 pub struct Sound {
+    data: PathBuf,
     files: HashMap<u32, PathBuf>,
     pieces: HashMap<u32, PathBuf>,
     music: Music,
@@ -406,7 +431,7 @@ pub struct Sound {
     /// Sixtieths of a second that have not counted yet.
     ticks: f32,
     /// The client reads the file each time.
-    loaded: HashMap<u32, Arc<Pcm>>,
+    loaded: HashMap<u32, Sample>,
     mixer: Arc<Mutex<Mixer>>,
     /// None: nothing can be heard.
     stream: Option<cpal::Stream>,
@@ -452,6 +477,7 @@ impl Sound {
             })
         };
         Self {
+            data: data.to_owned(),
             files: list("sound.csv"),
             pieces: list(MUSIC_LIST),
             music: Music::default(),
@@ -507,7 +533,14 @@ impl Sound {
     }
 
     /// Volumes go from 0 to 100, and also count for what is playing already.
-    pub fn update(&mut self, dt: f32, volume: i32, music_on: bool, music_volume: i32) {
+    pub fn update(
+        &mut self,
+        dt: f32,
+        volume: i32,
+        music_on: bool,
+        music_volume: i32,
+        voice_volume: i32,
+    ) {
         if self.music_on != music_on {
             self.music_on = music_on;
             let change = self.music.switch(music_on);
@@ -534,6 +567,7 @@ impl Sound {
         let mut mixer = self.mixer();
         mixer.volume = volume as f32 * 0.01;
         mixer.music_gain = gain(music_volume as f32 * 0.01 * level);
+        mixer.speech_gain = gain(voice_volume as f32 * 0.01);
         drop(mixer);
         // TODO: tried once, so sound stays away if no device is left; try again later if players miss it.
         if self.lost.swap(false, Ordering::Relaxed) {
@@ -568,6 +602,32 @@ impl Sound {
         self.voice(id, Owner::Nobody, Level::FULL, false);
     }
 
+    /// Ends those of the same kind that do not `stay` (`0x62f360`, `0x5773d0`).
+    pub fn speak(&mut self, voice: vc::Voice, stay: bool) {
+        // Nothing would ever take it away again.
+        if self.stream.is_none() && !cfg!(test) {
+            return;
+        }
+        let (send, blocks) = sync_channel(1);
+        let data = self.data.clone();
+        std::thread::spawn(move || match voice.read(&data) {
+            // It may have been stopped already.
+            Ok(Some(pcm)) => drop(send.send(Some(pcm))),
+            _ => eprintln!("Suara tidak terbaca: {voice:?}"),
+        });
+        let mut mixer = self.mixer();
+        let other = |s: &Speech| discriminant(&s.voice) != discriminant(&voice);
+        mixer.speeches.retain(|s| s.stay || other(s));
+        mixer.speeches.push(Speech {
+            voice,
+            stay,
+            piece: Piece {
+                wait: 0.0,
+                ..Piece::new(blocks)
+            },
+        });
+    }
+
     /// What a script asks for (`0x885c30`, `0x885b60`, `0x9222c0`). `on`: whether sounds are wanted.
     pub fn obey(&mut self, script: &Script, on: bool) {
         let level =
@@ -597,6 +657,11 @@ impl Sound {
             }
             Script::StopJingle => self.mixer().voices.retain(|v| v.owner != Owner::Jingle),
             Script::StopMusic => self.music.fade_out(),
+            Script::Voice { id, stay } => self.speak(vc::Voice::Event(id), stay),
+            Script::StopVoice(id) => {
+                let event = vc::Voice::Event(id);
+                self.mixer().speeches.retain(|s| s.voice != event);
+            }
             Script::MusicVolume(volume) => {
                 self.music.own = (volume as f32 * 0.01).clamp(0.0, 1.0);
             }
@@ -617,9 +682,11 @@ impl Sound {
         mixer.voices.retain(|v| v.owner != Owner::Place(place));
     }
 
-    /// Stops all effects, for another map (`0x9a3c30`). Music that waits for a jingle goes on.
+    /// Stops all effects and voices, for another map (`0x9a3c30`, `0x62ff70`). Music that waits for a jingle goes on.
     pub fn silence(&mut self) {
-        self.mixer().voices.clear();
+        let mut mixer = self.mixer();
+        mixer.voices.clear();
+        mixer.speeches.clear();
     }
 
     pub fn voice(&mut self, id: u32, owner: Owner, level: Level, repeat: bool) {
@@ -658,13 +725,19 @@ impl Sound {
         });
     }
 
-    fn sample(&mut self, id: u32) -> Option<Arc<Pcm>> {
+    fn sample(&mut self, id: u32) -> Option<Sample> {
         self.stream.as_ref()?;
-        if !self.loaded.contains_key(&id) {
-            let bytes = std::fs::read(self.files.get(&id)?).ok()?;
-            self.loaded.insert(id, Arc::new(parse_wav(&bytes)?));
+        if let Some(sample) = self.loaded.get(&id) {
+            return Some(sample.clone());
         }
-        self.loaded.get(&id).cloned()
+        let (file, sample) = (self.files.get(&id)?.clone(), Sample::default());
+        self.loaded.insert(id, sample.clone());
+        let read = sample.clone();
+        std::thread::spawn(move || {
+            let bytes = std::fs::read(file).ok();
+            let _ = read.set(bytes.and_then(|bytes| parse_wav(&bytes)));
+        });
+        Some(sample)
     }
 }
 
@@ -697,11 +770,11 @@ mod tests {
     #[test]
     fn mixes_resamples_and_forgets() {
         let pcm = |channels, rate, samples: &[f32]| {
-            let pcm = Arc::new(Pcm {
+            let pcm = Arc::new(OnceLock::from(Some(Pcm {
                 channels,
                 rate,
                 samples: samples.to_vec(),
-            });
+            })));
             Voice::new(1, Owner::Nobody, Level::FULL, false, pcm)
         };
         let mut mixer = Mixer {
@@ -756,6 +829,22 @@ mod tests {
             "{out:?}"
         );
         assert_eq!(mixer.voices.len(), 1);
+        // One whose file is still being read waits for it, and then begins at its start; one without a file goes.
+        let (late, broken) = (Sample::default(), Sample::default());
+        let voice = |pcm: &Sample| Voice::new(1, Owner::Nobody, Level::FULL, false, pcm.clone());
+        mixer.voices = vec![voice(&late), voice(&broken)];
+        let mut out = [9.0; 2];
+        mixer.mix(&mut out, 1, 200);
+        assert_eq!((out, mixer.voices.len()), ([0.0; 2], 2));
+        let samples = vec![0.2, 0.4];
+        let pcm = Pcm {
+            channels: 1,
+            rate: 200,
+            samples,
+        };
+        assert!(late.set(Some(pcm)).is_ok() && broken.set(None).is_ok());
+        mixer.mix(&mut out, 1, 200);
+        assert_eq!((out, mixer.voices.len()), ([0.2, 0.4], 0));
     }
 
     #[test]
@@ -778,11 +867,11 @@ mod tests {
     fn a_script_changes_and_stops_sounds() {
         let mut sound = Sound::load(Path::new("../../data"), false);
         let voice = |id, owner| {
-            let pcm = Arc::new(Pcm {
+            let pcm = Arc::new(OnceLock::from(Some(Pcm {
                 channels: 1,
                 rate: 1,
                 samples: vec![0.0],
-            });
+            })));
             Voice::new(id, owner, Level::FULL, true, pcm)
         };
         let all = [
@@ -810,10 +899,54 @@ mod tests {
         assert_eq!(ids(&sound), [7]);
         // The music goes on once the jingle is over.
         assert!(sound.mixer().held);
-        sound.update(0.1, 100, false, 100);
+        sound.update(0.1, 100, false, 100, 100);
         assert!(!sound.mixer().held);
         sound.silence();
         assert_eq!(ids(&sound), [0; 0]);
+    }
+
+    #[test]
+    fn voices_follow_each_other() {
+        let mut sound = Sound::load(Path::new("../../data"), false);
+        let event = |id, stay| Script::Voice { id, stay };
+        let count = |s: &Sound| s.mixer().speeches.len();
+        // Sounds are off, which does not matter to voices.
+        sound.obey(&event(100, true), false);
+        sound.obey(&event(100, false), false);
+        let line = vc::Voice::Line {
+            talk: 10003,
+            line: 1,
+            long: true,
+        };
+        sound.speak(line, false);
+        assert_eq!(count(&sound), 3);
+        sound.obey(&event(u32::MAX, false), false);
+        let left: Vec<_> = sound.mixer().speeches.iter().map(|s| s.voice).collect();
+        let wanted = [vc::Voice::Event(100), line, vc::Voice::Event(u32::MAX)];
+        assert_eq!(left, wanted);
+        sound.obey(&Script::StopVoice(100), false);
+        assert_eq!(count(&sound), 2);
+        sound.silence();
+        assert_eq!(count(&sound), 0);
+
+        // It is heard as loud as the option says, without a wait, until its end.
+        let loudest = |volume| {
+            sound.obey(&event(100, false), false);
+            sound.update(0.0, 100, false, 100, volume);
+            let (mut loudest, mut out) = (0f32, [0.0; 4800]);
+            for _ in 0..3000 {
+                sound.mixer().mix(&mut out, 1, 48000);
+                loudest = out.iter().fold(loudest, |m, v| m.max(v.abs()));
+                if count(&sound) == 0 {
+                    return loudest;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("it does not end");
+        };
+        let [full, half, off] = [100, 50, 0].map(loudest);
+        assert!(full > 0.05 && off == 0.0, "{full} {off}");
+        assert!((half / full - 10f32.powf(-0.5)).abs() < 1e-3);
     }
 
     #[test]

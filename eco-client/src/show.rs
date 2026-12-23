@@ -63,6 +63,8 @@ pub struct Shows {
     /// Those of the server that go on: effect, key, and what they were started with.
     kept: Vec<(u32, u32, u32)>,
     zones: Vec<Zone>,
+    /// By actor: the effect of what it wears, and what it was started with.
+    glows: BTreeMap<u32, (u32, u32)>,
     mark: Option<u32>,
     /// Whom the player has selected, and what shows it.
     selected: Option<(u32, [u32; 2])>,
@@ -99,6 +101,7 @@ impl Shows {
         self.effects.clear();
         (self.lasting, self.kept, self.zones) = Default::default();
         (self.mark, self.selected) = (None, None);
+        self.glows.clear();
         self.units.clear();
         self.states.clear();
     }
@@ -185,6 +188,14 @@ impl Shows {
                     .or_insert_with(|| effects.start(Start::on(number, actor, 0)));
             }
         }
+    }
+
+    /// Somebody looks different: only this one starts again (`0x9061d0`).
+    pub fn renew(&mut self, actor: u32, person: bool, words: &[u32; 12]) {
+        let mut without = *words;
+        without[0] &= !(1 << 23);
+        self.become_so(actor, person, words, &without);
+        self.become_so(actor, person, &without, words);
     }
 
     /// Something from the server.
@@ -278,9 +289,24 @@ impl Shows {
         }
     }
 
+    /// What somebody wears has an effect of its own, 0 for none (`0x9028f0`). It goes on through another look with the same.
+    pub fn glow(&mut self, actor: u32, number: u32) {
+        let old = self.glows.get(&actor).copied();
+        if old.map_or(0, |(old, _)| old) == number {
+            return;
+        }
+        self.glows.remove(&actor);
+        old.into_iter().for_each(|(_, h)| self.effects.stop(h));
+        if number > 0 {
+            let handle = self.effects.start(Start::on(number, actor, GENERAL));
+            self.glows.insert(actor, (number, handle));
+        }
+    }
+
     /// Someone is gone: what a skill did to it stays (`0x900d00`).
     pub fn vanish(&mut self, actor: u32) {
         self.effects.stop_of(actor, !SKILL);
+        self.glows.remove(&actor);
         let effects = &mut self.effects;
         self.states.retain(|&(of, ..), &mut handle| {
             if of == actor {
@@ -374,6 +400,13 @@ mod tests {
         let (_, second) = shows.selected.unwrap();
         assert!(second.iter().all(|&h| shows.effects.runs(h)));
 
+        shows.glow(8, 7501);
+        let (_, glow) = shows.glows[&8];
+        shows.glow(8, 7501);
+        assert!(shows.glows[&8].1 == glow && shows.effects.runs(glow));
+        shows.glow(8, 0);
+        assert!(!shows.effects.runs(glow));
+
         // What was cast goes with whoever is gone, what a skill did to it does not.
         let cast = shows.effects.start(Start::on(1, 8, SKILL | CASTING));
         let hit = shows.effects.start(Start::on(1, 8, SKILL));
@@ -394,6 +427,11 @@ mod tests {
         let poison = shows.states[&(7, 0, 0)];
         shows.become_so(7, false, &some, &some);
         assert_eq!(shows.states[&(7, 0, 0)], poison);
+        shows.renew(7, true, &some);
+        assert!(shows.states.contains_key(&(7, 0, 23)) && shows.states[&(7, 0, 0)] == poison);
+        // It possesses somebody, or its mount hides it.
+        shows.renew(7, false, &some);
+        assert_eq!(shows.states.len(), 1);
         shows.become_so(7, false, &some, &none);
         assert!(shows.states.is_empty() && !shows.effects.runs(poison));
 

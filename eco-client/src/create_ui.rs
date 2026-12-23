@@ -231,6 +231,7 @@ fn rotate_window(texts: &Texts) -> Window {
     let mut window = Window {
         id: ROTATE,
         size: (120, 55),
+        plain: true,
         solid: true,
         no_tabs: true,
         controls,
@@ -251,7 +252,6 @@ fn comment_window(texts: &Texts) -> Window {
         size: (261, 207),
         title: Some(texts.get("GAME_CHRMAKE_RACE_CHARACTERISTIC").to_owned()),
         solid: true,
-        mascot: true,
         controls: [label(VALUES, [8, 26, 255, 44])]
             .into_iter()
             .chain(lines)
@@ -395,7 +395,6 @@ impl CreateUi {
             size: (261, if dem || sample { 207 } else { 257 }),
             title: Some(get("GAME_CHRMAKE_TITLE").to_owned()),
             solid: true,
-            mascot: true,
             controls,
             ..Default::default()
         }

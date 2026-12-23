@@ -20,12 +20,14 @@ use std::collections::HashMap;
 use std::io::Result;
 use std::path::Path;
 
-const TASK: u16 = 0xE6;
+pub const TASK: u16 = 0xE6;
 const OFFERS: u16 = 0xFA;
 pub const WINDOWS: [u16; 2] = [TASK, OFFERS];
 
 const WORLD: u16 = 0xF1;
-const AUTORUN: u16 = 0xF3;
+pub const AUTORUN: u16 = 0xF3;
+/// Three, which open the notes about a monster to subjugate (`0x7abdb0`).
+pub const NOTES: u16 = 0xF6;
 const REWARD: u16 = 0xF5;
 /// For kind 1, 2 and 4.
 const KINDS: [u16; 3] = [0xFF, 0x100, 0x101];
@@ -38,10 +40,10 @@ const TRANSPORT: u32 = 4;
 const PREVIEW: u8 = 4;
 
 const WHITE: u32 = 0xFFFF_FFFF;
-const PLACE: u32 = 0xFF1C_EA3C;
-const PERSON: u32 = 0xFFFF_5454;
+pub const PLACE: u32 = 0xFF1C_EA3C;
+pub const PERSON: u32 = 0xFFFF_5454;
 /// Of a line of text, and of a reward.
-const STEP: i32 = 15;
+pub const STEP: i32 = 15;
 const REWARD_STEP: i32 = 20;
 
 struct Offer {
@@ -181,12 +183,17 @@ pub enum Deed {
     World,
 }
 
-pub struct Quests {
+/// The quest of the character, and what else the server tells about quests.
+#[derive(Default)]
+pub struct Tasks {
     task: Task,
     points: u32,
     hours: u32,
-    /// What was offered, and the one that is looked at. The client writes that one over the quest itself.
     offers: Vec<u32>,
+}
+
+pub struct Quests {
+    /// The offer that is looked at. The client writes it over the quest itself.
     preview: Option<Task>,
     /// The only kind in the list.
     kind: Option<u32>,
@@ -201,10 +208,6 @@ pub struct Quests {
 impl Default for Quests {
     fn default() -> Self {
         Self {
-            task: Task::default(),
-            points: 0,
-            hours: 0,
-            offers: Vec::new(),
             preview: None,
             kind: None,
             reward: true,
@@ -215,7 +218,7 @@ impl Default for Quests {
 }
 
 /// `%d` and `%s` one after the other.
-fn fill(template: &str, values: &[&str]) -> String {
+pub fn fill(template: &str, values: &[&str]) -> String {
     let mut parts = template.split('%');
     let mut text = parts.next().unwrap_or("").to_owned();
     let mut values = values.iter();
@@ -226,6 +229,36 @@ fn fill(template: &str, values: &[&str]) -> String {
         }
     }
     text
+}
+
+/// A text with names in braces, which have colours of their own. Gives where the next line is.
+pub fn rich(
+    art: &mut Vec<Art>,
+    small: &Text,
+    (left, y): (i32, i32),
+    text: &str,
+    values: &[(&str, &str, u32)],
+) -> i32 {
+    let (mut x, mut y) = (left, y);
+    let text = text.replace("$r", "\n");
+    for (i, part) in text.split(['{', '}']).enumerate() {
+        let value = values.iter().find(|(name, ..)| i % 2 == 1 && *name == part);
+        let (part, color) = value.map_or((part, WHITE), |(_, value, color)| (*value, *color));
+        for (n, line) in part.split('\n').enumerate() {
+            if n > 0 {
+                (x, y) = (left, y + STEP);
+            }
+            art.push(Art::Text(
+                Font::Small,
+                (x, y),
+                line.to_owned(),
+                color,
+                false,
+            ));
+            x += small.width(line);
+        }
+    }
+    y + STEP
 }
 
 /// What is written and shown in one of the fields.
@@ -245,22 +278,8 @@ impl Page<'_> {
         self.art.push(art);
     }
 
-    /// A text with names in braces, which have colours of their own. Gives where the next line is.
-    fn rich(&mut self, (left, y): (i32, i32), text: &str, values: &[(&str, &str, u32)]) -> i32 {
-        let (mut x, mut y) = (left, y);
-        let text = text.replace("$r", "\n");
-        for (i, part) in text.split(['{', '}']).enumerate() {
-            let value = values.iter().find(|(name, ..)| i % 2 == 1 && *name == part);
-            let (part, color) = value.map_or((part, WHITE), |(_, value, color)| (*value, *color));
-            for (n, line) in part.split('\n').enumerate() {
-                if n > 0 {
-                    (x, y) = (left, y + STEP);
-                }
-                self.text((x, y), line, color);
-                x += self.small.width(line);
-            }
-        }
-        y + STEP
+    fn rich(&mut self, at: (i32, i32), text: &str, values: &[(&str, &str, u32)]) -> i32 {
+        rich(&mut self.art, self.small, at, text, values)
     }
 
     /// The picture of an item, and beside it a text.
@@ -321,7 +340,6 @@ impl Page<'_> {
                         n if task.need[i] != task.most[i] => n,
                         _ => (task.need[i] - task.progress[i]).to_string(),
                     };
-                    // TODO: without the button to the notes about monsters, add it with that window.
                     let enemy = match tables.monsters.get(&task.things[i]) {
                         Some(monster) => fill(
                             texts.get("GAME_QUEST_SUBJUGATE_COND"),
@@ -334,7 +352,16 @@ impl Page<'_> {
                         true => texts.get("GAME_QUEST_SUBJUGATE"),
                         false => "{ENEMY}",
                     };
-                    y = self.rich((x, y), line, &[("ENEMY", &enemy, PERSON)]);
+                    // A guess: the original has the buttons at fixed places at the left (`0x7a8e40`).
+                    let noted =
+                        task.state == RUNNING && tables.monsters.contains_key(&task.things[i]);
+                    let indent = if noted { 14 } else { 0 };
+                    if noted {
+                        let (id, rect) = (NOTES + i as u16, [x, y, 12, 12]);
+                        let note = Control::button(id, rect, Sheet::Arrows, (200, 240));
+                        self.icons.push(note.looks([0, 10, 20, 30, 0]));
+                    }
+                    y = self.rich((x + indent, y), line, &[("ENEMY", &enemy, PERSON)]);
                 }
             }
             TRANSPORT => {
@@ -451,15 +478,15 @@ impl Page<'_> {
     }
 
     /// How many points are left, and when there is one more. `x` of the second pair.
-    fn points(&mut self, quests: &Quests, x: i32) {
+    fn points(&mut self, tasks: &Tasks, x: i32) {
         let texts = self.texts;
         let y = 24;
         self.text((5, y), texts.get("GAME_QUEST_POINT_TAG"), DARK_BROWN);
-        let points = fill(texts.get("GAME_QUEST_POINT"), &[&quests.points.to_string()]);
+        let points = fill(texts.get("GAME_QUEST_POINT"), &[&tasks.points.to_string()]);
         self.text((130, y), &points, BROWN);
         let label = texts.get("GAME_QUEST_ADJUST_TIME_TAG");
         self.text((x + 4, y), label, DARK_BROWN);
-        let hours = quests.hours.to_string();
+        let hours = tasks.hours.to_string();
         let hours = fill(texts.get("GAME_QUEST_ADJUST_TIME"), &[&hours]);
         self.text((x + 134, y), &hours, BROWN);
     }
@@ -480,22 +507,13 @@ fn world_button(x: i32) -> Control {
     Control::button(WORLD, [x + 295, 69, 94, 18], Sheet::MapButtons, (0, 0))
 }
 
-impl Quests {
-    /// The quest that the windows are about, for the marks on the map of the world too.
-    pub fn shown(&self) -> Option<&Task> {
-        let task = self.preview.as_ref().unwrap_or(&self.task);
-        (task.state != NONE).then_some(task)
-    }
-
+impl Tasks {
     /// Gives back what is not about the quest.
     pub fn hear(&mut self, news: Quest) -> Option<Quest> {
         match news {
-            Quest::Offers(offers) => {
-                (self.offers, self.kind, self.preview) = (offers, None, None);
-                self.opens = Some(OFFERS);
-            }
+            Quest::Offers(offers) => self.offers = offers,
             Quest::Task(task) => self.task = *task,
-            Quest::Open => self.opens = Some(TASK),
+            Quest::Open => {}
             Quest::Points(points, hours) => (self.points, self.hours) = (points, hours),
             Quest::Hours(hours) => self.hours = hours,
             Quest::Progress(progress) => self.task.progress = progress,
@@ -506,7 +524,25 @@ impl Quests {
         }
         None
     }
+}
 
+impl Quests {
+    /// The quest that the windows are about, for the marks on the map of the world too.
+    pub fn shown<'a>(&'a self, tasks: &'a Tasks) -> Option<&'a Task> {
+        let task = self.preview.as_ref().unwrap_or(&tasks.task);
+        (task.state != NONE).then_some(task)
+    }
+
+    pub fn hear(&mut self, news: &Quest) {
+        match news {
+            Quest::Offers(_) => {
+                (self.kind, self.preview) = (None, None);
+                self.opens = Some(OFFERS);
+            }
+            Quest::Open => self.opens = Some(TASK),
+            _ => {}
+        }
+    }
     pub fn toggle(&mut self, desktop: &mut Desktop) {
         match desktop.window(TASK).is_some() {
             true => desktop.close(TASK),
@@ -515,8 +551,12 @@ impl Quests {
     }
 
     /// The offers that show, in their order (`0x7a9640`).
-    fn rows<'a>(&'a self, book: &'a Book) -> impl Iterator<Item = (u32, &'a Offer)> {
-        let offers = self.offers.iter();
+    fn rows<'a>(
+        &'a self,
+        tasks: &'a Tasks,
+        book: &'a Book,
+    ) -> impl Iterator<Item = (u32, &'a Offer)> {
+        let offers = tasks.offers.iter();
         let offers = offers.filter_map(|id| Some((*id, book.offers.get(id)?)));
         offers.filter(|(_, o)| self.kind.is_none_or(|kind| kind == o.kind))
     }
@@ -524,6 +564,7 @@ impl Quests {
     pub fn command(
         &mut self,
         (window, control): Command,
+        tasks: &Tasks,
         desktop: &mut Desktop,
         book: &Book,
     ) -> Option<Deed> {
@@ -556,7 +597,7 @@ impl Quests {
             OK => Some(
                 self.preview
                     .as_ref()
-                    .filter(|t| self.rows(book).any(|r| r.0 == t.id))?
+                    .filter(|t| self.rows(tasks, book).any(|r| r.0 == t.id))?
                     .id,
             ),
             CANCEL => None,
@@ -621,6 +662,7 @@ impl Quests {
     /// Fills the windows that are open. `level`: of the character.
     pub fn prepare(
         &mut self,
+        tasks: &Tasks,
         level: u32,
         stock: &mut Stock,
         desktop: &mut Desktop,
@@ -644,13 +686,13 @@ impl Quests {
         };
         let book = &tables.quests;
         if let Some(window) = desktop.window(OFFERS) {
-            self.prepare_list(window, book, level, texts);
-            page.points(self, 192);
+            self.prepare_list(window, tasks, book, level, texts);
+            page.points(tasks, 192);
             page.art.extend([
                 line([0, 40, 715, 56]),
                 line([320, 300, 715, 316]),
                 line([0, 455, 320, 471]),
-                Art::Fill([8, 72, 297, 448], 0xFFE0_E0E0),
+                Art::Fill([8, 72, 297, 448], crate::ui::plain(0xFFE0_E0E0)),
                 Art::Fill([9, 73, 296, 447], 0xFF00_0000),
                 Art::Stretch(Sprite(Sheet::Frames, [32, 84, 16, 16]), [320, 40, 336, 490]),
             ]);
@@ -673,20 +715,20 @@ impl Quests {
         if let Some(window) = desktop.window(TASK) {
             window.size.1 = if self.reward { 492 } else { 322 };
             window.controls.clear();
-            let task = self.shown();
+            let task = self.shown(tasks);
             let look = if self.reward { 149 } else { 93 };
             window.controls = vec![
                 world_button(0),
-                // TODO: it never lights up, add walking on its own with the tables of the ways (`0x64f190`).
                 Control::button(AUTORUN, [295, 89, 94, 18], Sheet::Part38, (162, 166)),
                 Control::button(REWARD, [370, 303, 14, 14], Sheet::Part40, (186, look))
                     .looks([0, 1, 0, 3, 2]),
                 crate::stock::cross(395),
             ];
-            window.enable(AUTORUN, false);
+            // Whether there is a way shows when it is clicked. The original looks for one here already.
+            window.enable(AUTORUN, task.is_some());
             window.enable(WORLD, task.is_some());
             title(window, task, book, 0);
-            page.points(self, 212);
+            page.points(tasks, 212);
             let label = |v, u| Sprite(Sheet::Labels, [u, v, 96, 12]);
             page.art.extend([
                 line([0, 40, 395, 56]),
@@ -723,11 +765,18 @@ impl Quests {
         }
     }
 
-    fn prepare_list(&mut self, window: &mut Window, book: &Book, level: u32, texts: &Texts) {
+    fn prepare_list(
+        &mut self,
+        window: &mut Window,
+        tasks: &Tasks,
+        book: &Book,
+        level: u32,
+        texts: &Texts,
+    ) {
         // What was only for the last frame.
         window.controls.retain(|c| c.id != 0);
         let mut colors = Vec::new();
-        let rows = self.rows(book).map(|(_, offer)| {
+        let rows = self.rows(tasks, book).map(|(_, offer)| {
             let above = (level as i32).saturating_sub(offer.level);
             let (key, color) = match offer.level {
                 ..1 => ("GAME_QUEST_LV_NO", WHITE),
@@ -766,7 +815,7 @@ impl Quests {
         {
             (*rows, *f) = (count, first);
         }
-        let chosen = self.rows(book).nth(selected).map(|(id, _)| id);
+        let chosen = self.rows(tasks, book).nth(selected).map(|(id, _)| id);
         if chosen != self.preview.as_ref().map(|t| t.id) {
             self.preview = chosen.and_then(|id| book.preview(id));
         }
@@ -815,12 +864,18 @@ mod tests {
         assert!(book.offers.keys().all(|&id| book.preview(id).is_some()));
 
         // One to kill, one to bring, one that is not in the table.
-        quests.hear(Quest::Offers(vec![10_000_001, 5, 12_000_001]));
-        let all = (&tables, &texts, &loader);
-        let mut draw = |quests: &mut Quests, desktop: &mut Desktop| {
-            quests.prepare(1, &mut stock, desktop, all, &small);
+        let mut tasks = Tasks::default();
+        let hear = |quests: &mut Quests, tasks: &mut Tasks, news| {
+            quests.hear(&news);
+            assert!(tasks.hear(news).is_none());
         };
-        draw(&mut quests, &mut desktop);
+        let offers = Quest::Offers(vec![10_000_001, 5, 12_000_001]);
+        hear(&mut quests, &mut tasks, offers);
+        let all = (&tables, &texts, &loader);
+        let mut draw = |quests: &mut Quests, tasks: &Tasks, desktop: &mut Desktop| {
+            quests.prepare(tasks, 1, &mut stock, desktop, all, &small);
+        };
+        draw(&mut quests, &tasks, &mut desktop);
         let list = |desktop: &mut Desktop| match &mut desktop.window(OFFERS)?.control(LIST)?.kind {
             Kind::List(list) => Some((list.rows.clone(), std::mem::replace(&mut list.selected, 1))),
             _ => None,
@@ -829,28 +884,32 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0], "LV- Kota Acronia Eastern Plains");
         // Without a choice OK does nothing.
-        assert!(quests.command((OFFERS, OK), &mut desktop, book).is_none());
-        draw(&mut quests, &mut desktop);
-        let task = quests.shown().unwrap();
+        assert!(
+            quests
+                .command((OFFERS, OK), &tasks, &mut desktop, book)
+                .is_none()
+        );
+        draw(&mut quests, &tasks, &mut desktop);
+        let task = quests.shown(&tasks).unwrap();
         assert_eq!(
             (task.id, task.things, task.need),
             (12_000_001, [10_032_800, 0, 0], [3, 0, 0])
         );
-        let sent = match quests.command((OFFERS, OK), &mut desktop, book) {
+        let sent = match quests.command((OFFERS, OK), &tasks, &mut desktop, book) {
             Some(Deed::Send(packet)) => packet,
             _ => Vec::new(),
         };
         assert_eq!(sent, take(Some(12_000_001)));
-        assert!(quests.shown().is_none() && desktop.window(OFFERS).is_none());
+        assert!(quests.shown(&tasks).is_none() && desktop.window(OFFERS).is_none());
 
         let task = Task {
             state: RUNNING,
             progress: [2, 0, 0],
             ..book.preview(10_000_001).unwrap()
         };
-        quests.hear(Quest::Task(Box::new(task)));
-        quests.hear(Quest::Open);
-        draw(&mut quests, &mut desktop);
+        hear(&mut quests, &mut tasks, Quest::Task(Box::new(task)));
+        hear(&mut quests, &mut tasks, Quest::Open);
+        draw(&mut quests, &tasks, &mut desktop);
         let window = desktop.window(TASK).unwrap();
         let lines = window.art.iter().filter_map(|art| match art {
             Art::Text(_, _, text, _, _) => Some(text.as_str()),

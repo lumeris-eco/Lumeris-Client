@@ -3,8 +3,10 @@
 //! From eco.exe: party `0x90e810`, `0x90e530`, `0x90de90`, `0x910190`, `0x910b70`, `0x910c20` and `0x864730`, ring `0x90e850`, `0x90db80` and `0x867060`,
 //! friends `0x871ef0`, refusals of the system `0x86b030`, answers to a trade `0x86ba80`.
 
-use crate::hud::Own;
+use crate::bonds::Bonds;
+use crate::field::Row;
 use crate::info::Texts;
+use crate::values::Own;
 use eco_protocol::social::{Request, Social};
 
 /// `0x86b030`; 27 and 28 are empty lines there.
@@ -69,6 +71,14 @@ pub enum Effect {
     Whisper(String, String, bool),
 }
 
+/// What the player changes with the windows, before the server knows.
+pub enum Change {
+    Trading(bool),
+    Allows(u32),
+    Blocks(String),
+    Comment(String),
+}
+
 #[derive(Default)]
 pub struct Circle {
     /// Number of the own character.
@@ -86,6 +96,17 @@ pub struct Circle {
     pub allows: u32,
     /// A trade was asked for or goes on.
     pub trading: bool,
+    pub bonds: Bonds,
+    pub stance: Stance,
+}
+
+/// What possession has to do with whoever a menu is for.
+#[derive(Default)]
+pub struct Stance {
+    pub rows: Vec<(&'static str, Row)>,
+    /// The own character possesses somebody or something, this one in the second case.
+    pub inside: bool,
+    pub host: bool,
 }
 
 fn find(list: &mut [Person], id: u32) -> Option<&mut Person> {
@@ -124,6 +145,15 @@ fn refusal(opcode: u16, code: i32) -> Option<String> {
 }
 
 impl Circle {
+    pub fn apply(&mut self, change: Change) {
+        match change {
+            Change::Trading(on) => self.trading = on,
+            Change::Allows(bits) => self.allows = bits,
+            Change::Blocks(name) => self.bonds.to_block = name,
+            Change::Comment(line) => self.my_comment = line,
+        }
+    }
+
     pub fn hear(&mut self, news: Social, texts: &Texts) -> Vec<Effect> {
         let line = |key: &str| vec![Effect::Line(texts.get(key).to_owned())];
         match news {
@@ -366,7 +396,7 @@ impl Circle {
                 p.points = std::array::from_fn(|i| small(own.points[i]));
                 p.most = std::array::from_fn(|i| small(own.most[i]));
                 (p.state, p.map, p.cell, p.job) = (1, map, cell, job);
-                (p.level, p.job_level) = (own.levels.level, own.levels.job(own.job, own.joint));
+                (p.level, p.job_level) = (own.levels.level, own.job_level());
             }
         }
     }

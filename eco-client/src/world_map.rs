@@ -4,10 +4,13 @@
 //! the quest `0x78aad0`, tips `0x7864c0` and `0x78eef0`, halves of a place `0x78b610`, marks of a map `0x790a30` and `0x78a8a0`.
 
 use crate::actor::Loader;
+use crate::depths::deep;
 use crate::hud::Mark;
 use crate::info::Texts;
 use crate::look::{Tables, cell, number};
-use crate::ui::{Art, CLOSE, Control, Desktop, Kind, Painter, Sheet, Slot, Sprite, Window};
+use crate::ui::{
+    Art, CLOSE, Control, Desktop, Kind, LOCK, Painter, Sheet, Slot, Sprite, Window, caption,
+};
 use eco_assets::archive::Archive;
 use eco_assets::map::Map;
 use eco_assets::table::parse_table;
@@ -60,12 +63,45 @@ impl Atlas {
     }
 
     /// The number that the map of the world knows a map by.
-    fn known(&self, map: u32) -> u32 {
+    pub fn known(&self, map: u32) -> u32 {
         let other = self.others.get(&map).filter(|&&n| n > 0);
         *other.unwrap_or(&map)
     }
 
-    fn place(&self, map: u32, world: u32) -> Option<(i32, i32)> {
+    /// As the table has it, for a map that lies under no other.
+    pub fn spot(&self, map: u32, world: u32) -> Option<(i32, i32)> {
+        let place = self.places.get(&(map / 1000 % 1000, world, 0))?;
+        Some((place.0, place.1))
+    }
+
+    /// The places of a world, with the numbers of their maps.
+    pub fn all(&self, world: u32) -> impl Iterator<Item = ((i32, i32), u32)> {
+        let places = self.places.iter();
+        let places = places.filter(move |((_, w, d), _)| (*w, *d) == (world, 0));
+        places.map(|((number, ..), &(x, y, _))| ((x, y), *number))
+    }
+
+    /// Where a monster lives (`0x78bd70`), also in a dungeon (`0x78bc70`): a map there has a row of its own if the outer one names it.
+    pub fn lair(&self, map: u32, world: u32) -> Option<(i32, i32)> {
+        if map / 1_000_000 != 20 + world {
+            return self.place(map, world);
+        }
+        let number = map / 1000 % 1000;
+        let (mut x, mut y, link) = *self.places.get(&(number, world, 1))?;
+        if link > 0 && link == map % 1000 {
+            (x, y, _) = *self.places.get(&(number * 1000 + link, world, 1))?;
+        }
+        Some((x, y))
+    }
+
+    /// Whether it is on the map of its world.
+    pub fn shows(&self, map: u32) -> bool {
+        let map = self.known(map);
+        let world = (map / 1_000_000).checked_sub(10);
+        world.is_some_and(|world| self.place(map, world).is_some())
+    }
+
+    pub fn place(&self, map: u32, world: u32) -> Option<(i32, i32)> {
         let number = map / 1000 % 1000;
         if map / 1_000_000 != 10 + world {
             return None;
@@ -181,9 +217,46 @@ pub struct WorldMap {
     monster_seconds: f32,
     bosses: Vec<(i32, i32)>,
     leader: Option<(i32, i32)>,
+    /// Other places that matter, and their colours.
+    pub goals: Vec<(u32, u32)>,
+    /// Maps where the monster of the notes lives, and whether it is material.
+    pub lairs: Vec<(u32, bool)>,
+}
+
+/// The map of a place that was clicked, by its control.
+pub fn clicked(control: u16, desktop: &mut Desktop) -> Option<u32> {
+    let controls = &desktop.window(WORLD)?.controls;
+    let chosen = |c: &Control| matches!(c.kind, Kind::Tab { selected: true, .. });
+    let world = TABS
+        .iter()
+        .position(|&id| controls.iter().any(|c| c.id == id && chosen(c)))?;
+    let number = control.checked_sub(CELLS).filter(|_| control < TABS[0])?;
+    Some(((10 + world as u32) * 1000 + u32::from(number)) * 1000)
 }
 
 impl WorldMap {
+    /// How much of a target shows: up and down between 0.15 and 0.375.
+    pub fn light(&self) -> u32 {
+        let step = self.time * 0.25 % 0.45;
+        let alpha = 0.15 + if step > 0.225 { 0.45 - step } else { step };
+        ((alpha * 255.0) as u32) << 24
+    }
+
+    /// The picture of a world for another window.
+    /// TODO: there is one picture for all, so an open map of the world decides which.
+    pub fn borrow(
+        &mut self,
+        world: u32,
+        desktop: &mut Desktop,
+        loader: &Loader,
+    ) -> Option<TextureId> {
+        if desktop.window(WORLD).is_none() && self.world != Some(world) {
+            self.world = Some(world);
+            loader.continent(world);
+        }
+        self.picture.filter(|_| self.world == Some(world))
+    }
+
     /// Another map: what was found in the last one is gone.
     pub fn enter(&mut self, map: &Map) {
         self.gates = gates(map);
@@ -211,7 +284,7 @@ impl WorldMap {
                 self.leader = cell.map(wide);
                 None
             }
-            // TODO: a flash and the windows of missions are not here, add them with the effects and those windows.
+            // TODO: a flash is not here, add it with the effects.
             _ => None,
         }
     }
@@ -271,16 +344,16 @@ impl WorldMap {
 
     /// `has_picture`: of the small map. Without one, and in other kinds of maps, nothing happens.
     pub fn toggle(&mut self, map: u32, has_picture: bool, desktop: &mut Desktop, texts: &Texts) {
-        // TODO: dungeons and maps with 6 and 8 in front have maps of their own, add them with `0x7893b0` and `0x787d60`.
         if desktop.window(WORLD).is_some() {
             return desktop.close(WORLD);
         }
         let world = (map / 1_000_000).wrapping_sub(10);
-        if !has_picture || world > 2 {
+        let deep = deep(map).is_some();
+        if !has_picture || world > 2 && !deep {
             return;
         }
-        let mut controls = vec![crate::stock::cross(530)];
-        for (i, id) in TABS.into_iter().enumerate() {
+        let mut controls = vec![caption(CLOSE, 530, 0, false), caption(LOCK, 530, 1, false)];
+        for (i, id) in TABS.into_iter().enumerate().filter(|_| !deep) {
             let x = 80 * i as i32;
             controls.push(Control {
                 id,
@@ -318,6 +391,10 @@ impl WorldMap {
         let Some(window) = desktop.window(WORLD) else {
             return;
         };
+        // Those are drawn elsewhere.
+        if deep(here.map).is_some() {
+            return;
+        }
         let chosen = |c: &Control| matches!(c.kind, Kind::Tab { selected: true, .. });
         let world = window.controls.iter().filter(|c| TABS.contains(&c.id));
         let world = world.clone().position(chosen).unwrap_or(0) as u32;
@@ -334,17 +411,27 @@ impl WorldMap {
                 .push(Art::Picture(picture, to, [0, 0, 520, 520], u32::MAX));
         }
         let atlas = &tables.atlas;
-        if let Some(task) = task {
-            // Up and down between 0.15 and 0.375.
-            let step = self.time * 0.25 % 0.45;
-            let alpha = 0.15 + if step > 0.225 { 0.45 - step } else { step };
-            let color = ((alpha * 255.0) as u32) << 24 | 0xFF_0000;
-            for map in targets(task, tables) {
-                if let Some((x, y)) = atlas.place(map, world) {
-                    let (x, y) = (x + 21, y + 52);
-                    let to = [x, y, x + SIDE, y + SIDE];
-                    window.art.push(Art::Fill(to, color));
-                }
+        let light = self.light();
+        let targets = task.map_or(Vec::new(), |task| targets(task, tables));
+        let targets = targets.into_iter().map(|map| (map, 0xFF_0000));
+        for (map, color) in targets.chain(self.goals.iter().copied()) {
+            if let Some((x, y)) = atlas.place(map, world) {
+                let (x, y) = (x + 21, y + 52);
+                let to = [x, y, x + SIDE, y + SIDE];
+                window.art.push(Art::Fill(to, light | color));
+            }
+        }
+        for &(map, material) in &self.lairs {
+            if let Some((x, y)) = atlas.lair(map, world) {
+                let dungeon = map / 10_000_000 == 2;
+                let (u, v) = (
+                    if material { 223 } else { 80 },
+                    if dungeon { 28 } else { 0 },
+                );
+                let at = (x + 31, y + if dungeon { 42 } else { 62 });
+                window
+                    .art
+                    .push(Art::Sprite(Sprite(Sheet::Places, [u, v, 28, 28]), at));
             }
         }
         if let Some((x, y)) = atlas.place(here.map, world) {
@@ -364,7 +451,7 @@ impl WorldMap {
         }
         window
             .controls
-            .retain(|c| c.id == CLOSE || TABS.contains(&c.id));
+            .retain(|c| matches!(c.id, CLOSE | LOCK) || TABS.contains(&c.id));
         let mut places: Vec<_> = atlas
             .places
             .iter()
@@ -393,11 +480,11 @@ impl WorldMap {
                     tip += &about(task, map, tables, texts);
                 }
                 window.controls.push(Control {
-                    id: CELLS + window.controls.len() as u16,
+                    id: CELLS + *number as u16,
                     rect,
-                    // TODO: a click does nothing, let it walk there with the tables of the ways (`0x78ddf0`).
                     kind: Kind::Slot(Slot {
                         tip,
+                        button: true,
                         ..Default::default()
                     }),
                 });

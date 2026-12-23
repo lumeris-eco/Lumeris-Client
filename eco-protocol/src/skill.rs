@@ -42,8 +42,8 @@ pub struct Known {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Skill {
-    /// 0x0226, 0x022D, 0x022E, 0x022F: all skills of a category; 0 first job, 1 and 2 second ones, 3 reserve, 4 joint,
-    /// 5 heart, 6 third job.
+    /// 0x0226, 0x022D, 0x022E, 0x022F, 0x22D2: all skills of a category; 0 first job, 1 and 2 second ones, 3 reserve, 4 joint,
+    /// 5 heart, 6 third job, 7 dual job.
     List {
         category: u8,
         skills: Vec<Known>,
@@ -133,6 +133,12 @@ impl Skill {
                     count: 0,
                 }
             }
+            // Lumeris has zeros behind it.
+            0x22D2 => Self::List {
+                category: 7,
+                skills: known([&b.array(2, 100)?, &b.array(1, 100)?, &[], &[]]),
+                count: 0,
+            },
             0x022E => Self::List {
                 category: 3,
                 skills: known([&b.array(2, 10)?, &b.array(1, 10)?, &[], &[]]),

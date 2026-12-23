@@ -10,6 +10,9 @@ publish = false
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
-# Too slow for music without this.
+# Too slow for music and voices without these.
 [profile.dev.package.oxideav-wma]
+opt-level = 3
+
+[profile.dev.package.oxideav-vorbis]
 opt-level = 3

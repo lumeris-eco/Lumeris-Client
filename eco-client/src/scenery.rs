@@ -4,9 +4,11 @@
 //! `0x8a1e10` and `0x8a2250`, sky `0x8b3810`, moving water `0x9a25e0` and `0x9bb2b0`.
 
 use crate::character::{Archives, Loaded, Piece, crosses, shows, wrap};
+use crate::depths;
 use crate::effect::{GENERAL, MODEL};
 use crate::flare::{Between, Flare, Shine};
-use crate::look::{cell, number};
+use crate::gallery::Picture;
+use crate::look::{self, cell, number};
 use crate::net::invalid;
 use crate::show::Lasting;
 use crate::walls;
@@ -16,10 +18,12 @@ use eco_assets::archive::Archive;
 use eco_assets::dgp::{Wall, parse_walls};
 use eco_assets::eef::parse_eef;
 use eco_assets::ese::{Environment, parse_ese};
+use eco_assets::hsc::{Machine, parse_machines};
 use eco_assets::map::{Map, parse_map};
 use eco_assets::mapobj::{parse_kinds, parse_objects};
 use eco_assets::mof::parse_mof;
 use eco_assets::mrb::{HitBox, Name, Skeleton};
+use eco_assets::node::{Node, parse_nodes};
 use eco_assets::table::parse_table;
 use eco_assets::tex::{Texture, parse_texture};
 use eco_assets::wcd::{Weather, parse_wcd};
@@ -88,17 +92,25 @@ pub struct Land {
     pub walls: Vec<Wall>,
     /// The way its light travels (`0x8bc260`).
     pub light: Vec3,
+    /// Points to walk along. Not every map has them.
+    pub nodes: Vec<Node>,
     /// Seen from above, a texel for each cell.
     pub picture: Option<Texture>,
+    /// The airship can be called here (`0x78b760`).
+    pub garden: bool,
     ground: Vec<Piece>,
     /// Those on cells, and those that stand anywhere.
     groups: [Vec<Group>; 2],
     /// Warps, lamps and whatever else shines or moves.
     pub effects: Vec<Lasting>,
     /// Each with its speed in degrees per second.
-    sky: Vec<(Model, f32)>,
+    sky: Clouds,
     flare: Option<Flare>,
     weather: Vec<(Weather, Texture)>,
+    /// How many of them are the map's; the others came with the sky (`0x95f3864`).
+    own_weather: usize,
+    /// Trains and other machines.
+    pub machines: Vec<(Model, Machine)>,
     /// From this far on the simpler models show (`0x51d770`). Nothing in the files has a third kind.
     simple_from: f32,
 }
@@ -119,6 +131,104 @@ fn weather(data: &Path, names: &[Name]) -> Result<Vec<(Weather, Texture)>> {
     Ok(names.iter().filter_map(&mut one).collect())
 }
 
+/// Models of a sky, each with its speed in degrees per second.
+type Clouds = Vec<(Model, f32)>;
+
+/// What the server wants instead of the sky or the weather of a map.
+pub struct Air {
+    /// None: only the weather changes.
+    sky: Option<(Clouds, Option<Flare>)>,
+    weather: Vec<(Weather, Texture)>,
+}
+
+impl Air {
+    /// Number 0 is that of the map (`0x86f200`, `0x856550`, `0x8a6060`). None if there is no such number.
+    pub fn load(data: &Path, map: u32, sky: bool, number: u8) -> Result<Option<Self>> {
+        let mut tables = Archive::open(&data.join("xls/table"))?;
+        let mut table = |name: &str| {
+            let bytes = tables.read(name)?;
+            Ok::<_, std::io::Error>(bytes.map(|b| parse_table(&b)).unwrap_or_default())
+        };
+        let bytes = match (number, sky) {
+            (0, _) => file(data, "ese", source(&table("mapname.csv")?, map))?,
+            (1 | 2, false) => named(data, &format!("Weather_{number:03}"))?,
+            (_, false) => return Ok(None),
+            _ => {
+                let rows = table("heaven_info.csv")?;
+                let row = rows
+                    .iter()
+                    .find(|r| look::number(r, 0) == u32::from(number));
+                let Some(row) = row else { return Ok(None) };
+                named(data, cell(row, 1))?
+            }
+        };
+        let environment = bytes.and_then(|b| parse_ese(&b)).unwrap_or_default();
+        let flare = environment.flare.as_ref().filter(|_| sky);
+        let flare = flare.map(|name| Flare::load(&mut tables, data, name));
+        let flare = flare.transpose()?.flatten();
+        let sky =
+            sky.then(|| Ok::<_, std::io::Error>(dome(&mut Archives::open(data)?, &environment)));
+        Ok(Some(Self {
+            sky: sky.transpose()?.map(|dome| (dome, flare)),
+            weather: weather(data, &environment.weather)?,
+        }))
+    }
+}
+
+fn named(data: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+    Archive::open(&data.join("map/ese"))?.read(format!("{name}.ese"))
+}
+
+/// Copies of a map without files of their own have those of the first one.
+fn ids(id: u32) -> [Option<u32>; 2] {
+    let first = id / 1000 * 1000;
+    [Some(id), (id != first).then_some(first)]
+}
+
+/// A file of a map, by its kind.
+fn file(data: &Path, kind: &str, id: u32) -> Result<Option<Vec<u8>>> {
+    let mut archive = Archive::open(&data.join("map").join(kind))?;
+    for id in ids(id).into_iter().flatten() {
+        if let Some(bytes) = archive.read(format!("{id:08}.{kind}"))? {
+            return Ok(Some(bytes));
+        }
+    }
+    Ok(None)
+}
+
+/// The dome and its clouds, one after the other: the order of the meshes counts, as there is no depth.
+fn dome(archives: &mut Archives, environment: &Environment) -> Clouds {
+    let mut sky = Vec::new();
+    if let Some(s) = &environment.sky {
+        let speeds = [0.0].into_iter().chain(s.speeds);
+        for (name, speed) in s.models.iter().zip(speeds).filter(|(n, _)| !n.is_empty()) {
+            let name = String::from_utf8_lossy(name);
+            match archives.load(&format!("{name}.txt"), sky.len() as u32 * 1000) {
+                Ok(model) => sky.push((model.into(), speed)),
+                Err(e) => eprintln!("Langit {name}: {e}"),
+            }
+        }
+    }
+    sky
+}
+
+/// Those that cannot be read are left out.
+fn machines(data: &Path, archives: &mut Archives, names: &[Name]) -> Result<Vec<(Model, Machine)>> {
+    let mut all = Vec::new();
+    for name in names {
+        let file = [name, &b".xml"[..]].concat();
+        let bytes = Archive::open(&data.join("map/hsc"))?.read(file)?;
+        for machine in bytes.map(|b| parse_machines(&b)).unwrap_or_default() {
+            let name = String::from_utf8_lossy(&machine.model);
+            match archives.load(&format!("{name}.TXT"), 0) {
+                Ok(model) => all.push((model.into(), machine)),
+                Err(e) => eprintln!("Mesin {name}: {e}"),
+            }
+        }
+    }
+    Ok(all)
+}
+
 /// The number whose files a map uses: another one if it is a copy (`0x95f099c`).
 fn source(names: &[Vec<String>], id: u32) -> u32 {
     let row = names.iter().find(|row| number(row, 0) == id);
@@ -126,17 +236,11 @@ fn source(names: &[Vec<String>], id: u32) -> u32 {
     other.filter(|&n| n > 0).unwrap_or(id)
 }
 
-/// `0x78d4d0`. Despite their names the files are textures of the client's own kind.
-fn picture(data: &Path, id: u32) -> Result<Option<Texture>> {
-    let mut archive = Archive::open(&data.join("sprite/minimap/minimap"))?;
-    let (number, kind) = (id / 1000 % 1000, id / 1_000_000 % 10);
-    let own = (kind != 0).then(|| format!("m{number:03}_{kind:02}.bmp"));
-    for name in own.into_iter().chain([format!("m{number:03}.bmp")]) {
-        if let Some(bytes) = archive.read(name)? {
-            return Ok(parse_texture(&bytes));
-        }
-    }
-    Ok(None)
+/// `0x791690`. Despite their names the files are textures of the client's own kind.
+fn picture(data: &Path, id: u32, names: &[Vec<String>]) -> Option<Texture> {
+    let row = |id| names.iter().find(|row| number(row, 0) == id);
+    let files = depths::pictures(id, |id, i| row(id).map_or(0, |row| number(row, i)));
+    (!files.is_empty()).then(|| Picture::Map(files).load(data).ok())?
 }
 
 /// Three numbers of the row for `id`.
@@ -171,12 +275,18 @@ impl Land {
         let [placed_tint, tint_by] =
             [placed, placed || kind == 8].map(|r| vector(&tints, if r { first } else { id }));
         let names = table("mapname.csv")?;
-        let has_picture = names.iter().find(|row| number(row, 0) == id);
+        let shared = if matches!(kind, 5 | 6 | 8 | 12) {
+            first
+        } else {
+            id
+        };
+        let garden = names.iter().find(|row| number(row, 0) == shared);
+        let garden = garden.is_some_and(|row| number(row, 10) > 0);
+        // Copies have the row of the first (`0x78b990`).
+        let own = if placed || kind == 8 { first } else { id };
+        let has_picture = names.iter().find(|row| number(row, 0) == own);
         let has_picture = has_picture.is_some_and(|row| cell(row, 4) == "1");
-        let picture = has_picture
-            .then(|| picture(data, id))
-            .transpose()?
-            .flatten();
+        let picture = has_picture.then(|| picture(data, id, &names)).flatten();
         let id = source(&names, id);
         let lights = table("light_dir.csv")?;
         let light = [id, id / 1000 * 1000, 0];
@@ -184,20 +294,7 @@ impl Land {
         let light = light
             .unwrap_or(eco_render::material::LIGHT)
             .normalize_or_zero();
-        // Copies of a map without files of their own have those of the first one.
-        let ids = [
-            Some(id),
-            (!id.is_multiple_of(1000)).then_some(id / 1000 * 1000),
-        ];
-        let file = |kind: &str| {
-            let mut archive = Archive::open(&data.join("map").join(kind))?;
-            for id in ids.iter().flatten() {
-                if let Some(bytes) = archive.read(format!("{id:08}.{kind}"))? {
-                    return Ok(Some(bytes));
-                }
-            }
-            Ok::<_, std::io::Error>(None)
-        };
+        let file = |kind: &str| file(data, kind, id);
         let mut archives = Archives::open(data)?;
         let simple_from = table("lod.csv")?
             .into_iter()
@@ -213,8 +310,9 @@ impl Land {
             .ok_or_else(|| invalid(format!("map {id}: tidak ada atau rusak")))?;
         let walls = file("dgp")?.and_then(|bytes| parse_walls(&bytes));
         let walls = walls.unwrap_or_default();
+        let nodes = file("node")?.map_or(Vec::new(), |bytes| parse_nodes(&bytes));
 
-        let ground = ids.iter().flatten();
+        let ground = ids(id).into_iter().flatten();
         let ground = ground.map(|id| archives.load(&format!("{id:08}.TXT"), 0));
         let ground = ground.reduce(|first, second| first.or(second));
         // The dreams that new characters start in have none.
@@ -308,31 +406,32 @@ impl Land {
         }
         let mut ground = ground.map(|g| g.pieces).unwrap_or_default();
         tint(&mut ground, tint_by);
+        // `0x8a35f0`
+        ground
+            .iter_mut()
+            .for_each(|p| p.mips = environment.open_sky);
 
-        // One after the other: the order of the meshes counts, as there is no depth.
-        let mut sky = Vec::new();
-        if let Some(s) = environment.sky.as_ref().filter(|_| environment.open_sky) {
-            let speeds = [0.0].into_iter().chain(s.speeds);
-            for (name, speed) in s.models.iter().zip(speeds).filter(|(n, _)| !n.is_empty()) {
-                let name = String::from_utf8_lossy(name);
-                match archives.load(&format!("{name}.txt"), sky.len() as u32 * 1000) {
-                    Ok(model) => sky.push((model.into(), speed)),
-                    Err(e) => eprintln!("Langit {name}: {e}"),
-                }
-            }
-        }
+        let sky = match environment.open_sky {
+            true => dome(&mut archives, &environment),
+            false => Vec::new(),
+        };
+        let machines = machines(data, &mut archives, &environment.machines)?;
         Ok(Self {
             map,
             environment,
             walls,
             light,
+            nodes,
             picture,
+            garden,
             ground,
             groups,
             effects,
             sky,
             flare: flare.transpose()?.flatten(),
+            own_weather: weather.len(),
             weather,
+            machines,
             simple_from,
         })
     }
@@ -354,22 +453,17 @@ impl Land {
                 seen: Vec::new(),
             }
         };
-        let once = |pieces: &[Piece]| {
-            let drawables = pieces.iter().map(|p| {
-                let drawable = p.upload(renderer, 1);
-                let count = p.mesh.palette.len().max(1);
-                renderer.set_bones(&drawable, &vec![Mat4::IDENTITY; count], 1.0);
-                drawable
-            });
-            drawables.collect::<Vec<_>>()
-        };
         Scenery {
-            ground: once(&self.ground),
+            ground: once(&self.ground, renderer),
             groups: self
                 .groups
                 .each_ref()
                 .map(|g| g.iter().map(group).collect()),
-            sky: self.sky.iter().map(|(m, _)| once(&m.pieces)).collect(),
+            sky: self
+                .sky
+                .iter()
+                .map(|(m, _)| once(&m.pieces, renderer))
+                .collect(),
             shine: self.flare.as_ref().map(|flare| flare.upload(renderer)),
             falls: self
                 .weather
@@ -398,6 +492,16 @@ impl Land {
             Between::Nothing
         }
     }
+}
+
+fn once(pieces: &[Piece], renderer: &Renderer) -> Vec<Drawable> {
+    let drawables = pieces.iter().map(|p| {
+        let drawable = p.upload(renderer, 1);
+        let count = p.mesh.palette.len().max(1);
+        renderer.set_bones(&drawable, &vec![Mat4::IDENTITY; count], 1.0);
+        drawable
+    });
+    drawables.collect()
 }
 
 /// Models by queue and name; None for one that cannot be loaded.
@@ -637,6 +741,36 @@ impl Scenery {
                     renderer.show(&mut drawables[i], true, faint);
                 }
             }
+        }
+    }
+
+    /// Another sky or other weather; `land` is the map this was made from.
+    pub fn change(&mut self, land: &mut Land, air: Air, renderer: &Renderer) {
+        let falls = air.weather.iter();
+        let falls = falls.map(|(w, picture)| Fall::new(w, picture, renderer));
+        let range = match air.sky {
+            Some(_) => land.own_weather..land.weather.len(),
+            None => 0..land.own_weather,
+        };
+        self.falls.splice(range.clone(), falls);
+        if air.sky.is_none() {
+            land.own_weather = air.weather.len();
+        }
+        land.weather.splice(range, air.weather);
+        if let Some((sky, flare)) = air.sky {
+            // Without the flag of the map there is no sky, whatever the other file says.
+            land.sky = if land.environment.open_sky {
+                sky
+            } else {
+                Vec::new()
+            };
+            self.sky = land
+                .sky
+                .iter()
+                .map(|(m, _)| once(&m.pieces, renderer))
+                .collect();
+            self.shine = flare.as_ref().map(|flare| flare.upload(renderer));
+            land.flare = flare;
         }
     }
 

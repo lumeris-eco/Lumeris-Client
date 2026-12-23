@@ -76,7 +76,6 @@ fn window(title: &str, names: Vec<String>, selected: usize, full: bool) -> Windo
         id: LOGIN,
         size: (WIDTH, height),
         title: Some(title.to_owned()),
-        mascot: true,
         controls,
         ..Default::default()
     }
@@ -269,9 +268,7 @@ impl LoginUi {
             self.settings.world = first.cloned().unwrap_or_default();
             Order::World(selected)
         };
-        if let Err(e) = self.settings.save() {
-            eprintln!("Pengaturan tidak tersimpan: {e}");
-        }
+        self.settings.save();
         self.busy(true);
         Some(order)
     }
@@ -431,7 +428,9 @@ mod tests {
         ui.back(&text);
         assert_eq!(ui.phase, Phase::Servers);
         assert!(!ui.desktop.window(LOGIN).unwrap().disabled);
-        std::fs::remove_file(ui.settings.save().map(|()| own("order")).unwrap()).unwrap();
+        ui.settings.save();
+        crate::files::settle();
+        std::fs::remove_file(own("order")).unwrap();
     }
 
     fn own(name: &str) -> std::path::PathBuf {
@@ -473,6 +472,7 @@ mod tests {
             (ui.typed(USER), ui.typed(PASSWORD)),
             (String::new(), String::new())
         );
+        crate::files::settle();
         std::fs::remove_file(own("failure")).unwrap();
     }
 

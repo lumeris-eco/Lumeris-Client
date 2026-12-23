@@ -4,6 +4,7 @@
 
 use eco_assets::archive::Archive;
 use eco_assets::spr::{Sprite, parse_sprite};
+use eco_assets::tex::Texture;
 use std::io::{Error, Result};
 use std::path::Path;
 use winit::window::{CustomCursor, CustomCursorSource};
@@ -94,14 +95,20 @@ impl Pointer {
         (self.shown.replace(shown) != Some(shown)).then_some(shown)
     }
 
+    /// The one that is to be seen.
+    pub fn picture(&self) -> Option<&Texture> {
+        let (sprite, picture) = self.shown?;
+        Some(&self.sprites.get(sprite)?.pictures.get(picture)?.1)
+    }
+
     pub fn update(
         &mut self,
         dt: f32,
         row: usize,
         kind: Option<usize>,
     ) -> Option<CustomCursorSource> {
-        let (sprite, picture) = self.step(dt, row, kind)?;
-        let (_, picture) = self.sprites.get(sprite)?.pictures.get(picture)?;
+        self.step(dt, row, kind)?;
+        let picture = self.picture()?;
         let mut rgba = picture.bgra.clone();
         rgba.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
         let (width, height) = (picture.width as u16, picture.height as u16);

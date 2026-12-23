@@ -6,9 +6,11 @@
 
 use crate::net::{self, Connection};
 use eco_protocol::DecodeError;
+use eco_protocol::journey::Journey;
 use eco_protocol::login::{self, Character, Server, ServerEntry};
 use eco_protocol::map::{self, News};
 use eco_protocol::social::Social;
+use eco_protocol::world::World;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::Error;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -399,7 +401,12 @@ impl Session {
                     map.send(&packet.ok_or(Failure::Connect)?).map_err(broken)?;
                 }
                 map::S_LOGIN_ACK => match readable(map::parse_login_ack(&p)) {
-                    Some(0) => break,
+                    Some(0) => {
+                        for news in readable(News::parse(op, &p)).unwrap_or_default() {
+                            self.tell(Event::Map(news));
+                        }
+                        break;
+                    }
                     Some(code) => return Err(Failure::Refused(code)),
                     None => {}
                 },
@@ -497,6 +504,12 @@ impl Session {
             _ if self.map.is_some() => {
                 if let Some(Some(social)) = readable(Social::parse_login(op, &p)) {
                     self.tell(Event::Map(News::Social(social)));
+                }
+                if let Some(Some(gift)) = readable(Journey::parse_login(op, &p)) {
+                    self.tell(Event::Map(News::Journey(gift)));
+                }
+                if let Some(Some(world)) = readable(World::parse_login(op, &p)) {
+                    self.tell(Event::Map(News::World(world)));
                 }
             }
             _ => {}

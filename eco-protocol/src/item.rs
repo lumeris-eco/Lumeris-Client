@@ -40,6 +40,9 @@ pub struct Item {
     pub price: u64,
     /// How many a shop of a player has.
     pub shop_count: u16,
+    /// Price and number in the two other shops: what the own golem buys, and the shop of a player.
+    pub bought: (u64, u16),
+    pub stall: (u64, u16),
     /// How much more weight and volume the character can carry with it. The English texts have the two words the wrong
     /// way round, the Japanese ones have not.
     pub carry: [i16; 2],
@@ -110,7 +113,9 @@ pub fn parse_item(bytes: &[u8]) -> Result<Item, DecodeError> {
     }
     b.bytes(extra)?;
     item.speeds = numbers(&mut b)?;
-    b.bytes(20 + 2)?;
+    item.bought = (b.long()?, b.uint(2)? as u16);
+    item.stall = (b.long()?, b.uint(2)? as u16);
+    b.bytes(2)?;
     item.name = b.text(64)?;
     item.rental = b.uint(1)? != 0;
     item.left = b.uint(4)? as i32;
@@ -166,6 +171,8 @@ pub enum Carried {
     },
     /// 0x09EB: 0 is well.
     Ordered(u32),
+    /// 0x1EBF, and 0x1EC1 for the way back: 0 is well.
+    Changed { back: bool, result: i32 },
 }
 
 impl Carried {
@@ -222,9 +229,25 @@ impl Carried {
                 level: b.uint(1)? as u8,
             },
             0x09EB => Self::Ordered(b.uint(4)?),
+            0x1EBF | 0x1EC1 => Self::Changed {
+                back: opcode == 0x1EC1,
+                result: b.uint(4)? as i32,
+            },
             _ => return Ok(None),
         }))
     }
+}
+
+/// 0x1EBE: by the number of the change. There is room for five items.
+pub fn change(change: u32, items: &[u32]) -> Vec<u8> {
+    let all = (0..5).flat_map(|n| items.get(n).unwrap_or(&0).to_be_bytes());
+    let head = [&[0x1E, 0xBE], &change.to_be_bytes()[..], &[5]].concat();
+    head.into_iter().chain(all).collect()
+}
+
+/// 0x1EC0
+pub fn change_back(item: u32) -> Vec<u8> {
+    [&[0x1E, 0xC0], &item.to_be_bytes()[..]].concat()
 }
 
 /// 0x09C4: on `target`, or on a cell. FF, FF is no cell.
@@ -285,6 +308,10 @@ mod tests {
         r[4..8].copy_from_slice(&10_000_103u32.to_be_bytes());
         (r[12], r[20], r[71]) = (BODY, 1, 3);
         (r[87], r[175 + extra + 2]) = (4, 9);
+        // The three shops: what a golem sells, what it buys, and the shop of a player (`0x87a640`).
+        (r[79], r[81]) = (10, 1);
+        (r[187 + extra], r[189 + extra]) = (20, 2);
+        (r[197 + extra], r[199 + extra]) = (30, 3);
         let length = name.len() as u8;
         r.extend([0, length, length + 1]);
         r.extend(name);
@@ -303,6 +330,8 @@ mod tests {
             assert_eq!((item.id, item.kind, item.count), (5, 10_000_103, 3));
             assert_eq!((item.place, item.flags, item.values[0]), (BODY, 1, 4));
             assert_eq!((item.speeds, item.name.as_str()), ([9, 0], name));
+            assert_eq!((item.price, item.shop_count), (10, 1));
+            assert_eq!((item.bought, item.stall), ((20, 2), (30, 3)));
             assert_eq!((item.left, item.partner_level, item.rental), (-1, 7, false));
             for n in 2..packet.len() {
                 assert!(Carried::parse(0x09D4, &packet[..n]).is_err());

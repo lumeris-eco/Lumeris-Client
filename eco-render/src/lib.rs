@@ -50,6 +50,8 @@ pub struct Renderer {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub shadows: Shadows,
+    /// Whether the ground is made with smaller pictures for afar.
+    pub mips: bool,
     /// Whether the characters have a dark rim.
     pub outlines: bool,
     shader: wgpu::ShaderModule,
@@ -114,6 +116,8 @@ pub struct Cover<'a> {
     pub second: Option<&'a Texture>,
     pub material: &'a attr::Material,
     pub context: &'a Context,
+    /// With smaller copies of the picture, each the mean of four (`0x99b5c0`).
+    pub mips: bool,
 }
 
 /// How a map is seen.
@@ -243,6 +247,48 @@ fn upload_texture(
     queue: &wgpu::Queue,
     texture: &Texture,
 ) -> wgpu::TextureView {
+    upload_levels(device, queue, texture, 1, &texture.bgra)
+}
+
+/// The next smaller copy: every texel is the mean of up to four (`0x433f6b`).
+fn halved(texture: &Texture) -> Texture {
+    let (w, h) = (texture.width as usize, texture.height as usize);
+    let (width, height) = ((w / 2).max(1), (h / 2).max(1));
+    let mut bgra = Vec::with_capacity(width * height * 4);
+    for i in 0..width * height * 4 {
+        let (x, y) = (i / 4 % width * 2, i / 4 / width * 2);
+        let four = [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)];
+        let part = |(x, y): (usize, usize)| {
+            u32::from(texture.bgra[(y.min(h - 1) * w + x.min(w - 1)) * 4 + i % 4])
+        };
+        bgra.push(((four.map(part).iter().sum::<u32>() + 2) / 4) as u8);
+    }
+    Texture {
+        width: width as u32,
+        height: height as u32,
+        bgra,
+    }
+}
+
+/// With all smaller copies, down to a single texel.
+fn upload_mips(device: &wgpu::Device, queue: &wgpu::Queue, texture: &Texture) -> wgpu::TextureView {
+    let levels = texture.width.max(texture.height).max(1).ilog2() + 1;
+    let mut all = texture.bgra.clone();
+    let mut last = halved(texture);
+    for _ in 1..levels {
+        all.extend_from_slice(&last.bgra);
+        last = halved(&last);
+    }
+    upload_levels(device, queue, texture, levels, &all)
+}
+
+fn upload_levels(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &Texture,
+    levels: u32,
+    bytes: &[u8],
+) -> wgpu::TextureView {
     let image = device.create_texture_with_data(
         queue,
         &wgpu::TextureDescriptor {
@@ -252,7 +298,7 @@ fn upload_texture(
                 height: texture.height,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: 1,
+            mip_level_count: levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             texture_binding_view_dimension: None,
@@ -261,7 +307,7 @@ fn upload_texture(
             view_formats: &[],
         },
         Default::default(),
-        &texture.bgra,
+        bytes,
     );
     image.create_view(&Default::default())
 }
@@ -538,6 +584,7 @@ impl Renderer {
         };
         Self {
             shadows: Shadows::Shape,
+            mips: false,
             outlines: true,
             screen: model.pipelines(),
             plain: model.pipelines(),
@@ -635,7 +682,10 @@ impl Renderer {
                 resource: bones.as_entire_binding(),
             }],
         });
-        let image = upload_texture(&self.device, &self.queue, cover.texture);
+        let image = match cover.mips {
+            true => upload_mips(&self.device, &self.queue, cover.texture),
+            false => upload_texture(&self.device, &self.queue, cover.texture),
+        };
         let second = cover
             .second
             .map(|t| upload_texture(&self.device, &self.queue, t));
@@ -740,6 +790,7 @@ impl Renderer {
             second: None,
             material: &material,
             context,
+            mips: false,
         };
         self.upload(0, &mesh, &cover, room)
     }
@@ -1084,5 +1135,24 @@ impl Drawable {
         pass.set_vertex_buffer(0, self.vertices.slice(..));
         pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..self.index_count, 0, self.copies(faint));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smaller_pictures_are_the_mean() {
+        let picture = Texture {
+            width: 2,
+            height: 4,
+            bgra: (0..32).collect(),
+        };
+        let half = halved(&picture);
+        assert_eq!((half.width, half.height), (1, 2));
+        assert_eq!(half.bgra, [6, 7, 8, 9, 22, 23, 24, 25]);
+        let last = halved(&half);
+        assert_eq!((last.width, last.height, last.bgra[0]), (1, 1, 14));
     }
 }

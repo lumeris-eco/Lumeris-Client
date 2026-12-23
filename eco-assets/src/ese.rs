@@ -1,4 +1,4 @@
-//! `map/ese` entries: sky, fog, music, sounds, weather and sun of a map (`0x89c400`, `0x971bf0`).
+//! `map/ese` entries: sky, fog, music, sounds, weather, sun and machines of a map (`0x89c400`, `0x971bf0`).
 
 use crate::mrb::Name;
 use crate::read::{floats, text, u32_at};
@@ -16,6 +16,8 @@ pub struct Environment {
     pub weather: Vec<Name>,
     /// The table of the sun or the moon.
     pub flare: Option<Name>,
+    /// Files in `map/hsc`.
+    pub machines: Vec<Name>,
 }
 
 /// A place that can be heard.
@@ -94,6 +96,11 @@ pub fn parse_ese(bytes: &[u8]) -> Option<Environment> {
                 let bgra = u32_at(data, 2)?.to_le_bytes();
                 environment.fog = (data[1] != 0).then_some(Fog { bgra, start, end });
             }
+            3 => {
+                let records = data.get(0x10..).unwrap_or_default().chunks_exact(0x4A);
+                let names = records.take(u32_at(data, 4)? as usize);
+                environment.machines = names.filter_map(|name| text(name, 0)).collect();
+            }
             4 => {
                 let records = data.get(0x10..).unwrap_or_default().chunks_exact(0x54);
                 let names = records.take(u32_at(data, 4)? as usize);
@@ -150,5 +157,7 @@ mod tests {
         assert!(noises[0].flat);
         let bytes = archive.read("10001000.ese").unwrap().unwrap();
         assert_eq!(parse_ese(&bytes).unwrap().weather, [b"10001000"]);
+        let bytes = archive.read("10063100.ese").unwrap().unwrap();
+        assert_eq!(parse_ese(&bytes).unwrap().machines, [b"10063100"]);
     }
 }

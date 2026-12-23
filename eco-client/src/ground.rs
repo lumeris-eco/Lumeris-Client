@@ -25,9 +25,9 @@ const HIDDEN_SECONDS: f32 = 2.0;
 /// The mouse takes what is this close to it, too (`0xcdb254`).
 pub const AROUND: [(i32, i32); 5] = [(0, 0), (-12, -12), (12, -12), (-12, 12), (12, 12)];
 /// Marks on the picture: it looks like something else, and it is locked.
-const FUSED: u32 = 10_000_001;
-const LOCKED: u32 = 10_000_006;
-const LOCK: u32 = 0x200;
+pub const FUSED: u32 = 10_000_001;
+pub const LOCKED: u32 = 10_000_006;
+pub const LOCK: u32 = 0x200;
 const LABEL_WIDTH: i32 = 180;
 
 struct Thing {
@@ -200,6 +200,16 @@ impl Ground {
     pub fn cell(&self, id: u32) -> Option<(i32, i32)> {
         let (x, y) = self.things.get(&id)?.lying.cell;
         Some((x.into(), y.into()))
+    }
+
+    pub fn at(&self, id: u32) -> Option<Vec3> {
+        Some(self.things.get(&id)?.at)
+    }
+
+    /// Kind and word of an item that holds a player.
+    pub fn word(&self, id: u32) -> Option<(u32, &str)> {
+        let lying = &self.things.get(&id).filter(|_| possessed(id))?.lying;
+        Some((lying.kind, &lying.comment))
     }
 
     /// Where the label of one hangs, if it has one.

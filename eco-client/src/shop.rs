@@ -4,16 +4,19 @@
 //! `0x7cdc40`, `0x7cfbc0`, `0x7d2e30`, `0x7d2fa0` and `0x7d2570`, what is chosen `0x7d2c90`, `0x7cbe80`, `0x7cc510`, `0x7d0ec0`, `0x7d0f80`,
 //! `0x7cbd10` and `0x7cbf80`, sums `0x7d1cc0`, `0x7d1c10`, `0x7d2ad0` and `0x7d2850`, colours of prices `0x88f730`, closing `0x7cee80`.
 //!
-//! Not here: the button that shows how something looks, and the shops in castles.
+//! Names stand in fields (static controls that draw as `0x9a6e20`), and the button beside "Able" opens [`crate::fitting`].
+//!
+//! Not here: the shops in castles.
 
 use crate::bag::Bag;
+use crate::fitting;
 use crate::info::Texts;
 use crate::look::{EVENT, PRICE, STACKABLE, Tables, VOLUME, WEIGHT};
 use crate::stock::{Deed, Shelf, as_new, name, wearable};
 use crate::text::BROWN;
 use crate::ui::{
-    Art, CANCEL, CLOSE, Control, Desktop, Font, Input, Kind, OK, Painter, Sheet, Slot, Sprite,
-    Window, commas,
+    Art, CANCEL, CLOSE, Command, Control, Desktop, Font, Input, Kind, LOCK, OK, Painter, Sheet,
+    Slot, Sprite, Window, caption, commas,
 };
 use eco_protocol::goods::{self, Goods};
 use eco_protocol::item::{BODY, EXCHANGEABLE, Item, TRANSFORMED};
@@ -31,6 +34,8 @@ const EDIT: u16 = 0x320;
 const UP: u16 = 0x330;
 const DOWN: u16 = 0x340;
 const CART: u16 = 0x350;
+/// Shows how the goods look.
+const PREVIEW: u16 = 0x360;
 
 /// Marks what lies in the cart where the mouse takes it.
 const CARTED: u32 = 1 << 31;
@@ -45,7 +50,7 @@ const GREY: u32 = 0xFF80_8080;
 const OUT_OF_REACH: u32 = 0xFF7F_7F7F;
 
 /// `0x88f730`
-fn price_color(price: u64) -> u32 {
+pub fn price_color(price: u64) -> u32 {
     const COLORS: [u32; 10] = [
         WHITE,
         0xFF00_CC00,
@@ -81,7 +86,7 @@ struct Deal {
 #[derive(Default)]
 pub struct Shop {
     deal: Option<Deal>,
-    /// Shows who can wear what.
+    /// Shows who can wear what, and has the buttons for how it looks.
     pub fitting: bool,
 }
 
@@ -181,16 +186,21 @@ impl Deal {
         self.set(id, n, bag, tables)
     }
 
-    /// `0x7d2570`. TODO: items that a partner or a possession uses can be chosen, the server refuses them; add with those.
-    fn sells(&self, item: &Item, tables: &Tables) -> bool {
-        let Some(row) = tables.items.get(&item.kind) else {
-            return false;
-        };
-        self.price(item.kind, tables) <= self.limit.into()
-            && row.column(EVENT) == 0
-            && !(row.locked || row.cash)
-            && !matches!(row.class, 0x10 | 0x0C)
-            && item.flags & (EXCHANGEABLE | TRANSFORMED) == 0
+    /// Whether the number of it is grey (`0x7cfbc0`).
+    fn grey(&self, item: &Item, bag: &Bag, tables: &Tables) -> bool {
+        let flags = |kind| tables.items.get(&kind).map_or(0, |r| r.column(EVENT));
+        self.price(item.kind, tables) > self.limit.into()
+            || flags(item.kind) & 0x41 != 0
+            || flags(item.look) & 0x200 != 0
+            || tables.items.get(&item.kind).is_some_and(|r| r.locked)
+            || bag.locks(item, EXCHANGEABLE | TRANSFORMED)
+    }
+
+    /// `0x7d2570`. What costs real money, money and chips cannot be sold either, though their number stays white.
+    fn sells(&self, item: &Item, bag: &Bag, tables: &Tables) -> bool {
+        let row = tables.items.get(&item.kind);
+        row.is_some_and(|r| !r.cash && !matches!(r.class, 0x10 | 0x0C))
+            && !self.grey(item, bag, tables)
     }
 
     /// Weight and volume of what is in the cart, in tenths.
@@ -218,14 +228,6 @@ impl Deal {
 fn row(control: u16, first: u16) -> Option<usize> {
     let n = control.checked_sub(first)?;
     (n < 0x10).then_some(n.into())
-}
-
-/// The goods in a row of the window.
-fn at(desktop: &mut Desktop, window: u16, row: usize) -> Option<u32> {
-    match desktop.window(window)?.control(ROW + row as u16)?.kind {
-        Kind::Slot(Slot { item, .. }) => item,
-        _ => None,
-    }
 }
 
 impl Shop {
@@ -279,24 +281,41 @@ impl Shop {
             _ => "GAME_SHOP_TITLE",
         };
         self.deal = Some(deal);
-        for id in WINDOWS {
+        for id in [WINDOWS[0], WINDOWS[1], fitting::WINDOW] {
             desktop.close(id);
         }
         desktop.open(Window {
             id: self.id().unwrap_or(BUYING),
             at: (100, 60),
+            // Its style has no grip (`0x12c08000` in `0x7cb940` and `0x7cbd10`), so it stays as large as this.
             size: (540, 301),
-            limits: Some([540, 614, 301, 500]),
             title: Some(texts.get(title).to_owned()),
             ..Default::default()
         });
     }
 
-    /// However it closes, the script hears of it.
+    /// However it closes, the script hears of it, and what was tried on goes with it (`0x7cee80`).
     pub fn close(&mut self, desktop: &mut Desktop) -> Option<Deed> {
         desktop.close(self.id()?);
+        desktop.close(fitting::WINDOW);
         self.deal = None;
         Some(Deed::Send(goods::SHOP_CLOSED.to_vec()))
+    }
+
+    /// The goods to try on, if the button was one for that, and where.
+    pub fn preview(
+        &self,
+        (id, control): Command,
+        desktop: &mut Desktop,
+    ) -> Option<((u32, u32), (i32, i32))> {
+        let row = row(control, PREVIEW).filter(|_| id == BUYING)?;
+        let window = desktop.window(id)?;
+        let kind = self
+            .deal
+            .as_ref()?
+            .kinds
+            .get(window.scrolled(SCROLL) + row)?;
+        Some(((*kind, 0), (window.at.0 - 16, window.at.1 + 16)))
     }
 
     /// What the mouse has in this window: the item, or what one like it is.
@@ -319,7 +338,9 @@ impl Shop {
         };
         if deal.selling {
             let own = bag.shown().into_iter();
-            return own.map(|i| (i.clone(), deal.sells(i, tables))).collect();
+            return own
+                .map(|i| (i.clone(), deal.sells(i, bag, tables)))
+                .collect();
         }
         let kinds = deal.kinds.iter();
         kinds.map(|&kind| (as_new(kind, tables), true)).collect()
@@ -339,7 +360,6 @@ impl Shop {
         };
         let (texts, tables) = (shelf.texts, shelf.tables);
         let (w, h) = window.size;
-        let more = w - 540;
         // Goods on the right when buying, on the left when selling, and the cart on the other side.
         let (side, cart) = if deal.selling { (0, w - 225) } else { (225, 0) };
         let step = if deal.selling || !self.fitting {
@@ -358,19 +378,21 @@ impl Shop {
         let mut art = vec![
             Art::Stretch(part(16, 84, 16, 16), [cart, 42, cart + 225, 58]),
             Art::Sprite(Sprite(Sheet::Tabs, [0, 19, 40, 19]), (cart + 10, 24)),
-            Art::Stretch(part(16, 84, 16, 16), [cart + 1, 131, cart + 224, 147]),
+            // The two windows are not alike to the pixel.
+            Art::Stretch(
+                part(16, 84, 16, 16),
+                match deal.selling {
+                    true => [cart, 131, cart + 224, 147],
+                    false => [1, 131, 225, 147],
+                },
+            ),
         ];
         let line = if deal.selling { cart } else { 225 };
         art.push(Art::Stretch(
             part(32, 84, 16, 16),
             [line, 16, line + 16, h - 1],
         ));
-        let mut controls = vec![Control::button(
-            CLOSE,
-            [w - 28, -13, 24, 24],
-            Sheet::Title,
-            (208, 28),
-        )];
+        let mut controls = vec![caption(CLOSE, w, 0, false), caption(LOCK, w, 1, false)];
 
         // The sums. The words for ecoin and abyss matter are in other places.
         let total = deal.total(shelf.bag, tables);
@@ -393,7 +415,6 @@ impl Shop {
                 label(144, 132, 72),
             ],
         };
-        // The two windows are not alike to the pixel.
         let (x, field_down, text_down) = match deal.selling {
             false => (cart + 19, 0, [0, 0]),
             true => (cart + 15, 4, [1, 5]),
@@ -454,10 +475,11 @@ impl Shop {
             };
             if shelf.bag.items.iter().any(|i| i.kind == CARD) {
                 let u = if deal.with_bank { 36 } else { 24 };
-                let rect = [at.0, at.1, 12, 12];
+                let rect = [at.0, at.1, 10, 10];
                 controls.push(Control::button(BANK, rect, Sheet::Buttons, (u, 240)).looks([0; 5]));
             } else {
-                art.push(Art::Sprite(Sprite(Sheet::Buttons, [0, 240, 12, 12]), at));
+                let to = [at.0, at.1, at.0 + 10, at.1 + 10];
+                art.push(Art::Stretch(Sprite(Sheet::Buttons, [0, 240, 12, 12]), to));
             }
         }
         let (deal_at, cancel_at) = match deal.selling {
@@ -531,9 +553,10 @@ impl Shop {
                 if deal.selling { item.id } else { item.kind },
             );
             let mut slot = shelf.slot(item, true);
-            slot.item = allowed.then_some(n);
             let chosen = deal.chosen(n);
+            // What is wholly chosen cannot be taken again (`0x7d2570`).
             let full = deal.selling && chosen >= item.count.into();
+            slot.item = (*allowed && !full).then_some(n);
             slot.frame = Some(part(if *allowed && !full { 104 } else { 140 }, 0, 36, 36));
             let place = |x: i32, y0: i32, w: i32, h: i32| [x, y0 + y, w, h];
             let to = |[x, y, w, h]: [i32; 4]| [x, y, x + w, y + h];
@@ -543,17 +566,17 @@ impl Shop {
                 kind: Kind::Slot(slot),
             });
             let title = name(item, tables, texts);
-            let width = if deal.selling {
-                cart - 21 - 56
-            } else {
-                238 + more
+            // One is cut to its field (`0x9ab610`), the other is not (`0x9ab680`).
+            let (field, title) = match deal.selling {
+                true => {
+                    let field = [56, 24 + y, cart - 21, 42 + y];
+                    (field, painter.small.cut(&title, field[2] - field[0] - 8))
+                }
+                false => ([277, 23 + y, 515, 41 + y], title.as_str()),
             };
-            let title = painter.small.shorten(&title, width);
-            let at = (
-                side + if deal.selling { 56 } else { 52 },
-                if deal.selling { 24 } else { 23 } + y,
-            );
-            art.push(Art::Text(Font::Small, at, title, WHITE, true));
+            art.push(Art::Light(field));
+            let at = (field[0] + 4, field[1] + 4);
+            art.push(Art::Text(Font::Small, at, title.to_owned(), BROWN, false));
             let word = match deal.currency {
                 0 => label(72, 144, 72),
                 2 => Sprite(other, [193, 0, 30, 12]),
@@ -562,8 +585,8 @@ impl Shop {
             let word_at = side + if deal.currency == 0 { 62 } else { 57 };
             art.push(Art::Sprite(word, (word_at, 46 + y)));
             let (field, price_end) = match deal.selling {
-                true => (place(89, 44, 104 + more, 16), 190 + more),
-                false => (place(314, 44, 110 + more, 16), 419 + more),
+                true => (place(89, 44, 104, 16), 190),
+                false => (place(314, 44, 110, 16), 419),
             };
             art.push(Art::Dark(to(field)));
             let price = deal.price(item.kind, tables);
@@ -579,7 +602,8 @@ impl Shop {
             art.push(Art::Sprite(label(144, 144, 72), (end - word, 46 + y)));
             art.push(Art::Dark(to(place(end - field.0, 44, field.1, field.2))));
             if edited != Some(i) {
-                let color = if *allowed { WHITE } else { OUT_OF_REACH };
+                let grey = deal.selling && deal.grey(item, shelf.bag, tables);
+                let color = if grey { OUT_OF_REACH } else { WHITE };
                 let at = (end - number, 47 + y);
                 art.push(Art::Text(
                     Font::Small,
@@ -614,18 +638,29 @@ impl Shop {
             if let Some(item) = tables.items.get(&item.kind)
                 && !deal.selling
                 && self.fitting
-                && wearable(item.class)
-                && item.class != 0x56
             {
-                let v = if shelf.wearer.can_wear(item) { 84 } else { 98 };
-                art.push(Art::Sprite(
-                    Sprite(Sheet::Wear, [0, v, 66, 14]),
-                    (281, 65 + y),
-                ));
+                let able = shelf.wearer.can_wear(item);
+                if wearable(item.class) && item.class != 0x56 {
+                    let word = Sprite(Sheet::Wear, [0, if able { 84 } else { 98 }, 66, 14]);
+                    art.push(Art::Sprite(word, (281, 65 + y)));
+                }
+                if let Some(thing) = fitting::button_in_shop(item, &shelf.wearer) {
+                    let v = if thing { 165 } else { 147 };
+                    let at = [353, 65 + y, 63, 18];
+                    controls.push(Control::button(PREVIEW + id, at, Sheet::Wear, (0, v)).across());
+                }
             }
         }
         window.art = art;
         window.refill(controls);
+    }
+
+    /// The goods in a row of the window, if they can be chosen.
+    fn at(&self, row: usize, desktop: &mut Desktop, bag: &Bag, tables: &Tables) -> Option<u32> {
+        let first = desktop.window(self.id()?)?.scrolled(SCROLL);
+        let (item, allowed) = self.goods(bag, tables).into_iter().nth(first + row)?;
+        let selling = self.deal.as_ref()?.selling;
+        allowed.then_some(if selling { item.id } else { item.kind })
     }
 
     /// What the mouse did in these windows.
@@ -686,13 +721,22 @@ impl Shop {
         tables: &Tables,
         texts: &Texts,
     ) -> Vec<Deed> {
-        let (Some(id), Some(deal)) = (self.id(), &mut self.deal) else {
+        let Some(id) = self.id() else {
+            return Vec::new();
+        };
+        let (up, down) = (row(control, UP), row(control, DOWN));
+        let typed = match control {
+            OK => desktop.window(id).and_then(|w| row(w.focused_id()?, EDIT)),
+            _ => None,
+        };
+        let item = up.or(down).or(typed);
+        let item = item.and_then(|i| self.at(i, desktop, bag, tables));
+        let Some(deal) = &mut self.deal else {
             return Vec::new();
         };
         let line = |name: &str| vec![Deed::Line(texts.get(name).to_owned())];
-        let (up, down) = (row(control, UP), row(control, DOWN));
-        if let Some(i) = up.or(down) {
-            let Some(item) = at(desktop, id, i) else {
+        if up.or(down).is_some() {
+            let Some(item) = item else {
                 return Vec::new();
             };
             let refused = deal.step(item, up.is_some(), bag, tables);
@@ -717,7 +761,6 @@ impl Shop {
                     _ => None,
                 };
                 window.focus_on(CANCEL);
-                let item = at(desktop, id, i);
                 if let (Some(n), Some(item)) = (typed, item) {
                     let most = match deal.selling {
                         true => bag.get(item).map_or(0, |i| i.count.into()),
@@ -773,6 +816,67 @@ impl Shop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_wholly_chosen_can_be_put_back() {
+        let tables = Tables::open(std::path::Path::new("../../data")).unwrap();
+        let mut item = as_new(50_000_006, &tables);
+        (item.id, item.place) = (7, BODY);
+        let mut bag = Bag::default();
+        bag.items.push(item);
+        let texts = Texts::open(std::path::Path::new("../../data")).unwrap();
+        let mut desktop = Desktop::default();
+        let mut shop = Shop::default();
+        let news = Goods::Sell {
+            rate: 100,
+            limit: 1_000_000,
+            bank: 0,
+        };
+        shop.hear(&news, &bag, &mut desktop, &texts);
+        let cart = |shop: &Shop| shop.deal.as_ref().unwrap().chosen(7);
+        shop.command(UP, &mut desktop, &bag, &tables, &texts);
+        assert_eq!(cart(&shop), 1);
+        shop.command(DOWN, &mut desktop, &bag, &tables, &texts);
+        assert_eq!(cart(&shop), 0);
+        // What was tried on goes with the shop.
+        desktop.open(Window {
+            id: fitting::WINDOW,
+            ..Default::default()
+        });
+        assert!(shop.close(&mut desktop).is_some());
+        assert!(desktop.window(fitting::WINDOW).is_none());
+    }
+
+    #[test]
+    fn why_something_is_not_sold() {
+        let tables = Tables::open(std::path::Path::new("../../data")).unwrap();
+        let deal = Deal {
+            selling: true,
+            kinds: Vec::new(),
+            rate: 100,
+            limit: 1_000_000,
+            money: 0,
+            bank: 0,
+            currency: 0,
+            cart: Vec::new(),
+            with_bank: false,
+        };
+        let of = |item: &Item| {
+            let bag = Bag::default();
+            (
+                deal.sells(item, &bag, &tables),
+                deal.grey(item, &bag, &tables),
+            )
+        };
+        let mut drink = as_new(10_000_101, &tables);
+        assert_eq!(of(&drink), (true, false));
+        drink.flags |= EXCHANGEABLE;
+        assert_eq!(of(&drink), (false, true));
+        // Bought with real money: in a picture of the client its number is white.
+        assert_eq!(of(&as_new(16_000_105, &tables)), (false, false));
+        // For an event.
+        assert_eq!(of(&as_new(10_043_085, &tables)), (false, true));
+    }
 
     #[test]
     fn carts_and_what_they_cost() {
