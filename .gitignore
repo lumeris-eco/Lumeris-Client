@@ -1,2 +1,13 @@
-target/
+/target
 .DS_Store
+*.log
+.env
+.env.*
+
+# Game files
+/data/
+/lang/
+*.exe
+*.dll
+*.ini
+server.lst
